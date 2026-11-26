@@ -9520,7 +9520,7 @@
       }
       renderUsageView({ animateTab: false, forceFull: true });
     } catch (e) {
-      body.innerHTML = `<div class="m3-card"><p class="info-text">${escHtml(t("usage.queryFail", { err: e.message || t("err.unknown") }))}</p></div>`;
+      body.innerHTML = `<div class="m3-card usage-card"><p class="info-text">${escHtml(t("usage.queryFail", { err: e.message || t("err.unknown") }))}</p></div>`;
     }
   }
 
@@ -9667,13 +9667,13 @@
     const revealCls = reveal ? " usage-cal-reveal" : "";
     if (calParts.empty) {
       return `
-        <div id="usage-calendar-card" class="m3-card usage-calendar-card${revealCls}">
+        <div id="usage-calendar-card" class="m3-card usage-card usage-calendar-card${revealCls}">
           <div class="section-heading">${escHtml(t("usage.calendarHeading"))}</div>
           <div class="empty-placeholder">${escHtml(t("usage.calendarEmpty"))}</div>
         </div>`;
     }
     return `
-      <div id="usage-calendar-card" class="m3-card usage-calendar-card${revealCls}">
+      <div id="usage-calendar-card" class="m3-card usage-card usage-calendar-card${revealCls}">
         <div class="usage-cal-header">
           <span class="section-heading" style="margin:0">${escHtml(t("usage.calendarHeading"))}</span>
           <div class="usage-cal-nav">
@@ -9789,23 +9789,30 @@
           const wkRstLine = wkResetIso
             ? `<div class="usage-quota-subreset">${escHtml(t("usage.wkResetShort", { time: fmtResetTime(wkResetIso) }))}</div>`
             : "";
-          const rstFallback = wkResetIso ? escHtml(t("usage.resetPrefix", { time: fmtResetTime(wkResetIso) })) : "";
+          const rstFallbackRaw = wkResetIso ? t("usage.resetPrefix", { time: fmtResetTime(wkResetIso) }) : "";
 
           if (h5 !== null && wk !== null) {
+            const summaryTxt = String(p.note || "").trim() || rstFallbackRaw;
             return `
-              <div class="usage-pool-row">
-                <div class="usage-pool-top">
+              <div class="usage-pool-row usage-quota-pool">
+                <div class="usage-pool-top usage-quota-pool-head">
                   <span class="usage-pool-name">${escHtml(p.name || t("usage.poolFallback"))}</span>
-                  <span class="usage-pool-meta">${escHtml(p.note || "") || rstFallback}</span>
+                  ${summaryTxt ? `<span class="usage-pool-meta usage-pool-badge">${escHtml(summaryTxt)}</span>` : ""}
                 </div>
                 <div class="usage-quota-subbars">
-                  <div>
-                    <div class="usage-quota-mini-label"><span>${escHtml(t("usage.h5Remain"))}</span><strong>${h5.toFixed(1)}%</strong></div>
+                  <div class="usage-quota-meter">
+                    <div class="usage-quota-mini-label">
+                      <span class="usage-quota-mini-name">${escHtml(t("usage.h5Remain"))}</span>
+                      <strong class="usage-quota-mini-pct">${h5.toFixed(1)}%</strong>
+                    </div>
                     <div class="usage-bar-track"><div class="usage-bar-fill ${barCls(h5)}" style="width:${h5}%"></div></div>
                     ${h5RstLine}
                   </div>
-                  <div>
-                    <div class="usage-quota-mini-label"><span>${escHtml(t("usage.wkRemain"))}</span><strong>${wk.toFixed(1)}%</strong></div>
+                  <div class="usage-quota-meter">
+                    <div class="usage-quota-mini-label">
+                      <span class="usage-quota-mini-name">${escHtml(t("usage.wkRemain"))}</span>
+                      <strong class="usage-quota-mini-pct">${wk.toFixed(1)}%</strong>
+                    </div>
                     <div class="usage-bar-track"><div class="usage-bar-fill ${barCls(wk)}" style="width:${wk}%"></div></div>
                     ${wkRstLine}
                   </div>
@@ -9813,15 +9820,21 @@
               </div>`;
           }
           const pct = wk;
-          const pctTxt = pct !== null ? escHtml(t("usage.remainPct", { pct: pct.toFixed(1) })) : "--";
-          const note = p.note ? ` · ${escHtml(p.note)}` : "";
+          const pctTxt = pct !== null ? t("usage.remainPct", { pct: pct.toFixed(1) }) : "--";
+          const singleSubParts = [];
+          if (rstFallbackRaw) singleSubParts.push(rstFallbackRaw);
+          if (p.note) singleSubParts.push(String(p.note).trim());
+          const singleSubHtml = singleSubParts.length
+            ? `<div class="usage-quota-subreset">${escHtml(singleSubParts.join(" · "))}</div>`
+            : "";
           return `
-            <div class="usage-pool-row">
-              <div class="usage-pool-top">
+            <div class="usage-pool-row usage-quota-pool">
+              <div class="usage-pool-top usage-quota-pool-head">
                 <span class="usage-pool-name">${escHtml(p.name || t("usage.poolFallback"))}</span>
-                <span class="usage-pool-meta">${pctTxt}${rstFallback ? ` · ${rstFallback}` : ""}${note}</span>
+                <span class="usage-pool-meta usage-pool-badge">${escHtml(pctTxt)}</span>
               </div>
               <div class="usage-bar-track"><div class="usage-bar-fill ${barCls(pct)}" style="width:${pct !== null ? pct : 0}%"></div></div>
+              ${singleSubHtml}
             </div>`;
         })
         .join("");
@@ -9829,9 +9842,12 @@
         ? t("usage.extQuotaDefault")
         : (data.external_quota.source || t("usage.extQuotaDefault"));
       extQuotaHtml = `
-        <div class="m3-card">
-          <div class="section-heading">${escHtml(extHeading)}${planBadge}</div>
-          <div class="usage-pool-list">${extRows}</div>
+        <div class="m3-card usage-card usage-quota-card">
+          <div class="section-heading usage-quota-card-head">
+            <span class="usage-quota-card-title">${escHtml(extHeading)}</span>
+            ${planBadge}
+          </div>
+          <div class="usage-pool-list usage-quota-pool-list">${extRows}</div>
         </div>`;
     }
 
@@ -9840,7 +9856,7 @@
       if (state.usageCalendarOpen) {
         stageParts.push(renderUsageCalendarHtml(data, { reveal: calendarReveal }));
       }
-      stageParts.push(`<div class="m3-card"><div class="empty-placeholder">${escHtml(win === "conv" ? t("usage.openConvFirst") : t("usage.noWindowData"))}</div></div>`);
+      stageParts.push(`<div class="m3-card usage-card"><div class="empty-placeholder">${escHtml(win === "conv" ? t("usage.openConvFirst") : t("usage.noWindowData"))}</div></div>`);
     } else {
       if (win === "all") {
         const firstD = bucket.first_date || "--";
@@ -9911,7 +9927,8 @@
             const pCny = Number(p.cost_cny || 0);
             const pUsd = Number(p.cost_usd || (pCny / 7.25));
             const pQ = Number(p.quota_used_est_pct || 0);
-            const metaStr = t("usage.poolMeta", {
+            const primaryPoolCost = isEn ? `$${pUsd.toFixed(2)}` : `¥${pCny.toFixed(2)}`;
+            const subMetaStr = t("usage.poolSubMeta", {
               cny: pCny.toFixed(2),
               usd: pUsd.toFixed(2),
               q: pQ.toFixed(1),
@@ -9919,22 +9936,23 @@
               steps: Number(p.steps || 0),
             });
             return `
-              <div class="usage-pool-row">
-                <div class="usage-pool-top">
-                  <span class="usage-pool-name">${escHtml(p.label || p.id)}</span>
-                  <span class="usage-pool-meta">${escHtml(metaStr)}</span>
+              <div class="usage-pool-row usage-breakdown-row">
+                <div class="usage-pool-top usage-breakdown-head">
+                  <span class="usage-pool-name usage-breakdown-name">${escHtml(p.label || p.id)}</span>
+                  <span class="usage-breakdown-cost">${escHtml(primaryPoolCost)}</span>
                 </div>
                 <div class="usage-bar-track"><div class="usage-bar-fill" style="width:${share}%"></div></div>
+                <div class="usage-pool-meta usage-breakdown-sub">${escHtml(subMetaStr)}</div>
               </div>`;
           })
           .join("");
         stageParts.push(`
-          <div class="m3-card">
+          <div class="m3-card usage-card usage-breakdown-card">
             <div class="section-heading">${escHtml(t("usage.poolBreakdown"))}</div>
-            <div class="usage-pool-list">${poolHtml}</div>
+            <div class="usage-pool-list usage-breakdown-list">${poolHtml}</div>
           </div>`);
       } else {
-        stageParts.push(`<div class="m3-card"><div class="empty-placeholder">${escHtml(t("usage.noPoolRecords"))}</div></div>`);
+        stageParts.push(`<div class="m3-card usage-card"><div class="empty-placeholder">${escHtml(t("usage.noPoolRecords"))}</div></div>`);
       }
 
       if ((win === "3d" || win === "7d") && Array.isArray(bucket.daily) && bucket.daily.length) {
@@ -9962,9 +9980,9 @@
           })
           .join("");
         stageParts.push(`
-          <div class="m3-card">
+          <div class="m3-card usage-card">
             <div class="section-heading">${escHtml(win === "3d" ? t("usage.trend3d") : t("usage.trend7d"))}</div>
-            <div class="usage-daily-chart">${cols}</div>
+            <div class="usage-daily-chart" style="--daily-cols:${Math.max(1, bucket.daily.length)}">${cols}</div>
           </div>`);
       }
 
@@ -9988,14 +10006,14 @@
           })
           .join("");
         stageParts.push(`
-          <div class="m3-card">
+          <div class="m3-card usage-card">
             <div class="section-heading">${escHtml(t("usage.modelDist"))}</div>
             <div class="usage-model-chips">${chips}</div>
           </div>`);
       }
 
       stageParts.push(`
-        <div class="m3-card tonal-info-card">
+        <div class="m3-card usage-card tonal-info-card">
           <p class="info-text">${escHtml(t("usage.footnote", { cached: fmtTokens(caTok), relief: reliefTxt }))}</p>
         </div>`);
     }
