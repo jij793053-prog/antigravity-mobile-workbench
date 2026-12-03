@@ -12,7 +12,9 @@ import android.content.ContentUris;
 import android.content.Context;
 import android.content.Intent;
 import android.content.SharedPreferences;
+import android.content.pm.PackageInfo;
 import android.content.pm.PackageManager;
+import android.content.res.AssetFileDescriptor;
 import android.content.res.Configuration;
 import android.database.Cursor;
 import android.graphics.Bitmap;
@@ -28,13 +30,16 @@ import android.os.Bundle;
 import android.os.Environment;
 import android.os.Handler;
 import android.os.Looper;
+import android.os.SystemClock;
 import android.os.VibrationEffect;
 import android.os.Vibrator;
 import android.os.VibratorManager;
 import android.provider.MediaStore;
+import android.provider.Settings;
 import android.util.Size;
 import android.util.TypedValue;
 import android.view.ActionMode;
+import android.view.Display;
 import android.view.Gravity;
 import android.view.Menu;
 import android.view.MenuItem;
@@ -67,38 +72,68 @@ import org.json.JSONObject;
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.File;
+import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
 import java.net.HttpURLConnection;
 import java.net.URL;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.StandardCopyOption;
+import java.security.MessageDigest;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.regex.Pattern;
 
 public class MainActivity extends Activity {
 
     private static final String PREFS_NAME = "antigravity_mobile_prefs";
     private static final String KEY_CONFIG_JSON = "config_json";
+    private static final String KEY_LAST_APK_UPDATE_SIG = "last_apk_update_sig";
     private static final String VIRTUAL_APP_SCHEME = "http";
     private static final String VIRTUAL_APP_HOST = "appassets.local";
     private static final String VIRTUAL_APP_ORIGIN = VIRTUAL_APP_SCHEME + "://" + VIRTUAL_APP_HOST;
     private static final String LOCAL_ENTRY_URL = VIRTUAL_APP_ORIGIN + "/www/index.html";
     private static final String MEDIA_THUMB_PATH = "/media-thumb";
+    private static final String MEDIA_FULL_PATH = "/media-full";
     private static final String OFFICIAL_WEB_URL = "https://antigravity.google";
-    private static final String APP_VERSION_NAME = "1.7.7";
+    private static final String APP_VERSION_NAME = "1.9.5";
     private static final int FILE_CHOOSER_REQUEST_CODE = 1001;
     private static final int QR_SCAN_REQUEST_CODE = 1002;
     private static final int SAVE_FILE_REQUEST_CODE = 1003;
     private static final int CAMERA_PERMISSION_REQUEST_CODE = 2001;
     private static final int MEDIA_PERMISSION_REQUEST_CODE = 2002;
+    private static final int REQ_UNKNOWN_APP_SOURCES = 4207;
+
+    private static final long MAX_APK_UPDATE_BYTES = 50L * 1024L * 1024L;
+    private static final int MAX_APK_UPDATE_REDIRECTS = 3;
+    private static final String DEFAULT_UPDATE_APK_NAME = "Antigravity-Mobile-Update.apk";
+    private static final Pattern SAFE_UPDATE_APK_NAME = Pattern.compile("^[A-Za-z0-9._-]+\\.apk$");
 
     private volatile String pendingSaveUrl = null;
     private volatile String pendingSaveFilename = null;
+
+    private final ExecutorService updateExecutor = Executors.newSingleThreadExecutor(r -> {
+        Thread t = new Thread(r, "AgyApkUpdate");
+        t.setDaemon(true);
+        return t;
+    });
+    private final Object updateStateLock = new Object();
+    private volatile boolean updateCancelRequested = false;
+    private volatile boolean updateInFlight = false;
+    private volatile String pendingInstallApkName = null;
+    private volatile HttpURLConnection activeUpdateConn = null;
 
     private static final int COLOR_LIGHT_BG = 0xFFFFFFFF;
     private static final int COLOR_DARK_BG = 0xFF131314;
@@ -123,6 +158,16 @@ public class MainActivity extends Activity {
     private final MediaThumbCache mediaThumbCache = new MediaThumbCache(MEDIA_THUMB_CACHE_MAX_BYTES);
     private Vibrator cachedVibrator = null;
     private boolean vibratorResolved = false;
+    private volatile String apkUpdateSig = APP_VERSION_NAME;
+    private volatile boolean windowBgCleared = false;
+    private final Object pairedOriginsLock = new Object();
+    private String cachedPairedConfigRaw = null;
+    private Set<String> cachedPairedOrigins = Collections.emptySet();
+    private final ExecutorService hapticExecutor = Executors.newSingleThreadExecutor(r -> {
+        Thread t = new Thread(r, "AgyHaptic");
+        t.setDaemon(true);
+        return t;
+    });
 
     private static final class MediaThumbCache {
         private final int maxBytes;
@@ -177,6 +222,7 @@ public class MainActivity extends Activity {
         super.onCreate(savedInstanceState);
 
         currentIsDark = isSystemNightMode();
+        apkUpdateSig = resolveApkUpdateSignature();
         setupEdgeToEdgeWindow();
 
         rootLayout = new FrameLayout(this);
@@ -195,6 +241,7 @@ public class MainActivity extends Activity {
         webView.setHorizontalScrollBarEnabled(false);
 
         configureLocalWebView(webView);
+        maybeClearStaleWebCacheOnApkUpdate(webView);
         rootLayout.addView(webView);
 
         backToLocalPill = buildBackToLocalPill();
@@ -275,6 +322,10 @@ public class MainActivity extends Activity {
 
     @Override
     protected void onDestroy() {
+        updateCancelRequested = true;
+        disconnectActiveUpdateConnAsync();
+        updateExecutor.shutdownNow();
+        hapticExecutor.shutdownNow();
         mediaThumbCache.evictAll();
         if (filePathCallback != null) {
             filePathCallback.onReceiveValue(null);
@@ -338,6 +389,83 @@ public class MainActivity extends Activity {
                     View.SYSTEM_UI_FLAG_LAYOUT_STABLE
                             | View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN
                             | View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION);
+        }
+        requestHighRefreshRate(window);
+    }
+
+    @SuppressWarnings("deprecation")
+    private void requestHighRefreshRate(Window window) {
+        if (window == null) {
+            return;
+        }
+        try {
+            Display display = Build.VERSION.SDK_INT >= Build.VERSION_CODES.R
+                    ? getDisplay()
+                    : getWindowManager().getDefaultDisplay();
+            if (display == null) {
+                return;
+            }
+            Display.Mode cur = display.getMode();
+            Display.Mode[] modes = display.getSupportedModes();
+            if (cur == null || modes == null || modes.length <= 1) {
+                return;
+            }
+            Display.Mode best = cur;
+            for (Display.Mode m : modes) {
+                if (m != null
+                        && m.getPhysicalWidth() == cur.getPhysicalWidth()
+                        && m.getPhysicalHeight() == cur.getPhysicalHeight()
+                        && m.getRefreshRate() > best.getRefreshRate() + 0.5f) {
+                    best = m;
+                }
+            }
+            if (best.getModeId() != cur.getModeId()) {
+                WindowManager.LayoutParams lp = window.getAttributes();
+                lp.preferredDisplayModeId = best.getModeId();
+                window.setAttributes(lp);
+            }
+        } catch (Throwable ignored) {
+            // Keep system default display mode on OEMs that restrict mode switching.
+        }
+    }
+
+    private String resolveApkUpdateSignature() {
+        try {
+            PackageInfo pi = getPackageManager().getPackageInfo(getPackageName(), 0);
+            if (pi != null) {
+                return APP_VERSION_NAME + "-" + pi.lastUpdateTime;
+            }
+        } catch (Throwable ignored) {
+        }
+        return APP_VERSION_NAME;
+    }
+
+    private void maybeClearStaleWebCacheOnApkUpdate(WebView wv) {
+        if (wv == null) {
+            return;
+        }
+        try {
+            SharedPreferences prefs = getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE);
+            String prev = prefs.getString(KEY_LAST_APK_UPDATE_SIG, "");
+            if (!apkUpdateSig.equals(prev)) {
+                wv.clearCache(true);
+                prefs.edit().putString(KEY_LAST_APK_UPDATE_SIG, apkUpdateSig).apply();
+            }
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private void clearSplashWindowBackgroundOnce() {
+        if (windowBgCleared) {
+            return;
+        }
+        windowBgCleared = true;
+        try {
+            Window window = getWindow();
+            if (window != null) {
+                window.setBackgroundDrawable(null);
+            }
+        } catch (Throwable ignored) {
         }
     }
 
@@ -565,6 +693,7 @@ public class MainActivity extends Activity {
         settings.setTextZoom(100);
         settings.setCacheMode(WebSettings.LOAD_DEFAULT);
         settings.setNeedInitialFocus(false);
+        settings.setOffscreenPreRaster(true);
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             wv.setRendererPriorityPolicy(WebView.RENDERER_PRIORITY_IMPORTANT, true);
         }
@@ -622,6 +751,7 @@ public class MainActivity extends Activity {
         settings.setTextZoom(100);
         settings.setCacheMode(WebSettings.LOAD_DEFAULT);
         settings.setNeedInitialFocus(false);
+        settings.setOffscreenPreRaster(true);
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             wv.setRendererPriorityPolicy(WebView.RENDERER_PRIORITY_IMPORTANT, true);
         }
@@ -705,6 +835,9 @@ public class MainActivity extends Activity {
         if (MEDIA_THUMB_PATH.equals(path)) {
             return serveMediaThumbnail(uri);
         }
+        if (MEDIA_FULL_PATH.equals(path)) {
+            return serveMediaFull(uri);
+        }
         if ("/favicon.ico".equals(path)) {
             return serveLocalAsset("www/favicon.ico");
         }
@@ -737,7 +870,14 @@ public class MainActivity extends Activity {
             String mime = guessAssetMimeType(relPath);
             String encoding = isTextMime(mime) ? "utf-8" : null;
             Map<String, String> headers = new HashMap<>();
-            headers.put("Cache-Control", "no-cache");
+            // Bundled APK subresources are immutable per APK install (WebView cache is cleared on APK update),
+            // enabling Chromium's V8 compiled-bytecode and stylesheet cache across launches.
+            if ("www/index.html".equals(relPath)) {
+                headers.put("Cache-Control", "no-cache");
+            } else {
+                headers.put("Cache-Control", "public, max-age=31536000, immutable");
+                headers.put("ETag", "\"" + apkUpdateSig + "-" + Integer.toHexString(relPath.hashCode()) + "\"");
+            }
             headers.put("X-Content-Type-Options", "nosniff");
             return new WebResourceResponse(mime, encoding, 200, "OK", headers, in);
         } catch (IOException ignored) {
@@ -840,6 +980,7 @@ public class MainActivity extends Activity {
                 activity.localOriginActive = true;
                 activity.localPageLoaded = true;
                 activity.applyWebViewInsetsOrPadding(true);
+                activity.clearSplashWindowBackgroundOnce();
 
                 activity.mainHandler.postDelayed(() -> {
                     String uriStr = activity.consumePendingPairUri();
@@ -1056,6 +1197,19 @@ public class MainActivity extends Activity {
 
     @Override
     protected void onActivityResult(int requestCode, int resultCode, Intent data) {
+        if (requestCode == REQ_UNKNOWN_APP_SOURCES) {
+            String apkName = pendingInstallApkName;
+            if (apkName != null && getPackageManager().canRequestPackageInstalls()) {
+                File apkFile = new File(ApkUpdateProvider.getUpdatesDir(this), apkName);
+                if (apkFile.isFile()) {
+                    launchApkInstaller(apkFile);
+                } else {
+                    pendingInstallApkName = null;
+                    emitUpdateStage("error", "更新包缓存已失效，请重新下载");
+                }
+            }
+            return;
+        }
         if (requestCode == QR_SCAN_REQUEST_CODE) {
             if (resultCode == Activity.RESULT_OK && data != null) {
                 String qrText = data.getStringExtra(QrScannerActivity.EXTRA_QR_TEXT);
@@ -1273,6 +1427,7 @@ public class MainActivity extends Activity {
                         item.put("size", size);
                         item.put("mime", mime);
                         item.put("thumbUrl", VIRTUAL_APP_ORIGIN + MEDIA_THUMB_PATH + "?id=" + id);
+                        item.put("fullUrl", VIRTUAL_APP_ORIGIN + MEDIA_FULL_PATH + "?id=" + id);
                         items.put(item);
                         count++;
                     }
@@ -1374,6 +1529,41 @@ public class MainActivity extends Activity {
         }
     }
 
+    private WebResourceResponse serveMediaFull(Uri uri) {
+        if (inOfficialWebMode || !localOriginActive) {
+            return makeStatusResponse(403, "Forbidden");
+        }
+        try {
+            String idStr = uri.getQueryParameter("id");
+            if (idStr == null || idStr.isEmpty()) {
+                return makeStatusResponse(404, "Not Found");
+            }
+            long id = Long.parseLong(idStr.trim());
+            if (id < 0L) {
+                return makeStatusResponse(404, "Not Found");
+            }
+            Uri contentUri = ContentUris.withAppendedId(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, id);
+            InputStream is = getContentResolver().openInputStream(contentUri);
+            if (is == null) {
+                return makeStatusResponse(404, "Not Found");
+            }
+            String mime = null;
+            try {
+                mime = getContentResolver().getType(contentUri);
+            } catch (Exception ignored) {
+            }
+            if (mime == null || mime.trim().isEmpty() || !mime.toLowerCase().startsWith("image/")) {
+                mime = "image/jpeg";
+            }
+            Map<String, String> headers = new HashMap<>();
+            headers.put("Cache-Control", "private, max-age=300");
+            headers.put("X-Content-Type-Options", "nosniff");
+            return new WebResourceResponse(mime, null, 200, "OK", headers, is);
+        } catch (Throwable ignored) {
+            return makeStatusResponse(404, "Not Found");
+        }
+    }
+
     private void uploadMediaImageAsync(
             long mediaId,
             String filename,
@@ -1421,83 +1611,133 @@ public class MainActivity extends Activity {
             this.cbId = cbId;
         }
 
+        private long resolveContentLength(Uri contentUri) {
+            try (AssetFileDescriptor afd = activity.getContentResolver().openAssetFileDescriptor(contentUri, "r")) {
+                if (afd != null) {
+                    long len = afd.getLength();
+                    if (len >= 0L) {
+                        return len;
+                    }
+                }
+            } catch (Throwable ignored) {
+            }
+            return -1L;
+        }
+
         @Override
         public void run() {
-            HttpURLConnection conn = null;
-            try {
-                Uri contentUri = ContentUris.withAppendedId(
-                        MediaStore.Images.Media.EXTERNAL_CONTENT_URI, mediaId);
-                String safeName = (filename == null || filename.trim().isEmpty())
-                        ? ("IMG_" + mediaId + ".jpg")
-                        : filename.trim().replace("\"", "_").replace("\r", "").replace("\n", "");
-                String mime = activity.getContentResolver().getType(contentUri);
-                if (mime == null || mime.trim().isEmpty()) {
-                    mime = activity.guessMimeType(safeName);
-                }
+            Uri contentUri = ContentUris.withAppendedId(
+                    MediaStore.Images.Media.EXTERNAL_CONTENT_URI, mediaId);
+            String safeName = (filename == null || filename.trim().isEmpty())
+                    ? ("IMG_" + mediaId + ".jpg")
+                    : filename.trim().replace("\"", "_").replace("\r", "").replace("\n", "");
+            String mime = activity.getContentResolver().getType(contentUri);
+            if (mime == null || mime.trim().isEmpty()) {
+                mime = activity.guessMimeType(safeName);
+            }
+            long fileLen = resolveContentLength(contentUri);
+            final int maxAttempts = 3;
+            String lastErr = "上传失败";
 
-                String boundary = "----AgyMobileBoundary" + System.currentTimeMillis();
-                byte[] headerBytes = (
-                        "--" + boundary + "\r\n"
-                                + "Content-Disposition: form-data; name=\"file\"; filename=\"" + safeName + "\"\r\n"
-                                + "Content-Type: " + mime + "\r\n\r\n"
-                ).getBytes(StandardCharsets.UTF_8);
-                byte[] footerBytes = ("\r\n--" + boundary + "--\r\n").getBytes(StandardCharsets.UTF_8);
+            for (int attempt = 1; attempt <= maxAttempts; attempt++) {
+                HttpURLConnection conn = null;
+                try {
+                    String boundary = "----AgyMobileBoundary" + System.currentTimeMillis() + "_" + attempt;
+                    byte[] headerBytes = (
+                            "--" + boundary + "\r\n"
+                                    + "Content-Disposition: form-data; name=\"file\"; filename=\"" + safeName + "\"\r\n"
+                                    + "Content-Type: " + mime + "\r\n\r\n"
+                    ).getBytes(StandardCharsets.UTF_8);
+                    byte[] footerBytes = ("\r\n--" + boundary + "--\r\n").getBytes(StandardCharsets.UTF_8);
 
-                conn = (HttpURLConnection) new URL(uploadUrl).openConnection();
-                conn.setInstanceFollowRedirects(false);
-                conn.setDoOutput(true);
-                conn.setRequestMethod("POST");
-                conn.setConnectTimeout(15000);
-                conn.setReadTimeout(120000);
-                conn.setChunkedStreamingMode(65536);
-                conn.setRequestProperty("Content-Type", "multipart/form-data; boundary=" + boundary);
-                if (token != null && !token.isEmpty()) {
-                    conn.setRequestProperty("Authorization", "Bearer " + token);
-                }
-
-                try (InputStream in = activity.getContentResolver().openInputStream(contentUri);
-                     OutputStream out = conn.getOutputStream()) {
-                    if (in == null) {
-                        throw new RuntimeException("无法读取原图文件");
+                    conn = (HttpURLConnection) new URL(uploadUrl).openConnection();
+                    conn.setInstanceFollowRedirects(false);
+                    conn.setDoOutput(true);
+                    conn.setUseCaches(false);
+                    conn.setRequestMethod("POST");
+                    conn.setConnectTimeout(20000);
+                    conn.setReadTimeout(120000);
+                    // Prevent Android's HttpURLConnection pool from reusing stale sockets across 5G / tunnel transitions
+                    conn.setRequestProperty("Connection", "close");
+                    conn.setRequestProperty("Accept", "application/json");
+                    conn.setRequestProperty("Content-Type", "multipart/form-data; boundary=" + boundary);
+                    if (token != null && !token.isEmpty()) {
+                        conn.setRequestProperty("Authorization", "Bearer " + token);
                     }
-                    out.write(headerBytes);
-                    byte[] buf = new byte[32768];
-                    int n;
-                    while ((n = in.read(buf)) != -1) {
-                        out.write(buf, 0, n);
-                    }
-                    out.write(footerBytes);
-                    out.flush();
-                }
 
-                int code = conn.getResponseCode();
-                InputStream respIn = (code >= 200 && code < 300)
-                        ? conn.getInputStream()
-                        : conn.getErrorStream();
-                ByteArrayOutputStream respBuf = new ByteArrayOutputStream();
-                if (respIn != null) {
-                    try (InputStream rin = respIn) {
-                        byte[] buf = new byte[8192];
+                    long totalLen = (fileLen >= 0L)
+                            ? ((long) headerBytes.length + fileLen + (long) footerBytes.length)
+                            : -1L;
+                    if (totalLen >= 0L) {
+                        conn.setFixedLengthStreamingMode(totalLen);
+                    } else {
+                        conn.setChunkedStreamingMode(65536);
+                    }
+
+                    try (InputStream in = activity.getContentResolver().openInputStream(contentUri);
+                         OutputStream out = conn.getOutputStream()) {
+                        if (in == null) {
+                            throw new RuntimeException("无法读取原图文件");
+                        }
+                        out.write(headerBytes);
+                        byte[] buf = new byte[32768];
                         int n;
-                        while ((n = rin.read(buf)) != -1) {
-                            respBuf.write(buf, 0, n);
+                        while ((n = in.read(buf)) != -1) {
+                            out.write(buf, 0, n);
+                        }
+                        out.write(footerBytes);
+                        out.flush();
+                    }
+
+                    int code = conn.getResponseCode();
+                    InputStream respIn = (code >= 200 && code < 300)
+                            ? conn.getInputStream()
+                            : conn.getErrorStream();
+                    ByteArrayOutputStream respBuf = new ByteArrayOutputStream();
+                    if (respIn != null) {
+                        try (InputStream rin = respIn) {
+                            byte[] buf = new byte[8192];
+                            int n;
+                            while ((n = rin.read(buf)) != -1) {
+                                respBuf.write(buf, 0, n);
+                            }
+                        }
+                    }
+                    String body = respBuf.toString("UTF-8");
+                    if (code >= 200 && code < 300) {
+                        activity.deliverNativeUploadDone(cbId, body, "");
+                        return;
+                    }
+                    lastErr = "HTTP " + code + (body.isEmpty() ? "" : (": " + body));
+                    boolean retryableHttp = (code == 408 || code == 429 || code == 502 || code == 503 || code == 504 || code == 520 || code == 522 || code == 524);
+                    if (!retryableHttp || attempt >= maxAttempts) {
+                        activity.deliverNativeUploadDone(cbId, "", lastErr);
+                        return;
+                    }
+                } catch (Throwable t) {
+                    lastErr = t.getMessage() != null ? t.getMessage() : t.getClass().getSimpleName();
+                    boolean nonRetryable = (t instanceof SecurityException) || (t instanceof IllegalArgumentException);
+                    if (nonRetryable || attempt >= maxAttempts) {
+                        activity.deliverNativeUploadDone(cbId, "", lastErr);
+                        return;
+                    }
+                } finally {
+                    if (conn != null) {
+                        try {
+                            conn.disconnect();
+                        } catch (Throwable ignored) {
                         }
                     }
                 }
-                String body = respBuf.toString("UTF-8");
-                if (code < 200 || code >= 300) {
-                    activity.deliverNativeUploadDone(cbId, "", "HTTP " + code + (body.isEmpty() ? "" : (": " + body)));
+                try {
+                    Thread.sleep(attempt == 1 ? 700L : 1500L);
+                } catch (InterruptedException ie) {
+                    Thread.currentThread().interrupt();
+                    activity.deliverNativeUploadDone(cbId, "", lastErr);
                     return;
                 }
-                activity.deliverNativeUploadDone(cbId, body, "");
-            } catch (Throwable t) {
-                String msg = t.getMessage() != null ? t.getMessage() : t.getClass().getSimpleName();
-                activity.deliverNativeUploadDone(cbId, "", msg);
-            } finally {
-                if (conn != null) {
-                    conn.disconnect();
-                }
             }
+            activity.deliverNativeUploadDone(cbId, "", lastErr);
         }
     }
 
@@ -1735,8 +1975,19 @@ public class MainActivity extends Activity {
         }
     }
 
-    @SuppressWarnings("deprecation")
     private void performHaptic(String kind) {
+        if (hapticExecutor.isShutdown()) {
+            return;
+        }
+        final String reqKind = kind;
+        try {
+            hapticExecutor.execute(() -> performHapticInternal(reqKind));
+        } catch (Throwable ignored) {
+        }
+    }
+
+    @SuppressWarnings("deprecation")
+    private void performHapticInternal(String kind) {
         try {
             if (!vibratorResolved) {
                 vibratorResolved = true;
@@ -2170,38 +2421,588 @@ public class MainActivity extends Activity {
         }
     }
 
+    private void invalidatePairedHostOriginsCache() {
+        synchronized (pairedOriginsLock) {
+            cachedPairedConfigRaw = null;
+            cachedPairedOrigins = Collections.emptySet();
+        }
+    }
+
+    private Set<String> getPairedHostOrigins() {
+        SharedPreferences prefs = getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE);
+        String raw = prefs.getString(KEY_CONFIG_JSON, "");
+        if (raw == null) {
+            raw = "";
+        }
+        synchronized (pairedOriginsLock) {
+            if (raw.equals(cachedPairedConfigRaw) && cachedPairedOrigins != null) {
+                return cachedPairedOrigins;
+            }
+            if (raw.trim().isEmpty()) {
+                cachedPairedOrigins = Collections.emptySet();
+                cachedPairedConfigRaw = raw;
+                return cachedPairedOrigins;
+            }
+            Set<String> origins = new HashSet<>();
+            try {
+                JSONObject cfg = new JSONObject(raw);
+                JSONArray hosts = cfg.optJSONArray("hosts");
+                if (hosts != null) {
+                    for (int i = 0; i < hosts.length(); i++) {
+                        JSONObject h = hosts.optJSONObject(i);
+                        if (h != null) {
+                            String hostOrigin = extractOrigin(h.optString("url", ""));
+                            if (hostOrigin != null) {
+                                origins.add(hostOrigin);
+                            }
+                        }
+                    }
+                }
+                String legacyUrl = cfg.optString("serverUrl", "");
+                if (!legacyUrl.isEmpty()) {
+                    String legOrigin = extractOrigin(legacyUrl);
+                    if (legOrigin != null) {
+                        origins.add(legOrigin);
+                    }
+                }
+            } catch (Exception ignored) {
+                return Collections.emptySet();
+            }
+            Set<String> immutable = Collections.unmodifiableSet(origins);
+            cachedPairedOrigins = immutable;
+            cachedPairedConfigRaw = raw;
+            return immutable;
+        }
+    }
+
     private boolean isPairedHostOrigin(String targetUrl) {
         String targetOrigin = extractOrigin(targetUrl);
         if (targetOrigin == null) {
             return false;
         }
-        SharedPreferences prefs = getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE);
-        String raw = prefs.getString(KEY_CONFIG_JSON, "");
-        if (raw == null || raw.trim().isEmpty()) {
+        return getPairedHostOrigins().contains(targetOrigin);
+    }
+
+    private void emitUpdateEvent(JSONObject payload) {
+        if (payload == null) {
+            return;
+        }
+        final String json = payload.toString();
+        mainHandler.post(() -> {
+            if (webView == null || inOfficialWebMode || isDestroyed()) {
+                return;
+            }
+            webView.evaluateJavascript(
+                    "window.__agyUpdateEvent && window.__agyUpdateEvent(" + json + ");",
+                    null);
+        });
+    }
+
+    private void emitUpdateStage(String stage, String message) {
+        try {
+            JSONObject payload = new JSONObject();
+            payload.put("stage", stage);
+            if (message != null && !message.isEmpty()) {
+                payload.put("message", message);
+            }
+            emitUpdateEvent(payload);
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private void emitUpdateProgress(long bytes, long total) {
+        try {
+            JSONObject payload = new JSONObject();
+            payload.put("stage", "downloading");
+            payload.put("bytes", Math.max(0L, bytes));
+            long safeTotal = Math.max(0L, total);
+            payload.put("total", safeTotal);
+            int percent = safeTotal > 0L
+                    ? (int) Math.min(100L, Math.max(0L, (bytes * 100L) / safeTotal))
+                    : 0;
+            payload.put("percent", percent);
+            emitUpdateEvent(payload);
+        } catch (Throwable ignored) {
+        }
+    }
+
+    @SuppressWarnings("deprecation")
+    private PackageInfo getSelfPackageInfo() throws PackageManager.NameNotFoundException {
+        PackageManager pm = getPackageManager();
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            return pm.getPackageInfo(getPackageName(), PackageManager.PackageInfoFlags.of(0L));
+        }
+        return pm.getPackageInfo(getPackageName(), 0);
+    }
+
+    @SuppressWarnings("deprecation")
+    private PackageInfo parseApkArchiveInfo(String archivePath) {
+        PackageManager pm = getPackageManager();
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            return pm.getPackageArchiveInfo(archivePath, PackageManager.PackageInfoFlags.of(0L));
+        }
+        return pm.getPackageArchiveInfo(archivePath, 0);
+    }
+
+    @SuppressWarnings("deprecation")
+    private String getAppVersionInfoJson() {
+        JSONObject out = new JSONObject();
+        try {
+            long versionCode = 0L;
+            String versionName = APP_VERSION_NAME;
+            try {
+                PackageInfo info = getSelfPackageInfo();
+                if (info != null) {
+                    versionCode = Build.VERSION.SDK_INT >= 28
+                            ? info.getLongVersionCode()
+                            : (long) info.versionCode;
+                    if (info.versionName != null && !info.versionName.trim().isEmpty()) {
+                        versionName = info.versionName;
+                    }
+                }
+            } catch (Throwable ignored) {
+            }
+            boolean canInstall = false;
+            try {
+                canInstall = getPackageManager().canRequestPackageInstalls();
+            } catch (Throwable ignored) {
+            }
+            boolean hasPending = false;
+            String apkName = pendingInstallApkName;
+            if (apkName != null && !apkName.isEmpty()) {
+                File f = new File(ApkUpdateProvider.getUpdatesDir(this), apkName);
+                if (f.isFile()) {
+                    hasPending = true;
+                } else {
+                    pendingInstallApkName = null;
+                }
+            }
+            out.put("versionCode", versionCode);
+            out.put("versionName", versionName);
+            out.put("packageName", getPackageName());
+            out.put("canInstallPackages", canInstall);
+            out.put("pendingInstall", hasPending);
+        } catch (Throwable ignored) {
+        }
+        return out.toString();
+    }
+
+    private boolean isValidApkUpdateUrl(String downloadUrl) {
+        if (downloadUrl == null || downloadUrl.trim().isEmpty()) {
+            return false;
+        }
+        String trimmed = downloadUrl.trim();
+        if (!isPairedHostOrigin(trimmed)) {
             return false;
         }
         try {
-            JSONObject cfg = new JSONObject(raw);
-            JSONArray hosts = cfg.optJSONArray("hosts");
-            if (hosts != null) {
-                for (int i = 0; i < hosts.length(); i++) {
-                    JSONObject h = hosts.optJSONObject(i);
-                    if (h != null) {
-                        String hostOrigin = extractOrigin(h.optString("url", ""));
-                        if (targetOrigin.equals(hostOrigin)) {
-                            return true;
+            Uri uri = Uri.parse(trimmed);
+            if (uri == null || uri.getUserInfo() != null) {
+                return false;
+            }
+            String path = uri.getPath();
+            if (path == null || path.isEmpty()
+                    || path.contains("..")
+                    || path.indexOf('\\') >= 0
+                    || path.indexOf('\0') >= 0) {
+                return false;
+            }
+            return path.endsWith("/download/apk");
+        } catch (Exception ignored) {
+            return false;
+        }
+    }
+
+    private static String sanitizeUpdateApkFilename(String rawName) {
+        if (rawName == null || rawName.trim().isEmpty()) {
+            return DEFAULT_UPDATE_APK_NAME;
+        }
+        String name = rawName.trim().replaceAll("[^A-Za-z0-9._-]+", "_");
+        while (name.contains("..")) {
+            name = name.replace("..", "_");
+        }
+        while (name.startsWith(".")) {
+            name = name.substring(1);
+        }
+        if (name.isEmpty()) {
+            return DEFAULT_UPDATE_APK_NAME;
+        }
+        if (name.toLowerCase(Locale.US).endsWith(".apk")) {
+            name = name.substring(0, name.length() - 4) + ".apk";
+        } else {
+            name = name + ".apk";
+        }
+        if (name.length() <= 4) {
+            return DEFAULT_UPDATE_APK_NAME;
+        }
+        if (name.length() > 96) {
+            name = name.substring(0, 92) + ".apk";
+        }
+        if (!SAFE_UPDATE_APK_NAME.matcher(name).matches() || name.startsWith(".")) {
+            return DEFAULT_UPDATE_APK_NAME;
+        }
+        return name;
+    }
+
+    private static String toHexLower(byte[] bytes) {
+        if (bytes == null) {
+            return "";
+        }
+        char[] hexChars = "0123456789abcdef".toCharArray();
+        char[] out = new char[bytes.length * 2];
+        for (int i = 0; i < bytes.length; i++) {
+            int v = bytes[i] & 0xFF;
+            out[i * 2] = hexChars[v >>> 4];
+            out[i * 2 + 1] = hexChars[v & 0x0F];
+        }
+        return new String(out);
+    }
+
+    private static void safeDeleteFile(File f) {
+        if (f != null && f.exists()) {
+            try {
+                //noinspection ResultOfMethodCallIgnored
+                f.delete();
+            } catch (Throwable ignored) {
+            }
+        }
+    }
+
+    private static boolean moveFileAtomically(File src, File dst) {
+        safeDeleteFile(dst);
+        if (src.renameTo(dst)) {
+            return true;
+        }
+        try {
+            Files.move(src.toPath(), dst.toPath(), StandardCopyOption.REPLACE_EXISTING);
+            return dst.isFile();
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
+    private void disconnectActiveUpdateConnAsync() {
+        final HttpURLConnection conn = activeUpdateConn;
+        if (conn == null) {
+            return;
+        }
+        Thread t = new Thread(() -> {
+            try {
+                conn.disconnect();
+            } catch (Throwable ignored) {
+            }
+        }, "AgyApkCancel");
+        t.setDaemon(true);
+        t.start();
+    }
+
+    private void cancelApkUpdateDownloadInternal() {
+        updateCancelRequested = true;
+        disconnectActiveUpdateConnAsync();
+    }
+
+    private boolean startApkUpdateDownloadInternal(
+            String downloadUrl,
+            String bearerToken,
+            String expectedSha256,
+            String apkFileName) {
+        if (!isValidApkUpdateUrl(downloadUrl)) {
+            emitUpdateStage("error", "更新下载地址未通过配对主机或路径安全校验");
+            return false;
+        }
+        final String safeFileName = sanitizeUpdateApkFilename(apkFileName);
+        final String trimmedUrl = downloadUrl.trim();
+        final String cleanToken = bearerToken != null ? bearerToken.trim() : "";
+        final String cleanExpectedSha = expectedSha256 != null ? expectedSha256.trim().toLowerCase(Locale.US) : "";
+
+        synchronized (updateStateLock) {
+            if (updateInFlight || updateExecutor.isShutdown()) {
+                return false;
+            }
+            updateInFlight = true;
+            updateCancelRequested = false;
+        }
+
+        try {
+            updateExecutor.execute(() -> runApkUpdateDownload(
+                    trimmedUrl, cleanToken, cleanExpectedSha, safeFileName));
+            return true;
+        } catch (Throwable t) {
+            synchronized (updateStateLock) {
+                updateInFlight = false;
+            }
+            emitUpdateStage("error", "无法启动更新下载任务");
+            return false;
+        }
+    }
+
+    private void runApkUpdateDownload(
+            String initialUrl,
+            String bearerToken,
+            String expectedSha256,
+            String safeFileName) {
+        HttpURLConnection conn = null;
+        File partFile = null;
+        File verifyFile = null;
+        try {
+            File updatesDir = ApkUpdateProvider.getUpdatesDir(this);
+            if (!updatesDir.exists() && !updatesDir.mkdirs()) {
+                throw new IOException("无法创建更新缓存目录");
+            }
+            pendingInstallApkName = null;
+
+            File[] existing = updatesDir.listFiles();
+            if (existing != null) {
+                for (File f : existing) {
+                    if (f != null && f.isFile()) {
+                        String n = f.getName();
+                        if (n.endsWith(".apk") || n.endsWith(".part")) {
+                            safeDeleteFile(f);
                         }
                     }
                 }
             }
-            String legacyUrl = cfg.optString("serverUrl", "");
-            if (!legacyUrl.isEmpty() && targetOrigin.equals(extractOrigin(legacyUrl))) {
-                return true;
+
+            String initialOrigin = extractOrigin(initialUrl);
+            if (initialOrigin == null) {
+                throw new SecurityException("无效的更新源地址");
             }
-        } catch (Exception ignored) {
+
+            String currentUrl = initialUrl;
+            int statusCode = -1;
+            for (int hop = 0; hop <= MAX_APK_UPDATE_REDIRECTS; hop++) {
+                if (updateCancelRequested || Thread.currentThread().isInterrupted()) {
+                    emitUpdateStage("cancelled", null);
+                    return;
+                }
+                HttpURLConnection nextConn = (HttpURLConnection) new URL(currentUrl).openConnection();
+                nextConn.setInstanceFollowRedirects(false);
+                nextConn.setRequestMethod("GET");
+                nextConn.setConnectTimeout(15000);
+                nextConn.setReadTimeout(30000);
+                nextConn.setUseCaches(false);
+                nextConn.setRequestProperty("Connection", "close");
+                nextConn.setRequestProperty("Accept", ApkUpdateProvider.APK_MIME_TYPE + ", application/octet-stream");
+                if (!bearerToken.isEmpty()) {
+                    nextConn.setRequestProperty("Authorization", "Bearer " + bearerToken);
+                }
+                conn = nextConn;
+                activeUpdateConn = nextConn;
+
+                statusCode = conn.getResponseCode();
+                if (statusCode == HttpURLConnection.HTTP_MOVED_PERM
+                        || statusCode == HttpURLConnection.HTTP_MOVED_TEMP
+                        || statusCode == HttpURLConnection.HTTP_SEE_OTHER
+                        || statusCode == 307
+                        || statusCode == 308) {
+                    String location = conn.getHeaderField("Location");
+                    conn.disconnect();
+                    activeUpdateConn = null;
+                    conn = null;
+                    if (location == null || location.trim().isEmpty() || hop == MAX_APK_UPDATE_REDIRECTS) {
+                        throw new IOException("更新下载重定向无效或次数过多");
+                    }
+                    String resolvedUrl = new URL(new URL(currentUrl), location.trim()).toString();
+                    String nextOrigin = extractOrigin(resolvedUrl);
+                    if (nextOrigin == null
+                            || !nextOrigin.equals(initialOrigin)
+                            || !isPairedHostOrigin(resolvedUrl)) {
+                        throw new SecurityException("已阻止跨源更新下载重定向");
+                    }
+                    currentUrl = resolvedUrl;
+                    continue;
+                }
+                break;
+            }
+
+            if (conn == null || statusCode != HttpURLConnection.HTTP_OK) {
+                throw new IOException("更新包下载失败 (HTTP " + statusCode + ")");
+            }
+
+            long contentLength = conn.getContentLengthLong();
+            if (contentLength > MAX_APK_UPDATE_BYTES) {
+                throw new IOException("更新包体积超过 50MB 安全限制");
+            }
+            String headerSha256 = conn.getHeaderField("X-APK-SHA256");
+            String cleanHeaderSha = headerSha256 != null ? headerSha256.trim().toLowerCase(Locale.US) : "";
+
+            partFile = new File(updatesDir, safeFileName + ".part");
+            // Hidden .apk staging path ensures Android 11+ ParsingPackageUtils.isApkFile() succeeds
+            // while remaining strictly inaccessible through ApkUpdateProvider (rejects leading '.').
+            verifyFile = new File(updatesDir, ".verify-" + safeFileName);
+            File finalFile = new File(updatesDir, safeFileName);
+            safeDeleteFile(partFile);
+            safeDeleteFile(verifyFile);
+
+            emitUpdateProgress(0L, Math.max(0L, contentLength));
+
+            MessageDigest sha256 = MessageDigest.getInstance("SHA-256");
+            long downloaded = 0L;
+            long lastEmitTime = SystemClock.elapsedRealtime();
+            long lastEmitBytes = 0L;
+
+            try (InputStream in = conn.getInputStream();
+                 FileOutputStream out = new FileOutputStream(partFile)) {
+                byte[] buf = new byte[16384];
+                int read;
+                while ((read = in.read(buf)) != -1) {
+                    if (updateCancelRequested || Thread.currentThread().isInterrupted()) {
+                        break;
+                    }
+                    downloaded += read;
+                    if (downloaded > MAX_APK_UPDATE_BYTES) {
+                        throw new IOException("更新包体积超过 50MB 安全限制");
+                    }
+                    out.write(buf, 0, read);
+                    sha256.update(buf, 0, read);
+
+                    long now = SystemClock.elapsedRealtime();
+                    if (now - lastEmitTime >= 120L || downloaded - lastEmitBytes >= 32768L) {
+                        emitUpdateProgress(downloaded, contentLength > 0L ? contentLength : 0L);
+                        lastEmitTime = now;
+                        lastEmitBytes = downloaded;
+                    }
+                }
+                out.flush();
+            }
+
+            if (updateCancelRequested || Thread.currentThread().isInterrupted()) {
+                safeDeleteFile(partFile);
+                emitUpdateStage("cancelled", null);
+                return;
+            }
+            if (downloaded <= 0L) {
+                safeDeleteFile(partFile);
+                emitUpdateStage("error", "下载的更新包为空");
+                return;
+            }
+            if (contentLength > 0L && downloaded != contentLength) {
+                safeDeleteFile(partFile);
+                emitUpdateStage("error", "更新包下载不完整，请重试");
+                return;
+            }
+
+            emitUpdateProgress(downloaded, downloaded);
+            emitUpdateStage("verifying", null);
+
+            String computedSha256 = toHexLower(sha256.digest());
+            if (!expectedSha256.isEmpty() && !computedSha256.equals(expectedSha256)) {
+                safeDeleteFile(partFile);
+                emitUpdateStage("error", "安装包校验失败（SHA-256 不匹配）");
+                return;
+            }
+            if (!cleanHeaderSha.isEmpty() && !computedSha256.equals(cleanHeaderSha)) {
+                safeDeleteFile(partFile);
+                emitUpdateStage("error", "安装包传输校验失败（响应头 SHA-256 不匹配）");
+                return;
+            }
+
+            if (!moveFileAtomically(partFile, verifyFile)) {
+                safeDeleteFile(partFile);
+                safeDeleteFile(verifyFile);
+                emitUpdateStage("error", "无法校验更新包文件");
+                return;
+            }
+
+            PackageInfo archiveInfo = parseApkArchiveInfo(verifyFile.getAbsolutePath());
+            if (archiveInfo == null
+                    || !"com.antigravity.mobile".equals(archiveInfo.packageName)
+                    || !getPackageName().equals(archiveInfo.packageName)) {
+                safeDeleteFile(verifyFile);
+                emitUpdateStage("error", "更新包解析失败或应用包名不匹配");
+                return;
+            }
+
+            if (updateCancelRequested || Thread.currentThread().isInterrupted()) {
+                safeDeleteFile(verifyFile);
+                emitUpdateStage("cancelled", null);
+                return;
+            }
+
+            if (!moveFileAtomically(verifyFile, finalFile)) {
+                safeDeleteFile(verifyFile);
+                emitUpdateStage("error", "无法保存更新包文件");
+                return;
+            }
+
+            pendingInstallApkName = safeFileName;
+            mainHandler.post(() -> launchApkInstaller(finalFile));
+        } catch (Throwable t) {
+            safeDeleteFile(partFile);
+            safeDeleteFile(verifyFile);
+            if (updateCancelRequested || Thread.currentThread().isInterrupted()) {
+                emitUpdateStage("cancelled", null);
+            } else {
+                String msg = t.getMessage();
+                if (msg == null || msg.trim().isEmpty()) {
+                    msg = t.getClass().getSimpleName();
+                }
+                emitUpdateStage("error", msg);
+            }
+        } finally {
+            activeUpdateConn = null;
+            if (conn != null) {
+                try {
+                    conn.disconnect();
+                } catch (Throwable ignored) {
+                }
+            }
+            synchronized (updateStateLock) {
+                updateInFlight = false;
+            }
+        }
+    }
+
+    private void launchApkInstaller(File apkFile) {
+        if (isFinishing() || isDestroyed()) {
+            return;
+        }
+        if (apkFile == null || !apkFile.isFile()) {
+            pendingInstallApkName = null;
+            emitUpdateStage("error", "更新包文件不存在，请重新下载");
+            return;
+        }
+        if (!getPackageManager().canRequestPackageInstalls()) {
+            emitUpdateStage("permission_required", "请在系统设置中允许安装未知应用，返回后将自动继续安装");
+            try {
+                Intent permIntent = new Intent(
+                        Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+                        Uri.parse("package:" + getPackageName()));
+                startActivityForResult(permIntent, REQ_UNKNOWN_APP_SOURCES);
+            } catch (Exception e) {
+                emitUpdateStage("error", "无法打开安装未知应用权限设置：" + e.getMessage());
+            }
+            return;
+        }
+        try {
+            Uri contentUri = new Uri.Builder()
+                    .scheme("content")
+                    .authority(ApkUpdateProvider.AUTHORITY)
+                    .appendPath(apkFile.getName())
+                    .build();
+            emitUpdateStage("installing", null);
+            Intent installIntent = new Intent(Intent.ACTION_VIEW);
+            installIntent.setDataAndType(contentUri, ApkUpdateProvider.APK_MIME_TYPE);
+            installIntent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_ACTIVITY_NEW_TASK);
+            startActivity(installIntent);
+        } catch (Exception e) {
+            emitUpdateStage("error", "无法启动系统安装程序：" + e.getMessage());
+        }
+    }
+
+    private boolean triggerPendingApkInstallInternal() {
+        String apkName = pendingInstallApkName;
+        if (apkName == null || apkName.isEmpty()) {
             return false;
         }
-        return false;
+        File apkFile = new File(ApkUpdateProvider.getUpdatesDir(this), apkName);
+        if (!apkFile.isFile()) {
+            pendingInstallApkName = null;
+            emitUpdateStage("error", "更新包缓存已失效，请重新下载");
+            return false;
+        }
+        mainHandler.post(() -> launchApkInstaller(apkFile));
+        return true;
     }
 
     private static final class AndroidBridge {
@@ -2225,8 +3026,10 @@ public class MainActivity extends Activity {
             if (!activity.isBridgeCallAllowed()) {
                 return;
             }
+            String safeJson = json == null ? "" : json;
             SharedPreferences prefs = activity.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE);
-            prefs.edit().putString(KEY_CONFIG_JSON, json == null ? "" : json).apply();
+            prefs.edit().putString(KEY_CONFIG_JSON, safeJson).apply();
+            activity.invalidatePairedHostOriginsCache();
         }
 
         @JavascriptInterface
@@ -2248,7 +3051,7 @@ public class MainActivity extends Activity {
             if (!activity.isBridgeCallAllowed()) {
                 return;
             }
-            activity.mainHandler.post(() -> activity.performHaptic(kind));
+            activity.performHaptic(kind);
         }
 
         @JavascriptInterface
@@ -2347,6 +3150,44 @@ public class MainActivity extends Activity {
         @JavascriptInterface
         public String getAppVersion() {
             return APP_VERSION_NAME;
+        }
+
+        @JavascriptInterface
+        public String getAppVersionInfo() {
+            if (!activity.isBridgeCallAllowed()) {
+                return "{}";
+            }
+            return activity.getAppVersionInfoJson();
+        }
+
+        @JavascriptInterface
+        public boolean startApkUpdateDownload(
+                String downloadUrl,
+                String bearerToken,
+                String expectedSha256,
+                String apkFileName) {
+            if (!activity.isBridgeCallAllowed()) {
+                activity.emitUpdateStage("error", "仅允许在本地应用内更新");
+                return false;
+            }
+            return activity.startApkUpdateDownloadInternal(
+                    downloadUrl, bearerToken, expectedSha256, apkFileName);
+        }
+
+        @JavascriptInterface
+        public boolean triggerPendingApkInstall() {
+            if (!activity.isBridgeCallAllowed()) {
+                return false;
+            }
+            return activity.triggerPendingApkInstallInternal();
+        }
+
+        @JavascriptInterface
+        public void cancelApkUpdateDownload() {
+            if (!activity.isBridgeCallAllowed()) {
+                return;
+            }
+            activity.cancelApkUpdateDownloadInternal();
         }
 
         @JavascriptInterface

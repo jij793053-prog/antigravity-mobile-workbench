@@ -1,5 +1,7 @@
 # Personal runtime config, tokens, and pairing PINs (NEVER commit!)
 mobile_config.json
+.agy_last_quota.json
+.agy_preserved_replies.json
 *.tmp
 *.log
 

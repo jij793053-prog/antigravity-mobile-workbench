@@ -1,0 +1,13 @@
+{
+  "apk_name": "Antigravity-Mobile-Universal-v2.3.apk",
+  "version_code": 34,
+  "version_name": "1.9.5",
+  "size_bytes": 830519,
+  "sha256": "1d1597e8ac57d5e677c44ab7249d37be748fc0a133ae40bf52937b83152955d3",
+  "built_at": "2026-12-03T15:19:24Z",
+  "changelog": [
+    "外包模型对齐 4 Neon / 4 Hydrogen / 4 Carbon / 自动，并新增低/中/高思考等级选择",
+    "运行记录默认隐藏旧版 BSK 失败历史并补全非今日日期，支持按需展开含旧版记录",
+    "修复外包配置切换后按钮状态刷新"
+  ]
+}

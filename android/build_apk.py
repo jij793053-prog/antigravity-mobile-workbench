@@ -6,6 +6,9 @@ Pipeline: Pillow M3 Adaptive Icons -> aapt2 compile/link -> javac --release 11 -
 
 from __future__ import annotations
 
+from datetime import datetime, timezone
+import hashlib
+import json
 import math
 import os
 import re
@@ -27,7 +30,8 @@ MANIFEST_PATH = MAIN_DIR / "AndroidManifest.xml"
 WWW_SRC_DIR = PROJECT_DIR / "www"
 BUILD_DIR = ANDROID_DIR / "build"
 DIST_DIR = PROJECT_DIR / "dist"
-OUTPUT_APK = DIST_DIR / "Antigravity-Mobile-Universal-v1.7.apk"
+OUTPUT_APK = DIST_DIR / "Antigravity-Mobile-Universal-v2.3.apk"
+LATEST_META_PATH = DIST_DIR / "latest_apk_meta.json"
 
 KEYSTORE_PATH = Path(os.environ.get("AGY_KEYSTORE_PATH", str(ANDROID_DIR / "antigravity_mobile.jks")))
 KEY_ALIAS = os.environ.get("AGY_KEY_ALIAS", "antigravity_mobile")
@@ -39,8 +43,8 @@ ZXING_JAR = Path(os.environ.get("ZXING_CORE_JAR", str(ANDROID_DIR / "libs" / "zx
 
 MIN_SDK = "26"
 TARGET_SDK = "34"
-VERSION_CODE = "18"
-VERSION_NAME = "1.7.7"
+VERSION_CODE = "34"
+VERSION_NAME = "1.9.5"
 
 
 def _version_tuple(name: str) -> tuple[int, ...]:
@@ -467,6 +471,59 @@ def ensure_keystore(keytool: str, sign_env: dict[str, str]) -> None:
     )
 
 
+def _compute_file_sha256(file_path: Path) -> str:
+    h = hashlib.sha256()
+    with file_path.open("rb") as fh:
+        for chunk in iter(lambda: fh.read(65536), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _parse_changelog_env() -> list[str]:
+    raw = os.environ.get("AGY_APK_CHANGELOG", "").strip()
+    if raw:
+        if raw.startswith("["):
+            try:
+                parsed = json.loads(raw)
+                if isinstance(parsed, list):
+                    items = [str(item).strip() for item in parsed if str(item).strip()]
+                    if items:
+                        return items
+            except Exception:
+                pass
+        items: list[str] = []
+        for chunk in re.split(r"[\r\n|]+", raw):
+            cleaned = re.sub(r"^\s*[-*•·]+\s*", "", chunk).strip()
+            if cleaned:
+                items.append(cleaned)
+        if items:
+            return items
+    return [
+        f"Antigravity Mobile v{VERSION_NAME} (build {VERSION_CODE})",
+        "包含最新客户端功能更新与稳定性修复",
+    ]
+
+
+def write_latest_apk_meta(apk_path: Path) -> dict[str, Any]:
+    size_bytes = apk_path.stat().st_size
+    sha256 = _compute_file_sha256(apk_path)
+    built_at = datetime.now(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
+    meta: dict[str, Any] = {
+        "apk_name": apk_path.name,
+        "version_code": int(VERSION_CODE),
+        "version_name": str(VERSION_NAME),
+        "size_bytes": int(size_bytes),
+        "sha256": sha256,
+        "built_at": built_at,
+        "changelog": _parse_changelog_env(),
+    }
+    LATEST_META_PATH.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = LATEST_META_PATH.with_suffix(".json.tmp")
+    tmp_path.write_text(json.dumps(meta, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    os.replace(tmp_path, LATEST_META_PATH)
+    return meta
+
+
 def build_apk() -> None:
     t0 = time.perf_counter()
 
@@ -656,10 +713,15 @@ def build_apk() -> None:
         "aapt2 dump badging",
     )
 
+    # 9. Emit latest_apk_meta.json for in-app update checks
+    meta = write_latest_apk_meta(OUTPUT_APK)
+
     elapsed = time.perf_counter() - t0
-    size_bytes = OUTPUT_APK.stat().st_size
+    size_bytes = int(meta["size_bytes"])
     print(f"\n[OK] Built signed APK in {elapsed:.2f}s")
-    print(f"[OK] Path: {OUTPUT_APK} ({size_bytes:,} bytes / {size_bytes / 1024:.1f} KB)")
+    print(f"[OK] Path   : {OUTPUT_APK} ({size_bytes:,} bytes / {size_bytes / 1024:.1f} KB)")
+    print(f"[OK] SHA-256: {meta['sha256']}")
+    print(f"[OK] Meta   : {LATEST_META_PATH}")
     print("\n--- apksigner verify ---")
     print(verify.stdout.strip())
     print("\n--- aapt2 dump badging (summary) ---")

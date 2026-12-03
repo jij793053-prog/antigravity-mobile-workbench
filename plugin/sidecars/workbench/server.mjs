@@ -32,6 +32,7 @@ const SAFE_STATIC_PATHS = new Set([
 
 const HEADER_ONLY_AUTH_PATHS = new Set([
   '/api/local-auth',
+  '/api/files/reveal',
   '/__sidecar/start-server',
   '/__sidecar/events',
   '/__sidecar/poll',

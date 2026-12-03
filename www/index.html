@@ -8,7 +8,7 @@
   <link rel="apple-touch-icon" href="./logo-app.png" />
   <link rel="manifest" href="./manifest.json" />
   <title>Antigravity 同步工作台</title>
-  <link rel="stylesheet" href="./app.css?v=1.7.7" />
+  <link rel="stylesheet" href="./app.css?v=1.9.5" />
 </head>
 <body>
   <!-- =========================================================
@@ -122,7 +122,8 @@
         <div class="collapsible-body">
           <button id="btn-welcome-alt-scan" class="m3-btn tonal full" type="button" data-i18n="welcome.altScanBtn">打开相机扫描二维码</button>
 
-          <div class="m3-segmented sm" role="tablist" data-i18n-aria="welcome.pairModeAria" aria-label="配对方式">
+          <div class="m3-segmented sm seg-animated" role="tablist" data-i18n-aria="welcome.pairModeAria" aria-label="配对方式">
+            <span class="seg-indicator" aria-hidden="true"></span>
             <button type="button" class="seg-btn active" data-welcome-tab="uri" data-i18n="welcome.tabUri">粘贴配对链接</button>
             <button type="button" class="seg-btn" data-welcome-tab="manual" data-i18n="welcome.tabManual">手动地址与令牌</button>
           </div>
@@ -229,11 +230,21 @@
           <span class="swarm-topbar-dot" aria-hidden="true"></span>
           <span id="swarm-topbar-count" class="swarm-topbar-count hidden"></span>
         </button>
+        <button id="btn-offload-status" class="offload-topbar-pill hidden" type="button" aria-haspopup="dialog" aria-controls="offload-modal" data-i18n-aria="offload.topbarAria" aria-label="查看算力外包状态">
+          <span class="offload-topbar-sparkle" aria-hidden="true">
+            <svg viewBox="0 0 24 24" width="15" height="15" fill="currentColor" aria-hidden="true">
+              <path d="M12 2C12.35 7.2 16.8 11.65 22 12C16.8 12.35 12.35 16.8 12 22C11.65 16.8 7.2 12.35 2 12C7.2 11.65 11.65 7.2 12 2Z"></path>
+            </svg>
+          </span>
+          <span class="offload-topbar-dot" aria-hidden="true"></span>
+          <span id="offload-topbar-text" class="offload-topbar-text hidden"></span>
+        </button>
         <button id="btn-new-top" class="m3-icon-btn" type="button" data-i18n-aria="topbar.newChat" data-i18n-title="topbar.newChat" aria-label="新建对话" title="新建对话">
           <svg viewBox="0 0 24 24" width="21" height="21" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
             <path d="M12 3H5a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-7"></path>
             <path d="M18.375 2.625a2.121 2.121 0 1 1 3 3L12 15l-4 1 1-4 9.375-9.375z"></path>
           </svg>
+          <span id="new-chat-draft-dot" class="badge-dot hidden" aria-hidden="true"></span>
         </button>
       </div>
     </header>
@@ -261,6 +272,13 @@
       <div id="turn-nav-list" class="turn-nav-list" role="list"></div>
     </section>
 
+    <!-- Live Syncing Pill for Locally Pre-Cached Conversations (Zero Layout Shift) -->
+    <div id="conv-sync-pill" class="conv-sync-pill" role="status" aria-live="polite" aria-hidden="true" data-mode="syncing">
+      <span class="conv-sync-spinner" aria-hidden="true"></span>
+      <span class="conv-sync-dot" aria-hidden="true"></span>
+      <span id="conv-sync-pill-text" class="conv-sync-pill-text" data-i18n="cache.syncLoading">正在加载更新对话…</span>
+    </div>
+
     <!-- Main Chat Scroll Area -->
     <main id="chat-scroll" class="chat-scroll">
       <div id="empty-state" class="empty-state">
@@ -277,49 +295,6 @@
             <polyline points="6 9 12 15 18 9"></polyline>
           </svg>
         </button>
-
-        <div class="quick-grid">
-          <button class="quick-card" type="button" data-i18n-prompt="quick.1.prompt" data-prompt="检查当前电脑的开发环境、磁盘空间和正在运行的服务状态，给我一份简洁汇报">
-            <span class="qc-icon-wrap">
-              <svg viewBox="0 0 24 24" width="19" height="19" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
-                <path d="M22 12h-4l-3 9L9 3l-3 9H2"></path>
-              </svg>
-            </span>
-            <span class="qc-title" data-i18n="quick.1.title">主机环境巡检</span>
-            <span class="qc-desc" data-i18n="quick.1.desc">查看磁盘、服务与运行状态</span>
-          </button>
-
-          <button class="quick-card" type="button" data-i18n-prompt="quick.2.prompt" data-prompt="帮我看看工作区里最近修改过哪些项目和主要文件，按时间列出摘要">
-            <span class="qc-icon-wrap">
-              <svg viewBox="0 0 24 24" width="19" height="19" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
-                <path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"></path>
-              </svg>
-            </span>
-            <span class="qc-title" data-i18n="quick.2.title">工作区动态</span>
-            <span class="qc-desc" data-i18n="quick.2.desc">浏览近期代码与修改记录</span>
-          </button>
-
-          <button class="quick-card" type="button" data-i18n-prompt="quick.3.prompt" data-prompt="帮我整理今天桌面端 Antigravity 做过的主要改动与待办事项清单">
-            <span class="qc-icon-wrap">
-              <svg viewBox="0 0 24 24" width="19" height="19" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
-                <path d="M9 11l3 3L22 4"></path>
-                <path d="M21 12v7a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11"></path>
-              </svg>
-            </span>
-            <span class="qc-title" data-i18n="quick.3.title">今日任务总结</span>
-            <span class="qc-desc" data-i18n="quick.3.desc">汇总已完成改动与进度</span>
-          </button>
-
-          <button class="quick-card" type="button" data-i18n-prompt="quick.4.prompt" data-prompt="测试一下当前直连环境是否畅通，顺便告诉我现在正在使用的模型和工作目录">
-            <span class="qc-icon-wrap">
-              <svg viewBox="0 0 24 24" width="19" height="19" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
-                <polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"></polygon>
-              </svg>
-            </span>
-            <span class="qc-title" data-i18n="quick.4.title">快速连通测试</span>
-            <span class="qc-desc" data-i18n="quick.4.desc">验证直连速度与当前模型</span>
-          </button>
-        </div>
       </div>
 
       <div id="messages-list" class="messages-list"></div>
@@ -374,13 +349,14 @@
             </button>
 
             <button id="btn-model" class="composer-model-pill" type="button" data-i18n-aria="chat.modelAria" aria-label="选择推理模型与 Orchestrator 搭配">
+              <span id="model-pill-logo" class="model-pill-logo" aria-hidden="true"></span>
               <span id="model-pill-text">Neon Med</span>
-              <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round">
+              <svg class="model-pill-chev" viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round">
                 <polyline points="6 9 12 15 18 9"></polyline>
               </svg>
             </button>
 
-            <button id="btn-swarm" class="swarm-pill" type="button" aria-pressed="false" data-i18n-title="chat.swarmTitle" title="开启或关闭 /swarm 蜂群多智能体模式">
+            <button id="btn-swarm" class="swarm-pill" type="button" tabindex="-1" aria-pressed="false" data-i18n-title="chat.swarmTitle" title="开启或关闭 /swarm 蜂群多智能体模式">
               <svg class="swarm-ic-off" viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
                 <circle cx="12" cy="5" r="2.2"></circle>
                 <circle cx="5.5" cy="17.5" r="2.2"></circle>
@@ -403,19 +379,17 @@
           </div>
 
           <div class="composer-tools-right">
-            <button id="btn-cutin" class="composer-action-pill cutin hidden" type="button" data-i18n-title="queue.cutinTitle" title="中止当前输出并立即执行此条指令 (Ctrl+Enter)">
-              <span class="cutin-bolt" aria-hidden="true">⚡</span>
-              <span data-i18n="queue.cutin">插队</span>
-            </button>
-            <button id="btn-queue-send" class="composer-action-pill queue hidden" type="button" data-i18n-title="queue.enqueueTitle" title="加入队列，等当前输出完成后自动执行 (Enter)">
-              <span data-i18n="queue.enqueue">排队</span>
+            <button id="btn-stop-compact" class="send-btn stopping compact-stop hidden" type="button" data-i18n-aria="chat.stopAria" data-i18n-title="chat.stopAria" aria-label="停止生成" title="停止生成">
+              <svg viewBox="0 0 24 24" width="14" height="14" fill="currentColor" aria-hidden="true">
+                <rect x="6" y="6" width="12" height="12" rx="3"></rect>
+              </svg>
             </button>
             <button id="btn-send" class="send-btn" type="button" data-i18n-aria="chat.sendAria" aria-label="发送">
-              <svg id="icon-send" viewBox="0 0 24 24" width="19" height="19" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round">
+              <svg id="icon-send" viewBox="0 0 24 24" width="19" height="19" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                 <line x1="12" y1="19" x2="12" y2="5"></line>
                 <polyline points="5 12 12 5 19 12"></polyline>
               </svg>
-              <svg id="icon-stop" class="hidden" viewBox="0 0 24 24" width="16" height="16" fill="currentColor">
+              <svg id="icon-stop" class="hidden" viewBox="0 0 24 24" width="16" height="16" fill="currentColor" aria-hidden="true">
                 <rect x="6" y="6" width="12" height="12" rx="3"></rect>
               </svg>
             </button>
@@ -457,16 +431,6 @@
         </svg>
       </button>
 
-      <!-- New Chat Tonal FAB-like Pill -->
-      <button id="btn-new-chat" class="drawer-new-fab" type="button">
-        <svg viewBox="0 0 24 24" width="19" height="19" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round">
-          <line x1="12" y1="5" x2="12" y2="19"></line>
-          <line x1="5" y1="12" x2="19" y2="12"></line>
-        </svg>
-        <span data-i18n="drawer.newChat">新建对话</span>
-        <span id="new-chat-draft-pill" class="drawer-draft-pill hidden" data-i18n="drawer.draft">草稿</span>
-      </button>
-
       <!-- Search Input -->
       <div class="m3-search-wrap">
         <svg class="search-ic" viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
@@ -477,7 +441,8 @@
       </div>
 
       <!-- Sidebar Conversation Source Filter Bar -->
-      <div id="conv-filter-bar" class="m3-segmented sm conv-filter-bar" role="tablist" data-i18n-aria="drawer.filterAria" aria-label="会话分类">
+      <div id="conv-filter-bar" class="m3-segmented sm seg-animated conv-filter-bar" role="tablist" data-i18n-aria="drawer.filterAria" aria-label="会话分类">
+        <span class="seg-indicator" aria-hidden="true"></span>
         <button type="button" class="seg-btn active" role="tab" aria-selected="true" data-filter="all" data-i18n="drawer.filterAll">全部</button>
         <button type="button" class="seg-btn" role="tab" aria-selected="false" data-filter="mobile" data-i18n="drawer.filterMobile">移动</button>
         <button type="button" class="seg-btn" role="tab" aria-selected="false" data-filter="desktop" data-i18n="drawer.filterDesktop">桌面</button>
@@ -516,6 +481,7 @@
           <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.604.852.997 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"></path>
         </svg>
         <span data-i18n="drawer.settings">设置与工具</span>
+        <span id="nav-settings-update-dot" class="settings-update-dot hidden" aria-hidden="true"></span>
         <svg class="drawer-util-meta" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
           <polyline points="9 18 15 12 9 6"></polyline>
         </svg>
@@ -556,7 +522,8 @@
     </div>
 
     <div class="swarm-tabs-wrap">
-      <div id="swarm-tabs" class="m3-segmented sm" role="tablist" data-i18n-aria="swarm.tabsAria" aria-label="蜂群视图切换">
+      <div id="swarm-tabs" class="m3-segmented sm seg-animated" role="tablist" data-i18n-aria="swarm.tabsAria" aria-label="蜂群视图切换">
+        <span class="seg-indicator" aria-hidden="true"></span>
         <button type="button" class="seg-btn active" role="tab" aria-selected="true" data-swarm-tab="overview" id="swarm-tab-overview" data-i18n="swarm.tabOverview">概览</button>
         <button type="button" class="seg-btn" role="tab" aria-selected="false" data-swarm-tab="board" id="swarm-tab-board" data-i18n="swarm.tabBoard">留言板</button>
         <button type="button" class="seg-btn" role="tab" aria-selected="false" data-swarm-tab="members" id="swarm-tab-members" data-i18n="swarm.tabMembers">成员</button>
@@ -622,6 +589,53 @@
     </div>
   </section>
 
+  <!-- Conversation Long-Press Action Sheet (Pin / Archive / Delete) -->
+  <section id="conv-action-sheet" class="m3-bottom-sheet conv-action-sheet hidden" data-i18n-aria="convAct.sheetAria" aria-label="会话操作">
+    <div class="sheet-drag-handle" aria-hidden="true"></div>
+    <div class="sheet-header">
+      <span id="conv-action-title" class="sheet-title conv-action-title">会话操作</span>
+      <button class="m3-icon-btn sm close-sheet" type="button" data-i18n-aria="sheet.close" aria-label="关闭">
+        <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round">
+          <line x1="18" y1="6" x2="6" y2="18"></line>
+          <line x1="6" y1="6" x2="18" y2="18"></line>
+        </svg>
+      </button>
+    </div>
+    <div class="sheet-body conv-action-list">
+      <button id="btn-conv-action-pin" class="conv-action-row" type="button">
+        <span class="conv-action-ic" aria-hidden="true">
+          <svg viewBox="0 0 24 24" width="19" height="19" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M12 17v5"></path>
+            <path d="M9 10.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24V16a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-.76a2 2 0 0 0-1.11-1.79l-1.78-.9A2 2 0 0 1 15 10.76V7a1 1 0 0 1 1-1 2 2 0 0 0 0-4H8a2 2 0 0 0 0 4 1 1 0 0 1 1 1z"></path>
+          </svg>
+        </span>
+        <span id="lbl-conv-action-pin" class="conv-action-label" data-i18n="convAct.pin">置顶对话</span>
+      </button>
+      <button id="btn-conv-action-archive" class="conv-action-row" type="button">
+        <span class="conv-action-ic" aria-hidden="true">
+          <svg viewBox="0 0 24 24" width="19" height="19" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <polyline points="21 8 21 21 3 21 3 8"></polyline>
+            <rect x="1" y="3" width="22" height="5" rx="1"></rect>
+            <line x1="10" y1="12" x2="14" y2="12"></line>
+          </svg>
+        </span>
+        <span id="lbl-conv-action-archive" class="conv-action-label" data-i18n="convAct.archive">归档对话</span>
+      </button>
+      <button id="btn-conv-action-delete" class="conv-action-row danger" type="button">
+        <span class="conv-action-ic" aria-hidden="true">
+          <svg viewBox="0 0 24 24" width="19" height="19" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <polyline points="3 6 5 6 21 6"></polyline>
+            <path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"></path>
+            <path d="M10 11v6"></path>
+            <path d="M14 11v6"></path>
+            <path d="M9 6V4a1 1 0 0 1 1-1h4a1 1 0 0 1 1 1v2"></path>
+          </svg>
+        </span>
+        <span class="conv-action-label" data-i18n="convAct.delete">删除对话</span>
+      </button>
+    </div>
+  </section>
+
   <!-- =========================================================
        FULL-SCREEN M3 UTILITY VIEWS
        ========================================================= -->
@@ -661,14 +675,22 @@
         <div id="preview-name" class="conv-title" data-i18n="preview.title">文件预览</div>
         <div id="preview-meta" class="conv-subtitle"></div>
       </div>
-      <button id="btn-preview-download" class="m3-btn tonal sm" type="button">
-        <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round">
-          <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"></path>
-          <polyline points="7 10 12 15 17 10"></polyline>
-          <line x1="12" y1="15" x2="12" y2="3"></line>
-        </svg>
-        <span data-i18n="preview.download">下载</span>
-      </button>
+      <div class="topbar-actions">
+        <button id="preview-reveal-btn" class="m3-btn tonal sm desktop-host-only hidden" type="button" data-i18n-aria="reveal.action" data-i18n-title="reveal.action" aria-label="定位并打开文件夹" title="定位并打开文件夹">
+          <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="m6 14 1.5-2.9A2 2 0 0 1 9.24 10H20a2 2 0 0 1 1.94 2.5l-1.54 6a2 2 0 0 1-1.95 1.5H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h3.9a2 2 0 0 1 1.69.9l.81 1.2a2 2 0 0 0 1.67.9H18a2 2 0 0 1 2 2v2"></path>
+          </svg>
+          <span class="preview-reveal-label" data-i18n="reveal.short">打开文件夹</span>
+        </button>
+        <button id="btn-preview-download" class="m3-btn tonal sm" type="button">
+          <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"></path>
+            <polyline points="7 10 12 15 17 10"></polyline>
+            <line x1="12" y1="15" x2="12" y2="3"></line>
+          </svg>
+          <span data-i18n="preview.download">下载</span>
+        </button>
+      </div>
     </header>
     <div id="preview-body" class="view-body preview-body"></div>
   </section>
@@ -681,6 +703,11 @@
         <div id="img-lightbox-name" class="img-lightbox-name"></div>
       </div>
       <div class="img-lightbox-actions">
+        <button id="lightbox-reveal-btn" class="img-lightbox-btn desktop-host-only hidden" type="button" data-i18n-aria="reveal.action" data-i18n-title="reveal.action" aria-label="定位并打开文件夹" title="定位并打开文件夹">
+          <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="m6 14 1.5-2.9A2 2 0 0 1 9.24 10H20a2 2 0 0 1 1.94 2.5l-1.54 6a2 2 0 0 1-1.95 1.5H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h3.9a2 2 0 0 1 1.69.9l.81 1.2a2 2 0 0 0 1.67.9H18a2 2 0 0 1 2 2v2"></path>
+          </svg>
+        </button>
         <button id="btn-img-lightbox-download" class="img-lightbox-btn" type="button" data-i18n-aria="preview.download" data-i18n-title="preview.download" aria-label="下载" title="下载">
           <svg viewBox="0 0 24 24" width="19" height="19" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
             <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"></path>
@@ -700,7 +727,7 @@
     <button id="img-lightbox-zoom-pill" class="preview-zoom-pill img-lightbox-zoom-pill hidden" type="button" data-i18n-aria="preview.zoomResetAria" aria-label="重置图片缩放到 100%"></button>
   </div>
 
-  <!-- QQ Bot Control (Shown only when server supports it) -->
+  <!-- QQ Bot Control (Full 5-Tab Hermes QQ Bot Panel, shown only when server supports it) -->
   <section id="qqbot-modal" class="m3-full-view hidden" data-i18n-aria="qqbot.title" aria-label="QQ Bot 控制台">
     <header class="m3-topbar">
       <button class="m3-icon-btn close-modal" type="button" data-target="qqbot-modal" data-i18n-aria="modal.back" aria-label="返回">
@@ -711,7 +738,7 @@
       </button>
       <div class="topbar-center">
         <div class="conv-title" data-i18n="qqbot.title">QQ Bot 控制台</div>
-        <div class="conv-subtitle" data-i18n="qqbot.sub">本机桥接状态与模型切换</div>
+        <div id="qqbot-subtitle" class="conv-subtitle" data-i18n="qqbot.sub">状态、模型路由、规则、人格与用量</div>
       </div>
       <button id="btn-qqbot-refresh" class="m3-icon-btn" type="button" data-i18n-aria="qqbot.refreshAria" aria-label="刷新状态">
         <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
@@ -720,254 +747,500 @@
         </svg>
       </button>
     </header>
-    <div id="qqbot-body" class="view-body settings-body"></div>
+    <div class="usage-tabs-bar qqbot-tabs-bar">
+      <div id="qqbot-tabs" class="m3-segmented sm seg-animated" role="tablist" data-i18n-aria="qqbot.tabsAria" aria-label="QQ Bot 功能分区">
+        <span class="seg-indicator" aria-hidden="true"></span>
+        <button type="button" class="seg-btn active" role="tab" aria-selected="true" data-qq-tab="overview" data-i18n="qqbot.tabOverview">总览</button>
+        <button type="button" class="seg-btn" role="tab" aria-selected="false" data-qq-tab="models" data-i18n="qqbot.tabModels">模型</button>
+        <button type="button" class="seg-btn" role="tab" aria-selected="false" data-qq-tab="rules" data-i18n="qqbot.tabRules">规则</button>
+        <button type="button" class="seg-btn" role="tab" aria-selected="false" data-qq-tab="persona" data-i18n="qqbot.tabPersona">人格</button>
+        <button type="button" class="seg-btn" role="tab" aria-selected="false" data-qq-tab="usage" data-i18n="qqbot.tabUsage">用量</button>
+      </div>
+    </div>
+    <div id="qqbot-body" class="view-body settings-body qqbot-body"></div>
   </section>
 
-  <!-- Unified Settings & Tools View -->
-  <section id="settings-modal" class="m3-full-view hidden" data-i18n-aria="settings.title" aria-label="设置与工具">
+  <!-- Gemini Web Offload Console (4-Tab Panel, shown only when server supports it) -->
+  <section id="offload-modal" class="m3-full-view hidden" data-i18n-aria="offload.title" aria-label="算力外包控制台">
     <header class="m3-topbar">
-      <button class="m3-icon-btn close-modal" type="button" data-target="settings-modal" data-i18n-aria="modal.back" aria-label="返回">
+      <button class="m3-icon-btn close-modal" type="button" data-target="offload-modal" data-i18n-aria="modal.back" aria-label="返回">
         <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
           <line x1="19" y1="12" x2="5" y2="12"></line>
           <polyline points="12 19 5 12 12 5"></polyline>
         </svg>
       </button>
       <div class="topbar-center">
-        <div class="conv-title" data-i18n="settings.title">设置与工具</div>
-        <div class="conv-subtitle" data-i18n="settings.sub">工具箱、语言、外观主题与多主机管理</div>
+        <div class="conv-title" data-i18n="offload.title">算力外包控制台</div>
+        <div id="offload-subtitle" class="conv-subtitle" data-i18n="offload.subDefault">Gemini 网页 Task 外包、状态与策略</div>
+      </div>
+      <button id="btn-offload-refresh" class="m3-icon-btn" type="button" data-i18n-aria="offload.refreshAria" aria-label="刷新状态">
+        <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+          <polyline points="23 4 23 10 17 10"></polyline>
+          <path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"></path>
+        </svg>
+      </button>
+    </header>
+    <div class="usage-tabs-bar offload-tabs-bar">
+      <div id="offload-tabs" class="m3-segmented sm seg-animated" role="tablist" data-i18n-aria="offload.tabsAria" aria-label="算力外包功能分区">
+        <span class="seg-indicator" aria-hidden="true"></span>
+        <button type="button" class="seg-btn active" role="tab" aria-selected="true" data-offload-tab="overview" data-i18n="offload.tabOverview">总览</button>
+        <button type="button" class="seg-btn" role="tab" aria-selected="false" data-offload-tab="tasks" data-i18n="offload.tabTasks">任务</button>
+        <button type="button" class="seg-btn" role="tab" aria-selected="false" data-offload-tab="test" data-i18n="offload.tabTest">测试</button>
+        <button type="button" class="seg-btn" role="tab" aria-selected="false" data-offload-tab="policy" data-i18n="offload.tabPolicy">策略</button>
+      </div>
+    </div>
+    <div id="offload-body" class="view-body settings-body offload-body"></div>
+  </section>
+
+  <!-- Unified Settings & Tools View (Android-Style 2-Level Hierarchy) -->
+  <section id="settings-modal" class="m3-full-view hidden" data-i18n-aria="settings.title" aria-label="设置与工具">
+    <header class="m3-topbar">
+      <button id="btn-settings-back" class="m3-icon-btn" type="button" data-i18n-aria="modal.back" aria-label="返回">
+        <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+          <line x1="19" y1="12" x2="5" y2="12"></line>
+          <polyline points="12 19 5 12 12 5"></polyline>
+        </svg>
+      </button>
+      <div class="topbar-center">
+        <div id="settings-topbar-title" class="conv-title" data-i18n="settings.title">设置与工具</div>
+        <div id="settings-topbar-sub" class="conv-subtitle" data-i18n="settings.sub">工具箱、语言、外观主题与多主机管理</div>
       </div>
     </header>
 
-    <div class="view-body settings-body">
-      <!-- Primary Phone Quick Action: Scan QR to Add/Switch Host (Topmost) -->
-      <button id="btn-settings-qr-scan" class="m3-card setup-card action-card phone-only" type="button">
-        <div class="setup-card-head">
-          <div class="m3-icon-badge primary">
-            <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
-              <path d="M4 8V6a2 2 0 0 1 2-2h2M16 4h2a2 2 0 0 1 2 2v2M20 16v2a2 2 0 0 1-2 2h-2M8 20H6a2 2 0 0 1-2-2v-2"></path>
-              <rect x="8" y="8" width="8" height="8" rx="1.5"></rect>
-            </svg>
-          </div>
-          <div class="setup-card-titles">
-            <div class="setup-card-title" data-i18n="settings.scanAddBtn">扫描电脑二维码一键添加</div>
-            <div class="setup-card-desc" data-i18n="settings.scanAddDesc">直接扫电脑 /pair 二维码秒连或切换主机 · 支持相册选图</div>
-          </div>
-          <svg class="trailing-ic" viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-            <polyline points="9 18 15 12 9 6"></polyline>
-          </svg>
-        </div>
-      </button>
-
-      <!-- Unified Tools Section -->
-      <div class="m3-card">
-        <div class="section-heading" data-i18n="settings.toolbox">工具箱</div>
-        <div class="settings-tools-list">
-          <button id="settings-open-usage" class="settings-tool-row" type="button">
-            <span class="settings-tool-ic">
-              <svg viewBox="0 0 24 24" width="19" height="19" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
-                <path d="M18 20V10"></path>
-                <path d="M12 20V4"></path>
-                <path d="M6 20v-6"></path>
+    <div id="settings-scroll-body" class="view-body settings-body">
+      <!-- Level 0: Android-Style Grouped Category Menu -->
+      <div id="settings-home-view" class="settings-home-view">
+        <!-- Group 1 (Topmost): Hosts & Connection -->
+        <div class="settings-section">
+          <div class="settings-section-label" data-i18n="settings.secHosts">主机与连接</div>
+          <div class="android-settings-group">
+            <button class="android-settings-row" type="button" data-settings-open="hosts">
+              <span class="asr-icon-tile tone-blue" aria-hidden="true">
+                <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+                  <rect x="2" y="3" width="20" height="14" rx="2.5"></rect>
+                  <line x1="8" y1="21" x2="16" y2="21"></line>
+                  <line x1="12" y1="17" x2="12" y2="21"></line>
+                </svg>
+              </span>
+              <span class="asr-text">
+                <span class="asr-title" data-i18n="settings.rowHostsTitle">主机与连接</span>
+                <span id="settings-home-hosts-sub" class="asr-summary" data-i18n="settings.rowHostsSubEmpty">扫码配对或管理多台电脑</span>
+              </span>
+              <svg class="asr-chev" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <polyline points="9 18 15 12 9 6"></polyline>
               </svg>
-            </span>
-            <span class="settings-tool-text">
-              <span class="settings-tool-title" data-i18n="settings.toolUsageTitle">额度与用量统计</span>
-              <span class="settings-tool-desc" data-i18n="settings.toolUsageDesc">5 小时 / 今日 / 近 7 天 / 本会话 Token 与模型池消耗</span>
-            </span>
-            <svg class="trailing-ic" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-              <polyline points="9 18 15 12 9 6"></polyline>
-            </svg>
-          </button>
+            </button>
+          </div>
+        </div>
 
-          <button id="settings-open-files" class="settings-tool-row" type="button">
-            <span class="settings-tool-ic">
-              <svg viewBox="0 0 24 24" width="19" height="19" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
-                <path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"></path>
+        <!-- Group 2: Preferences & Local Cache -->
+        <div class="settings-section">
+          <div class="settings-section-label" data-i18n="settings.secGeneral">通用与偏好</div>
+          <div class="android-settings-group">
+            <button class="android-settings-row" type="button" data-settings-open="appearance">
+              <span class="asr-icon-tile tone-purple" aria-hidden="true">
+                <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+                  <circle cx="12" cy="12" r="4"></circle>
+                  <path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"></path>
+                </svg>
+              </span>
+              <span class="asr-text">
+                <span class="asr-title" data-i18n="settings.rowAppearanceTitle">外观与显示</span>
+                <span id="settings-home-appearance-sub" class="asr-summary"></span>
+              </span>
+              <svg class="asr-chev" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <polyline points="9 18 15 12 9 6"></polyline>
               </svg>
-            </span>
-            <span class="settings-tool-text">
-              <span class="settings-tool-title" data-i18n="settings.toolFilesTitle">工作区文件</span>
-              <span class="settings-tool-desc" data-i18n="settings.toolFilesDesc">浏览电脑目录、无损原图预览与下载</span>
-            </span>
-            <svg class="trailing-ic" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-              <polyline points="9 18 15 12 9 6"></polyline>
-            </svg>
-          </button>
+            </button>
 
-          <button id="settings-open-official" class="settings-tool-row" type="button">
-            <span class="settings-tool-ic">
-              <svg viewBox="0 0 24 24" width="19" height="19" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
-                <circle cx="12" cy="12" r="10"></circle>
-                <path d="M2 12h20M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z"></path>
+            <button class="android-settings-row" type="button" data-settings-open="execution">
+              <span class="asr-icon-tile tone-teal" aria-hidden="true">
+                <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+                  <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"></path>
+                  <path d="m9 12 2 2 4-4"></path>
+                </svg>
+              </span>
+              <span class="asr-text">
+                <span class="asr-title" data-i18n="settings.rowExecTitle">执行与文件</span>
+                <span id="settings-home-exec-sub" class="asr-summary"></span>
+              </span>
+              <svg class="asr-chev" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <polyline points="9 18 15 12 9 6"></polyline>
               </svg>
-            </span>
-            <span class="settings-tool-text">
-              <span class="settings-tool-title" data-i18n="settings.toolOfficialTitle">官方远程模式</span>
-              <span class="settings-tool-desc" data-i18n="settings.toolOfficialDesc">无边框全屏直达 Google 官方 Antigravity Web</span>
-            </span>
-            <svg class="trailing-ic" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-              <polyline points="9 18 15 12 9 6"></polyline>
-            </svg>
-          </button>
+            </button>
 
-          <!-- Shown ONLY when /api/server-info returns qqbot_available: true -->
-          <button id="settings-open-qqbot" class="settings-tool-row hidden" type="button">
-            <span class="settings-tool-ic">
-              <svg viewBox="0 0 24 24" width="19" height="19" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
-                <rect x="4" y="8" width="16" height="12" rx="4"></rect>
-                <path d="M12 4v4M9 14h.01M15 14h.01"></path>
+            <button class="android-settings-row" type="button" data-settings-open="storage">
+              <span class="asr-icon-tile tone-amber" aria-hidden="true">
+                <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+                  <ellipse cx="12" cy="5" rx="9" ry="3"></ellipse>
+                  <path d="M21 12c0 1.66-4 3-9 3s-9-1.34-9-3"></path>
+                  <path d="M3 5v14c0 1.66 4 3 9 3s9-1.34 9-3V5"></path>
+                </svg>
+              </span>
+              <span class="asr-text">
+                <span class="asr-title" data-i18n="settings.rowStorageTitle">存储与本地缓存</span>
+                <span id="settings-home-storage-sub" class="asr-summary"></span>
+              </span>
+              <svg class="asr-chev" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <polyline points="9 18 15 12 9 6"></polyline>
               </svg>
-            </span>
-            <span class="settings-tool-text">
-              <span class="settings-tool-title" data-i18n="settings.toolQqTitle">QQ Bot 控制台</span>
-              <span class="settings-tool-desc" data-i18n="settings.toolQqDesc">查看桥接状态与切换 QQ 群聊模型</span>
-            </span>
-            <svg class="trailing-ic" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-              <polyline points="9 18 15 12 9 6"></polyline>
-            </svg>
-          </button>
-        </div>
-      </div>
-
-      <!-- Desktop Host-Only Pairing Card (Shown ONLY on local PC Host Workbench) -->
-      <div class="m3-card desktop-host-only">
-        <div class="section-heading" data-i18n="settings.desktopHostHeading">本机主机服务 · 供手机连接</div>
-        <p class="info-text" style="margin-bottom:12px;" data-i18n-html="settings.desktopHostDesc">
-          当前电脑即为 <strong>Antigravity 主机端（被连接端）</strong>，无需反向扫码。点击下方按钮即可出示本机二维码与 6 位配对码，供手机 App 扫描连接；关闭工作台窗口后，后台服务与公网免 VPN 隧道依然常驻运行。
-        </p>
-        <button id="btn-settings-show-qr" class="m3-btn filled full" type="button" data-i18n="settings.desktopHostBtn">出示二维码 / 6 位配对码（供手机扫描）</button>
-      </div>
-
-      <!-- Download Folder Settings Section (Phone Client Only) -->
-      <div class="m3-card phone-only">
-        <div class="section-heading" data-i18n="settings.dlHeading">文件下载位置</div>
-        <div class="m3-segmented sm" role="group" data-i18n-aria="settings.dlModeAria" aria-label="文件下载方式">
-          <button type="button" class="seg-btn dl-mode-opt active" data-dl-mode="subdir" data-i18n="settings.dlModeSubdir">固定目录</button>
-          <button type="button" class="seg-btn dl-mode-opt" data-dl-mode="ask" data-i18n="settings.dlModeAsk">每次手动选文件夹</button>
-        </div>
-        <div id="dl-subdir-wrap" class="m3-field-group" style="margin-top:10px;">
-          <label class="m3-label" for="settings-dl-subdir" data-i18n="settings.dlSubdirLabel">Download 下的子文件夹（留空直存 Download 根目录）</label>
-          <div class="dl-subdir-row">
-            <input id="settings-dl-subdir" class="m3-input" type="text" autocomplete="off" spellcheck="false" data-i18n-placeholder="settings.dlSubdirPlaceholder" placeholder="例如 Antigravity 或 工作/代码" />
-            <button id="btn-save-dl-dir" class="m3-btn tonal sm" type="button" data-i18n="settings.save">保存</button>
-          </div>
-        </div>
-        <p id="settings-dl-hint" class="info-text" style="margin-top:8px;">当前将保存到手机 <code>Download/Antigravity/</code></p>
-      </div>
-
-      <!-- Language Section -->
-      <div class="m3-card">
-        <div class="section-heading" data-i18n="settings.langHeading">界面语言 / Language</div>
-        <div class="m3-segmented" role="group" data-i18n-aria="settings.langAria" aria-label="界面语言选择">
-          <button type="button" class="seg-btn lang-opt" data-lang-choice="auto" data-i18n="settings.langAuto">跟随系统</button>
-          <button type="button" class="seg-btn lang-opt" data-lang-choice="zh" data-i18n="settings.langZh">中文</button>
-          <button type="button" class="seg-btn lang-opt" data-lang-choice="en" data-i18n="settings.langEn">English</button>
-        </div>
-        <p class="info-text" style="margin-top:8px;" data-i18n="settings.langHint">默认跟随系统语言；也可手动锁定简体中文或 English，立即生效且本地记住。</p>
-      </div>
-
-      <!-- Theme Section -->
-      <div class="m3-card">
-        <div class="section-heading" data-i18n="settings.themeHeading">外观主题</div>
-        <div class="m3-segmented" role="group" data-i18n-aria="settings.themeAria" aria-label="外观主题选择">
-          <button type="button" class="seg-btn theme-opt" data-theme-choice="light" data-i18n="settings.themeLight">浅色</button>
-          <button type="button" class="seg-btn theme-opt" data-theme-choice="dark" data-i18n="settings.themeDark">深色</button>
-          <button type="button" class="seg-btn theme-opt" data-theme-choice="system" data-i18n="settings.themeSystem">跟随系统</button>
-        </div>
-      </div>
-
-      <!-- Sidebar Conversation Filter Section -->
-      <div class="m3-card">
-        <div class="section-heading" data-i18n="settings.filterHeading">侧栏会话过滤</div>
-        <div class="m3-label" style="margin-bottom:8px;" data-i18n="settings.filterLabel">显示外部 CLI / QQ 机器人会话</div>
-        <div class="m3-segmented sm" role="group" data-i18n-aria="settings.filterLabel" aria-label="显示外部 CLI / QQ 机器人会话">
-          <button type="button" class="seg-btn ext-cli-opt active" data-ext-cli="off" data-i18n="settings.filterOff">关闭（默认）</button>
-          <button type="button" class="seg-btn ext-cli-opt" data-ext-cli="on" data-i18n="settings.filterOn">开启</button>
-        </div>
-        <p class="info-text" style="margin-top:8px;" data-i18n="settings.filterDesc">默认仅显示桌面端与手机/工作台会话；开启后侧栏将多出「外部/QQ」栏位，用于查看终端或 QQ 机器人产生的独立对话。</p>
-      </div>
-      <div class="m3-card">
-        <div class="section-heading-row">
-          <span class="section-heading" data-i18n="settings.permTitle">执行审批模式</span>
-          <span id="settings-perm-badge" class="section-meta" data-i18n="settings.permBadgeAuto">智能审批</span>
-        </div>
-        <div class="m3-segmented sm perm-mode-group" id="perm-mode-group" role="radiogroup" aria-label="Execution permission mode">
-          <button type="button" class="seg-btn perm-mode-opt active" data-perm-mode="auto" role="radio" aria-checked="true" data-i18n="settings.permAuto">智能审批</button>
-          <button type="button" class="seg-btn perm-mode-opt" data-perm-mode="ask" role="radio" aria-checked="false" data-i18n="settings.permAsk">逐步询问</button>
-          <button type="button" class="seg-btn perm-mode-opt" data-perm-mode="bypass" role="radio" aria-checked="false" data-i18n="settings.permBypass">全自动放行</button>
-        </div>
-        <p class="info-text" id="settings-perm-desc" style="margin-top:8px;" data-i18n="settings.permDescAuto">按电脑端默认策略运行；当 AI 发起方案选择（ask_question）或高危操作需确认时，将自动在手机端与工作台弹出交互卡片。</p>
-      </div>
-
-      <!-- Saved Hosts List (Phone Client Only) -->
-      <div class="m3-card phone-only">
-        <div class="section-heading-row">
-          <span class="section-heading" data-i18n="settings.savedHosts">已保存主机</span>
-          <span id="settings-host-count" class="section-meta">0 台</span>
-        </div>
-        <div id="settings-hosts-msg" class="m3-inline-banner hidden" role="status"></div>
-        <div id="settings-hosts-list" class="saved-hosts-list"></div>
-      </div>
-
-      <!-- Add New Host Card (Phone Client Only) -->
-      <div class="m3-card phone-only">
-        <div class="section-heading" data-i18n="settings.addHostHeading">添加新主机</div>
-        <div class="m3-segmented sm" role="tablist" data-i18n-aria="settings.addTabAria" aria-label="添加主机方式">
-          <button type="button" class="seg-btn active" data-add-tab="pin" data-i18n="settings.addTabPin">6 位配对码</button>
-          <button type="button" class="seg-btn" data-add-tab="uri" data-i18n="settings.addTabUri">配对链接</button>
-          <button type="button" class="seg-btn" data-add-tab="manual" data-i18n="settings.addTabManual">手动输入</button>
-        </div>
-
-        <div id="add-tab-pin" class="tab-panel">
-          <div class="m3-field-group">
-            <label class="m3-label" for="add-pin-host" data-i18n="welcome.hostLabel">电脑地址（IP:端口）</label>
-            <input id="add-pin-host" class="m3-input" type="text" inputmode="url" autocomplete="off" spellcheck="false" data-i18n-placeholder="settings.addPinHostPlaceholder" placeholder="192.168.1.10:18795 或 100.x.x.x:18795" />
-          </div>
-          <div class="m3-field-group">
-            <label class="m3-label" for="add-pin-code" data-i18n="welcome.pinLabel">6 位配对码</label>
-            <input id="add-pin-code" class="m3-input pin-input" type="text" inputmode="numeric" maxlength="8" placeholder="000000" />
-          </div>
-          <button id="btn-add-pin" class="m3-btn filled full" type="button" data-i18n="settings.addPinBtn">配对并切换</button>
-        </div>
-
-        <div id="add-tab-uri" class="tab-panel hidden">
-          <div class="m3-field-group">
-            <label class="m3-label" for="add-uri-input" data-i18n="settings.addUriLabel">配对链接</label>
-            <input id="add-uri-input" class="m3-input" type="text" autocomplete="off" spellcheck="false" placeholder="agylink://pair?u=...&t=...&n=..." />
-          </div>
-          <button id="btn-add-uri" class="m3-btn filled full" type="button" data-i18n="settings.addUriBtn">解析并添加</button>
-        </div>
-
-        <div id="add-tab-manual" class="tab-panel hidden">
-          <div class="m3-field-group">
-            <label class="m3-label" for="add-manual-name" data-i18n="settings.addManualNameLabel">主机名称（可选）</label>
-            <input id="add-manual-name" class="m3-input" type="text" data-i18n-placeholder="settings.addManualNamePlaceholder" placeholder="例如 我的台式机" />
-          </div>
-          <div class="m3-field-group">
-            <label class="m3-label" for="add-manual-url" data-i18n="welcome.manualUrlLabel">服务地址（Server URL）</label>
-            <input id="add-manual-url" class="m3-input" type="url" autocomplete="off" spellcheck="false" placeholder="http://192.168.1.10:18795" />
-          </div>
-          <div class="m3-field-group">
-            <label class="m3-label" for="add-manual-token" data-i18n="welcome.manualTokenLabel">访问令牌（Access Token）</label>
-            <input id="add-manual-token" class="m3-input" type="password" autocomplete="off" spellcheck="false" data-i18n-placeholder="welcome.manualTokenPlaceholder" placeholder="粘贴电脑端显示的访问令牌" />
-          </div>
-          <div class="form-actions">
-            <button id="btn-test-manual" class="m3-btn outlined" type="button" data-i18n="settings.testConn">测试连通</button>
-            <button id="btn-add-manual" class="m3-btn filled" type="button" data-i18n="settings.saveAndConnect">保存并连接</button>
+            </button>
           </div>
         </div>
 
-        <div id="settings-add-msg" class="m3-inline-banner hidden" role="status"></div>
+        <!-- Group 3: Direct Toolbox Shortcuts -->
+        <div class="settings-section">
+          <div class="settings-section-label" data-i18n="settings.secTools">实用工具</div>
+          <div class="android-settings-group">
+            <button id="settings-open-usage" class="android-settings-row" type="button">
+              <span class="asr-icon-tile tone-indigo" aria-hidden="true">
+                <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+                  <path d="M18 20V10"></path>
+                  <path d="M12 20V4"></path>
+                  <path d="M6 20v-6"></path>
+                </svg>
+              </span>
+              <span class="asr-text">
+                <span class="asr-title" data-i18n="settings.toolUsageTitle">额度与用量统计</span>
+                <span class="asr-summary" data-i18n="settings.toolUsageDesc">5 小时 / 今日 / 近 7 天 / 本会话 Token 与模型池消耗</span>
+              </span>
+              <svg class="asr-chev" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <polyline points="9 18 15 12 9 6"></polyline>
+              </svg>
+            </button>
+
+            <button id="settings-open-files" class="android-settings-row" type="button">
+              <span class="asr-icon-tile tone-green" aria-hidden="true">
+                <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+                  <path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"></path>
+                </svg>
+              </span>
+              <span class="asr-text">
+                <span class="asr-title" data-i18n="settings.toolFilesTitle">工作区文件</span>
+                <span class="asr-summary" data-i18n="settings.toolFilesDesc">浏览电脑目录、无损原图预览与下载</span>
+              </span>
+              <svg class="asr-chev" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <polyline points="9 18 15 12 9 6"></polyline>
+              </svg>
+            </button>
+
+            <button id="settings-open-official" class="android-settings-row" type="button">
+              <span class="asr-icon-tile tone-slate" aria-hidden="true">
+                <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+                  <circle cx="12" cy="12" r="10"></circle>
+                  <path d="M2 12h20M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z"></path>
+                </svg>
+              </span>
+              <span class="asr-text">
+                <span class="asr-title" data-i18n="settings.toolOfficialTitle">官方远程模式</span>
+                <span class="asr-summary" data-i18n="settings.toolOfficialDesc">无边框全屏直达 Google 官方 Antigravity Web</span>
+              </span>
+              <svg class="asr-chev" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <polyline points="9 18 15 12 9 6"></polyline>
+              </svg>
+            </button>
+
+            <!-- Shown ONLY when /api/server-info returns qqbot_available: true -->
+            <button id="settings-open-qqbot" class="android-settings-row hidden" type="button">
+              <span class="asr-icon-tile tone-cyan" aria-hidden="true">
+                <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+                  <rect x="4" y="8" width="16" height="12" rx="4"></rect>
+                  <path d="M12 4v4M9 14h.01M15 14h.01"></path>
+                </svg>
+              </span>
+              <span class="asr-text">
+                <span class="asr-title" data-i18n="settings.toolQqTitle">QQ Bot 控制台</span>
+                <span class="asr-summary" data-i18n="settings.toolQqDesc">查看桥接状态与切换 QQ 群聊模型</span>
+              </span>
+              <svg class="asr-chev" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <polyline points="9 18 15 12 9 6"></polyline>
+              </svg>
+            </button>
+
+            <!-- Shown ONLY when /api/server-info returns offload_available: true -->
+            <button id="settings-open-offload" class="android-settings-row hidden" type="button">
+              <span class="asr-icon-tile tone-amber" aria-hidden="true">
+                <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+                  <polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"></polygon>
+                </svg>
+              </span>
+              <span class="asr-text">
+                <span class="asr-title" data-i18n="settings.toolOffloadTitle">算力外包控制台</span>
+                <span class="asr-summary" data-i18n="settings.toolOffloadDesc">Gemini 网页 Task 外包、状态与策略</span>
+              </span>
+              <svg class="asr-chev" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <polyline points="9 18 15 12 9 6"></polyline>
+              </svg>
+            </button>
+          </div>
+        </div>
+
+        <!-- Group 4: About & App Updates -->
+        <div class="settings-section">
+          <div class="settings-section-label" data-i18n="settings.secAbout">关于与更新</div>
+          <div class="android-settings-group">
+            <button id="settings-check-update" class="android-settings-row" type="button">
+              <span class="asr-icon-tile tone-blue" aria-hidden="true">
+                <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+                  <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"></path>
+                  <polyline points="7 10 12 15 17 10"></polyline>
+                  <line x1="12" y1="15" x2="12" y2="3"></line>
+                </svg>
+              </span>
+              <span class="asr-text">
+                <span class="asr-title" data-i18n="update.rowTitle">检查应用更新</span>
+                <span id="settings-update-sub" class="asr-summary" data-i18n="update.rowSubDefault">检查最新应用与服务端版本</span>
+              </span>
+              <span id="settings-update-badge" class="update-row-badge hidden"></span>
+              <svg id="settings-update-chev" class="asr-chev" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <polyline points="9 18 15 12 9 6"></polyline>
+              </svg>
+            </button>
+          </div>
+        </div>
       </div>
 
-      <!-- 5G Remote & Official Info (Phone Client Only) -->
-      <div class="m3-card tonal-info-card phone-only">
-        <div class="section-heading" data-i18n="settings.remoteInfoHeading">出门在外免 VPN / 5G 远程连接</div>
-        <p class="info-text" data-i18n-html="settings.remoteInfoHtml">
-          1. <strong>Cloudflare 公网免 VPN 隧道（推荐）</strong>：电脑服务端自带内置隧道，直接扫描电脑 <code>/pair</code> 页的公网二维码即可加密直连，手机可同时挂着 v2rayNG / 梯子，校园网与 5G 通吃；<br />
-          2. <strong>Tailscale 私有组网</strong>：也可在电脑与手机登录同一 Tailscale 账号，填入 <code>http://100.x.x.x:18795</code> 直连；<br />
-          3. 或在工具箱点击「官方远程模式」，无边框全屏直达 Google 官方云端。
-        </p>
+      <!-- Level 1: Drill-Down Sub-Pages -->
+      <div id="settings-subpage-view" class="settings-subpage-view hidden">
+        <!-- Sub-page 1: Hosts & Connection -->
+        <div class="settings-subpage hidden" data-settings-page="hosts">
+          <div class="settings-section-stack">
+            <button id="btn-settings-qr-scan" class="m3-card setup-card action-card phone-only" type="button">
+              <div class="setup-card-head">
+                <div class="m3-icon-badge primary">
+                  <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+                    <path d="M4 8V6a2 2 0 0 1 2-2h2M16 4h2a2 2 0 0 1 2 2v2M20 16v2a2 2 0 0 1-2 2h-2M8 20H6a2 2 0 0 1-2-2v-2"></path>
+                    <rect x="8" y="8" width="8" height="8" rx="1.5"></rect>
+                  </svg>
+                </div>
+                <div class="setup-card-titles">
+                  <div class="setup-card-title" data-i18n="settings.scanAddBtn">扫描电脑二维码一键添加</div>
+                  <div class="setup-card-desc" data-i18n="settings.scanAddDesc">直接扫电脑 /pair 二维码秒连或切换主机 · 支持相册选图</div>
+                </div>
+                <svg class="trailing-ic" viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                  <polyline points="9 18 15 12 9 6"></polyline>
+                </svg>
+              </div>
+            </button>
+
+            <div class="m3-card phone-only">
+              <div class="section-heading-row">
+                <span class="section-heading" data-i18n="settings.savedHosts">已保存主机</span>
+                <span id="settings-host-count" class="section-meta">0 台</span>
+              </div>
+              <div id="settings-hosts-msg" class="m3-inline-banner hidden" role="status"></div>
+              <div id="settings-hosts-list" class="saved-hosts-list"></div>
+            </div>
+
+            <div class="m3-card desktop-host-only">
+              <div class="section-heading" data-i18n="settings.desktopHostHeading">本机主机服务 · 供手机连接</div>
+              <p class="info-text" style="margin-bottom:12px;" data-i18n-html="settings.desktopHostDesc">
+                当前电脑即为 <strong>Antigravity 主机端（被连接端）</strong>，无需反向扫码。点击下方按钮即可出示本机二维码与 6 位配对码，供手机 App 扫描连接；关闭工作台窗口后，后台服务与公网免 VPN 隧道依然常驻运行。
+              </p>
+              <button id="btn-settings-show-qr" class="m3-btn filled full" type="button" data-i18n="settings.desktopHostBtn">出示二维码 / 6 位配对码（供手机扫描）</button>
+            </div>
+
+            <details id="settings-add-host-details" class="m3-card settings-collapse-card phone-only">
+              <summary class="settings-collapse-summary">
+                <span class="settings-collapse-titles">
+                  <span class="section-heading" style="margin:0" data-i18n="settings.addHostHeading">添加新主机</span>
+                  <span class="settings-collapse-sub" data-i18n="settings.addHostSub">6 位配对码 · 配对链接 · 手动输入</span>
+                </span>
+                <svg class="settings-collapse-chev" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <polyline points="6 9 12 15 18 9"></polyline>
+                </svg>
+              </summary>
+              <div class="settings-collapse-body">
+                <div class="m3-segmented sm seg-animated" role="tablist" data-i18n-aria="settings.addTabAria" aria-label="添加主机方式">
+                  <span class="seg-indicator" aria-hidden="true"></span>
+                  <button type="button" class="seg-btn active" data-add-tab="pin" data-i18n="settings.addTabPin">6 位配对码</button>
+                  <button type="button" class="seg-btn" data-add-tab="uri" data-i18n="settings.addTabUri">配对链接</button>
+                  <button type="button" class="seg-btn" data-add-tab="manual" data-i18n="settings.addTabManual">手动输入</button>
+                </div>
+
+                <div id="add-tab-pin" class="tab-panel">
+                  <div class="m3-field-group">
+                    <label class="m3-label" for="add-pin-host" data-i18n="welcome.hostLabel">电脑地址（IP:端口）</label>
+                    <input id="add-pin-host" class="m3-input" type="text" inputmode="url" autocomplete="off" spellcheck="false" data-i18n-placeholder="settings.addPinHostPlaceholder" placeholder="192.168.1.10:18795 或 100.x.x.x:18795" />
+                  </div>
+                  <div class="m3-field-group">
+                    <label class="m3-label" for="add-pin-code" data-i18n="welcome.pinLabel">6 位配对码</label>
+                    <input id="add-pin-code" class="m3-input pin-input" type="text" inputmode="numeric" maxlength="8" placeholder="000000" />
+                  </div>
+                  <button id="btn-add-pin" class="m3-btn filled full" type="button" data-i18n="settings.addPinBtn">配对并切换</button>
+                </div>
+
+                <div id="add-tab-uri" class="tab-panel hidden">
+                  <div class="m3-field-group">
+                    <label class="m3-label" for="add-uri-input" data-i18n="settings.addUriLabel">配对链接</label>
+                    <input id="add-uri-input" class="m3-input" type="text" autocomplete="off" spellcheck="false" placeholder="agylink://pair?u=...&t=...&n=..." />
+                  </div>
+                  <button id="btn-add-uri" class="m3-btn filled full" type="button" data-i18n="settings.addUriBtn">解析并添加</button>
+                </div>
+
+                <div id="add-tab-manual" class="tab-panel hidden">
+                  <div class="m3-field-group">
+                    <label class="m3-label" for="add-manual-name" data-i18n="settings.addManualNameLabel">主机名称（可选）</label>
+                    <input id="add-manual-name" class="m3-input" type="text" data-i18n-placeholder="settings.addManualNamePlaceholder" placeholder="例如 我的台式机" />
+                  </div>
+                  <div class="m3-field-group">
+                    <label class="m3-label" for="add-manual-url" data-i18n="welcome.manualUrlLabel">服务地址（Server URL）</label>
+                    <input id="add-manual-url" class="m3-input" type="url" autocomplete="off" spellcheck="false" placeholder="http://192.168.1.10:18795" />
+                  </div>
+                  <div class="m3-field-group">
+                    <label class="m3-label" for="add-manual-token" data-i18n="welcome.manualTokenLabel">访问令牌（Access Token）</label>
+                    <input id="add-manual-token" class="m3-input" type="password" autocomplete="off" spellcheck="false" data-i18n-placeholder="welcome.manualTokenPlaceholder" placeholder="粘贴电脑端显示的访问令牌" />
+                  </div>
+                  <div class="form-actions">
+                    <button id="btn-test-manual" class="m3-btn outlined" type="button" data-i18n="settings.testConn">测试连通</button>
+                    <button id="btn-add-manual" class="m3-btn filled" type="button" data-i18n="settings.saveAndConnect">保存并连接</button>
+                  </div>
+                </div>
+
+                <div id="settings-add-msg" class="m3-inline-banner hidden" role="status"></div>
+              </div>
+            </details>
+
+            <details class="m3-card tonal-info-card settings-collapse-card phone-only">
+              <summary class="settings-collapse-summary">
+                <span class="settings-collapse-titles">
+                  <span class="section-heading" style="margin:0" data-i18n="settings.remoteInfoHeading">出门在外免 VPN / 5G 远程连接</span>
+                  <span class="settings-collapse-sub" data-i18n="settings.remoteInfoSub">Cloudflare 公网隧道 · Tailscale · 官方远程说明</span>
+                </span>
+                <svg class="settings-collapse-chev" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <polyline points="6 9 12 15 18 9"></polyline>
+                </svg>
+              </summary>
+              <div class="settings-collapse-body">
+                <p class="info-text" data-i18n-html="settings.remoteInfoHtml">
+                  1. <strong>Cloudflare 公网免 VPN 隧道（推荐）</strong>：电脑服务端自带内置隧道，直接扫描电脑 <code>/pair</code> 页的公网二维码即可加密直连，手机可同时挂着 v2rayNG / 梯子，校园网与 5G 通吃；<br />
+                  2. <strong>Tailscale 私有组网</strong>：也可在电脑与手机登录同一 Tailscale 账号，填入 <code>http://100.x.x.x:18795</code> 直连；<br />
+                  3. 或在工具箱点击「官方远程模式」，无边框全屏直达 Google 官方云端。
+                </p>
+              </div>
+            </details>
+          </div>
+        </div>
+
+        <!-- Sub-page 2: Appearance & Display -->
+        <div class="settings-subpage hidden" data-settings-page="appearance">
+          <div class="m3-card settings-group-card">
+            <div class="settings-group-item">
+              <div class="section-heading" data-i18n="settings.themeHeading">外观主题</div>
+              <div class="m3-segmented seg-animated" role="group" data-i18n-aria="settings.themeAria" aria-label="外观主题选择">
+                <span class="seg-indicator" aria-hidden="true"></span>
+                <button type="button" class="seg-btn theme-opt" data-theme-choice="light" data-i18n="settings.themeLight">浅色</button>
+                <button type="button" class="seg-btn theme-opt" data-theme-choice="dark" data-i18n="settings.themeDark">深色</button>
+                <button type="button" class="seg-btn theme-opt" data-theme-choice="system" data-i18n="settings.themeSystem">跟随系统</button>
+              </div>
+            </div>
+
+            <div class="settings-group-divider" aria-hidden="true"></div>
+
+            <div class="settings-group-item">
+              <div class="section-heading" data-i18n="settings.langHeading">界面语言 / Language</div>
+              <div class="m3-segmented seg-animated" role="group" data-i18n-aria="settings.langAria" aria-label="界面语言选择">
+                <span class="seg-indicator" aria-hidden="true"></span>
+                <button type="button" class="seg-btn lang-opt" data-lang-choice="auto" data-i18n="settings.langAuto">跟随系统</button>
+                <button type="button" class="seg-btn lang-opt" data-lang-choice="zh" data-i18n="settings.langZh">中文</button>
+                <button type="button" class="seg-btn lang-opt" data-lang-choice="en" data-i18n="settings.langEn">English</button>
+              </div>
+              <p class="info-text" style="margin-top:8px;" data-i18n="settings.langHint">默认跟随系统语言；也可手动锁定简体中文或 English，立即生效且本地记住。</p>
+            </div>
+
+            <div class="settings-group-divider" aria-hidden="true"></div>
+
+            <div class="settings-group-item">
+              <div class="section-heading" data-i18n="settings.filterHeading">侧栏会话过滤</div>
+              <div class="m3-label" style="margin-bottom:8px;" data-i18n="settings.filterLabel">显示外部 CLI / QQ 机器人会话</div>
+              <div class="m3-segmented sm seg-animated" role="group" data-i18n-aria="settings.filterLabel" aria-label="显示外部 CLI / QQ 机器人会话">
+                <span class="seg-indicator" aria-hidden="true"></span>
+                <button type="button" class="seg-btn ext-cli-opt active" data-ext-cli="off" data-i18n="settings.filterOff">关闭（默认）</button>
+                <button type="button" class="seg-btn ext-cli-opt" data-ext-cli="on" data-i18n="settings.filterOn">开启</button>
+              </div>
+              <p class="info-text" style="margin-top:8px;" data-i18n="settings.filterDesc">默认仅显示桌面端与手机/工作台会话；开启后侧栏将多出「外部/QQ」栏位，用于查看终端或 QQ 机器人产生的独立对话。</p>
+            </div>
+          </div>
+        </div>
+
+        <!-- Sub-page 3: Execution & Files -->
+        <div class="settings-subpage hidden" data-settings-page="execution">
+          <div class="m3-card settings-group-card">
+            <div class="settings-group-item">
+              <div class="section-heading-row">
+                <span class="section-heading" data-i18n="settings.permTitle">执行审批模式</span>
+                <span id="settings-perm-badge" class="section-meta" data-i18n="settings.permBadgeAuto">智能审批</span>
+              </div>
+              <div class="m3-segmented sm seg-animated perm-mode-group" id="perm-mode-group" role="radiogroup" aria-label="Execution permission mode">
+                <span class="seg-indicator" aria-hidden="true"></span>
+                <button type="button" class="seg-btn perm-mode-opt active" data-perm-mode="auto" role="radio" aria-checked="true" data-i18n="settings.permAuto">智能审批</button>
+                <button type="button" class="seg-btn perm-mode-opt" data-perm-mode="ask" role="radio" aria-checked="false" data-i18n="settings.permAsk">逐步询问</button>
+                <button type="button" class="seg-btn perm-mode-opt" data-perm-mode="bypass" role="radio" aria-checked="false" data-i18n="settings.permBypass">全自动放行</button>
+              </div>
+              <p class="info-text" id="settings-perm-desc" style="margin-top:8px;" data-i18n="settings.permDescAuto">按电脑端默认策略运行；当 AI 发起方案选择（ask_question）或高危操作需确认时，将自动在手机端与工作台弹出交互卡片。</p>
+            </div>
+
+            <div class="settings-group-divider phone-only" aria-hidden="true"></div>
+
+            <div class="settings-group-item phone-only">
+              <div class="section-heading" data-i18n="settings.dlHeading">文件下载位置</div>
+              <div class="m3-segmented sm seg-animated" role="group" data-i18n-aria="settings.dlModeAria" aria-label="文件下载方式">
+                <span class="seg-indicator" aria-hidden="true"></span>
+                <button type="button" class="seg-btn dl-mode-opt active" data-dl-mode="subdir" data-i18n="settings.dlModeSubdir">固定目录</button>
+                <button type="button" class="seg-btn dl-mode-opt" data-dl-mode="ask" data-i18n="settings.dlModeAsk">每次手动选文件夹</button>
+              </div>
+              <div id="dl-subdir-wrap" class="m3-field-group" style="margin-top:10px;">
+                <label class="m3-label" for="settings-dl-subdir" data-i18n="settings.dlSubdirLabel">Download 下的子文件夹（留空直存 Download 根目录）</label>
+                <div class="dl-subdir-row">
+                  <input id="settings-dl-subdir" class="m3-input" type="text" autocomplete="off" spellcheck="false" data-i18n-placeholder="settings.dlSubdirPlaceholder" placeholder="例如 Antigravity 或 工作/代码" />
+                  <button id="btn-save-dl-dir" class="m3-btn tonal sm" type="button" data-i18n="settings.save">保存</button>
+                </div>
+              </div>
+              <p id="settings-dl-hint" class="info-text" style="margin-top:8px;">当前将保存到手机 <code>Download/Antigravity/</code></p>
+            </div>
+          </div>
+        </div>
+
+        <!-- Sub-page 4: Storage & Local Pre-Cache -->
+        <div class="settings-subpage hidden" data-settings-page="storage">
+          <div class="m3-card settings-group-card">
+            <div class="settings-group-item">
+              <div class="section-heading" data-i18n="cache.overviewTitle">本地对话预缓存</div>
+              <p class="info-text" style="margin-bottom:12px;" data-i18n="cache.overviewDesc">打开过的对话会自动保存在本机，再次切换时 0ms 秒开展示并在后台静默增量对齐，绝不打断你当前的阅读位置。</p>
+              <div class="cache-stat-grid">
+                <div class="cache-stat-cell">
+                  <div class="cache-stat-label" data-i18n="cache.statCountLabel">已缓存会话</div>
+                  <div id="cache-stat-count" class="cache-stat-val">0 个</div>
+                </div>
+                <div class="cache-stat-cell">
+                  <div class="cache-stat-label" data-i18n="cache.statSizeLabel">本地占用空间</div>
+                  <div id="cache-stat-size" class="cache-stat-val">0 KB</div>
+                </div>
+              </div>
+            </div>
+
+            <div class="settings-group-divider" aria-hidden="true"></div>
+
+            <div class="settings-group-item">
+              <div class="section-heading" data-i18n="cache.ttlHeading">定期自动清理</div>
+              <div id="cache-ttl-group" class="m3-segmented sm seg-animated" role="group" data-i18n-aria="cache.ttlAria" aria-label="本地缓存自动清理周期">
+                <span class="seg-indicator" aria-hidden="true"></span>
+                <button type="button" class="seg-btn cache-ttl-opt" data-cache-ttl="3" data-i18n="cache.ttl3">3 天</button>
+                <button type="button" class="seg-btn cache-ttl-opt active" data-cache-ttl="7" data-i18n="cache.ttl7">7 天</button>
+                <button type="button" class="seg-btn cache-ttl-opt" data-cache-ttl="30" data-i18n="cache.ttl30">30 天</button>
+                <button type="button" class="seg-btn cache-ttl-opt" data-cache-ttl="0" data-i18n="cache.ttl0">不清理</button>
+              </div>
+              <p id="cache-ttl-hint" class="info-text" style="margin-top:8px;" data-i18n="cache.ttlHint">超过保留期限的旧缓存会在启动时自动清除，同时最多保留 60 个最近会话（上限约 24 MB），防止占用过多内存。</p>
+            </div>
+
+            <div class="settings-group-divider" aria-hidden="true"></div>
+
+            <div class="settings-group-item">
+              <button id="btn-clear-conv-cache" class="m3-btn danger-tonal full cache-clear-btn" type="button" data-i18n="cache.clearBtn">立即清空本地对话缓存</button>
+              <p class="info-text" style="margin-top:8px;" data-i18n="cache.clearDesc">仅清除本机预缓存副本，不会影响电脑端的任何历史对话记录。</p>
+            </div>
+          </div>
+        </div>
       </div>
     </div>
   </section>
@@ -1092,10 +1365,11 @@
     <div class="m3-dialog-card">
       <div id="revert-confirm-title" class="m3-dialog-title" data-i18n="revert.title">撤回此轮对话？</div>
       <p id="revert-confirm-desc" class="m3-dialog-desc"></p>
+      <div id="revert-running-note" class="m3-inline-banner info hidden" role="status" data-i18n="revert.runningNote">当前对话正在运行，确认后将先自动停止当前回复再撤回</div>
       <div id="revert-confirm-preview" class="revert-preview-box"></div>
       <label class="revert-checkbox-row">
         <input id="revert-restore-input" type="checkbox" checked />
-        <span data-i18n="revert.restoreCheck">将撤回的提示词放回输入框以便重新编辑</span>
+        <span data-i18n="revert.restoreCheck">将撤回的提示词及图片/附件放回输入框以便重新编辑</span>
       </label>
       <div class="m3-dialog-actions">
         <button id="btn-revert-cancel" class="m3-btn outlined sm" type="button" data-i18n="confirm.cancel">取消</button>
@@ -1104,10 +1378,150 @@
     </div>
   </div>
 
+  <!-- M3 Queue Item Delete Confirmation Dialog -->
+  <div id="queue-delete-dialog" class="m3-dialog-scrim hidden" role="dialog" aria-modal="true" aria-labelledby="queue-delete-title">
+    <div class="m3-dialog-card">
+      <div id="queue-delete-title" class="m3-dialog-title" data-i18n="queue.deleteConfirmTitle">删除此排队指令？</div>
+      <p id="queue-delete-desc" class="m3-dialog-desc" data-i18n="queue.deleteConfirmDesc">删除后该条排队内容不会执行，确认要删除吗？</p>
+      <div id="queue-delete-preview" class="revert-preview-box"></div>
+      <div class="m3-dialog-actions">
+        <button id="btn-queue-delete-cancel" class="m3-btn outlined sm" type="button" data-i18n="confirm.cancel">取消</button>
+        <button id="btn-queue-delete-ok" class="m3-btn filled danger sm" type="button" data-i18n="queue.deleteConfirmOk">确认删除</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- M3 Conversation Delete Confirmation Dialog -->
+  <div id="conv-delete-dialog" class="m3-dialog-scrim hidden" role="dialog" aria-modal="true" aria-labelledby="conv-delete-title">
+    <div class="m3-dialog-card">
+      <div id="conv-delete-title" class="m3-dialog-title" data-i18n="convAct.delTitle">删除此对话？</div>
+      <p id="conv-delete-desc" class="m3-dialog-desc" data-i18n="convAct.delDesc">删除后将清除该对话记录且无法恢复；若只想收起隐藏，建议改用「归档」。</p>
+      <div id="conv-delete-preview" class="revert-preview-box"></div>
+      <div class="m3-dialog-actions">
+        <button id="btn-conv-delete-cancel" class="m3-btn outlined sm" type="button" data-i18n="confirm.cancel">取消</button>
+        <button id="btn-conv-delete-ok" class="m3-btn filled danger sm" type="button" data-i18n="convAct.delOk">确认删除</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- M3 QQ Bot Destructive Action Confirmation Dialog -->
+  <div id="qqbot-confirm-dialog" class="m3-dialog-scrim hidden" role="dialog" aria-modal="true" aria-labelledby="qqbot-confirm-title">
+    <div class="m3-dialog-card">
+      <div id="qqbot-confirm-title" class="m3-dialog-title">确认操作？</div>
+      <p id="qqbot-confirm-desc" class="m3-dialog-desc"></p>
+      <div class="m3-dialog-actions">
+        <button id="btn-qqbot-confirm-cancel" class="m3-btn outlined sm" type="button" data-i18n="confirm.cancel">取消</button>
+        <button id="btn-qqbot-confirm-ok" class="m3-btn filled danger sm" type="button" data-i18n="qqbot.confirmOk">确认执行</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- M3 Offload Cleanup Confirmation Dialog -->
+  <div id="offload-confirm-dialog" class="m3-dialog-scrim hidden" role="dialog" aria-modal="true" aria-labelledby="offload-confirm-title">
+    <div class="m3-dialog-card">
+      <div id="offload-confirm-title" class="m3-dialog-title">确认操作？</div>
+      <p id="offload-confirm-desc" class="m3-dialog-desc"></p>
+      <div class="m3-dialog-actions">
+        <button id="btn-offload-confirm-cancel" class="m3-btn outlined sm" type="button" data-i18n="confirm.cancel">取消</button>
+        <button id="btn-offload-confirm-ok" class="m3-btn filled danger sm" type="button" data-i18n="offload.confirmOk">确认执行</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- M3 QQ Bot Enlarged QR Modal -->
+  <div id="qqbot-qr-dialog" class="m3-dialog-scrim hidden" role="dialog" aria-modal="true" aria-labelledby="qqbot-qr-dialog-title">
+    <div class="m3-dialog-card qq-qr-dialog-card">
+      <div id="qqbot-qr-dialog-title" class="m3-dialog-title" data-i18n="qqbot.qrZoomTitle">QQ 扫码登录二维码</div>
+      <div id="qqbot-qr-dialog-img-wrap" class="qq-qr-zoom-frame"></div>
+      <p id="qqbot-qr-dialog-hint" class="m3-dialog-desc" data-i18n="qqbot.qrMobileHint">手机本机无法直接扫自己屏幕：可截图保存后在 QQ「扫一扫 → 相册」识别，或使用另一台设备扫码。</p>
+      <div class="m3-dialog-actions">
+        <button id="btn-qqbot-qr-dialog-refresh" class="m3-btn tonal sm" type="button" data-i18n="qqbot.refreshQrBtn">刷新二维码</button>
+        <button id="btn-qqbot-qr-dialog-close" class="m3-btn filled sm" type="button" data-i18n="sheet.close">关闭</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- M3 In-App APK & Release Update Dialog -->
+  <div id="app-update-dialog" class="m3-dialog-scrim hidden" role="dialog" aria-modal="true" aria-labelledby="app-update-title">
+    <div class="m3-dialog-card app-update-dialog-card">
+      <div class="app-update-head">
+        <div class="app-update-head-left">
+          <div class="app-update-app-badge" aria-hidden="true">
+            <img src="./logo-mark.png" alt="Antigravity" width="24" height="24" style="display:block;object-fit:contain;" />
+          </div>
+          <div class="app-update-titles">
+            <div id="app-update-title" class="m3-dialog-title" data-i18n="update.dialogTitle">发现新版本</div>
+            <div id="app-update-app-name" class="app-update-app-sub">Antigravity Link</div>
+          </div>
+        </div>
+        <span id="app-update-source-pill" class="app-update-source-pill hidden"></span>
+      </div>
+
+      <div id="app-update-ver-row" class="app-update-ver-row">
+        <span id="app-update-ver-pill" class="app-update-ver-pill"></span>
+        <a id="app-update-release-link" class="app-update-release-link hidden" href="#" target="_blank" rel="noopener noreferrer" data-i18n="update.viewRelease">查看 Release</a>
+      </div>
+
+      <div id="app-update-meta" class="m3-dialog-kv app-update-meta hidden">
+        <div id="app-update-meta-server-row" class="m3-dialog-kv-row app-update-kv-inline hidden">
+          <span class="m3-dialog-kv-k" data-i18n="update.metaServerVer">当前服务端</span>
+          <span id="app-update-server-ver" class="m3-dialog-kv-v mono"></span>
+        </div>
+        <div id="app-update-meta-apk-row" class="m3-dialog-kv-row app-update-kv-inline hidden">
+          <span class="m3-dialog-kv-k" data-i18n="update.metaLatestApk">最新安卓包</span>
+          <span id="app-update-apk-ver" class="m3-dialog-kv-v mono"></span>
+        </div>
+        <div id="app-update-meta-size-row" class="m3-dialog-kv-row app-update-kv-inline hidden">
+          <span class="m3-dialog-kv-k" data-i18n="update.metaSize">文件大小</span>
+          <span id="app-update-size" class="m3-dialog-kv-v mono"></span>
+        </div>
+        <div id="app-update-meta-sha-row" class="m3-dialog-kv-row app-update-kv-inline hidden">
+          <span class="m3-dialog-kv-k" data-i18n="update.metaSha256">SHA-256</span>
+          <span id="app-update-sha" class="m3-dialog-kv-v mono"></span>
+        </div>
+      </div>
+
+      <div id="app-update-changelog-wrap" class="app-update-changelog-wrap hidden">
+        <div class="app-update-section-label" data-i18n="update.changelogLabel">更新内容</div>
+        <ul id="app-update-changelog" class="app-update-changelog"></ul>
+      </div>
+
+      <div id="app-update-progress-wrap" class="app-update-progress-wrap hidden" aria-live="polite">
+        <div class="app-update-progress-head">
+          <span id="app-update-stage-text" class="app-update-stage-text"></span>
+          <span id="app-update-progress-stats" class="app-update-progress-stats mono"></span>
+        </div>
+        <div class="app-update-progress-track" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" id="app-update-progress-track">
+          <div id="app-update-progress-bar" class="app-update-progress-bar" style="width:0%"></div>
+        </div>
+      </div>
+
+      <div id="app-update-perm-banner" class="app-update-banner warn hidden" role="status">
+        <span id="app-update-perm-text" data-i18n="update.permGuide">请在弹出的系统设置中允许安装未知应用，授权返回后将自动弹出安装；也可点击下方「继续安装」。</span>
+      </div>
+
+      <div id="app-update-error-banner" class="app-update-banner danger hidden" role="alert">
+        <span id="app-update-error-text"></span>
+      </div>
+
+      <div id="app-update-actions" class="app-update-actions">
+        <button id="btn-app-update-ignore" class="m3-btn text sm hidden" type="button" data-i18n="update.btnIgnore">忽略此版本</button>
+        <div class="app-update-actions-right">
+          <button id="btn-app-update-later" class="m3-btn outlined sm" type="button" data-i18n="update.btnLater">稍后再说</button>
+          <button id="btn-app-update-cancel" class="m3-btn danger-tonal sm hidden" type="button" data-i18n="update.btnCancelDownload">取消下载</button>
+          <a id="btn-app-update-web-apk" class="m3-btn tonal sm hidden" href="#" target="_blank" rel="noopener" data-i18n="update.btnDownloadApk">下载 Android APK</a>
+          <a id="btn-app-update-github" class="m3-btn filled sm hidden" href="#" target="_blank" rel="noopener noreferrer" data-i18n="update.btnDownloadGithub">前往 GitHub 下载</a>
+          <button id="btn-app-update-continue-install" class="m3-btn filled sm hidden" type="button" data-i18n="update.btnContinueInstall">继续安装</button>
+          <button id="btn-app-update-now" class="m3-btn filled sm hidden" type="button" data-i18n="update.btnUpdateNow">立即更新</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
   <!-- M3 Snackbar Toast -->
   <div id="toast" class="m3-snackbar hidden" role="status" aria-live="polite"></div>
 
-  <script src="./i18n.js?v=1.7.7"></script>
-  <script src="./app.js?v=1.7.7"></script>
+  <script src="./i18n.js?v=1.9.5"></script>
+  <script src="./app.js?v=1.9.5"></script>
 </body>
 </html>
