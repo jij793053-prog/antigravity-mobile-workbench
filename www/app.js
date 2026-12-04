@@ -16552,7 +16552,20 @@
     return out.length ? out : OFFLOAD_THINKING_LEVELS;
   }
 
-  function _offloadRenderThinkingPill(thinkingLevel) {
+  function _offloadSupportsThinking(mode, model = "") {
+    if (String(mode || "task").toLowerCase() !== "chat") return false;
+    if (model && _offloadNormalizeModel(model, "") === "Auto") return false;
+    return true;
+  }
+
+  function _offloadEffectiveTestMode(st) {
+    const m = String(offloadState.testMode || "default").toLowerCase();
+    if (m === "task" || m === "chat") return m;
+    return st && st.default_mode === "chat" ? "chat" : "task";
+  }
+
+  function _offloadRenderThinkingPill(thinkingLevel, mode = "task", model = "") {
+    if (!_offloadSupportsThinking(mode, model)) return "";
     const norm = _offloadNormalizeThinkingLevel(thinkingLevel, "");
     if (!norm) return "";
     const lbl = _offloadThinkingLabel(norm);
@@ -16560,10 +16573,12 @@
     return `<span class="offload-pill offload-thinking-pill" title="${escHtml(t("offload.thinkingBadgeTitle", { level: lbl }))}">${escHtml(lbl)}</span>`;
   }
 
-  function _offloadFormatModelWithThinking(model, thinkingLevel) {
-    const normModel = _offloadNormalizeModel(model, "4 Neon");
+  function _offloadFormatModelWithThinking(model, thinkingLevel, mode = "task") {
+    const normMode = String(mode || "task").toLowerCase() === "chat" ? "chat" : "task";
+    let normModel = _offloadNormalizeModel(model, "4 Neon");
+    if (normMode === "task" && normModel === "Auto") normModel = "4 Neon";
     const disp = _offloadModelDisplayName(normModel);
-    if (normModel === "Auto") return disp;
+    if (!_offloadSupportsThinking(normMode, normModel)) return disp;
     const normThinking = _offloadNormalizeThinkingLevel(thinkingLevel, "");
     if (!normThinking) return disp;
     const lbl = _offloadThinkingLabel(normThinking);
@@ -16628,17 +16643,19 @@
       ),
       "4 Neon"
     );
-    const thinkingLevel = _offloadNormalizeThinkingLevel(
-      pickStr(
-        off.thinking_level,
-        off.target_thinking_level,
-        meta.thinking_level,
-        raw.thinking_level,
-        args.thinking_level,
-        res.thinking_level
-      ),
-      ""
-    );
+    const thinkingLevel = _offloadSupportsThinking(mode, model)
+      ? _offloadNormalizeThinkingLevel(
+          pickStr(
+            off.thinking_level,
+            off.target_thinking_level,
+            meta.thinking_level,
+            raw.thinking_level,
+            args.thinking_level,
+            res.thinking_level
+          ),
+          ""
+        )
+      : "";
     const subtasksCount = pickInt(
       off.subtasks_count,
       meta.subtasks_count,
@@ -16800,7 +16817,7 @@
         <div class="offload-pill-row">
           <span class="offload-pill primary">${escHtml(modeLabel)}</span>
           ${m.model ? `<span class="offload-pill">${escHtml(_offloadModelDisplayName(m.model))}</span>` : ""}
-          ${_offloadRenderThinkingPill(m.thinkingLevel)}
+          ${_offloadRenderThinkingPill(m.thinkingLevel, m.mode, m.model)}
           ${policyPill}
           ${m.subtaskLabel ? `<span class="offload-pill">${escHtml(m.subtaskLabel)}</span>` : ""}
           ${subLblsHtml}
@@ -17317,11 +17334,16 @@
       : "hydrogen_to_neon";
     const minLines = Math.max(10, Math.min(2000, parseInt(p.min_lines, 10) || 100));
     const minTokens = Math.max(100, Math.min(50000, parseInt(p.min_tokens, 10) || 1000));
+    const execMode = String(p.executor_mode || "task") === "chat" ? "chat" : "task";
+    let execModel = _offloadNormalizeModel(p.executor_model, "4 Neon").slice(0, 64);
+    if (execMode === "task" && execModel === "Auto") {
+      execModel = "4 Neon";
+    }
     return {
       preset,
       commander_model: String(p.commander_model || "gemini-4-hydrogen-medium").slice(0, 64),
-      executor_mode: String(p.executor_mode || "task") === "chat" ? "chat" : "task",
-      executor_model: _offloadNormalizeModel(p.executor_model, "4 Neon").slice(0, 64),
+      executor_mode: execMode,
+      executor_model: execModel,
       executor_thinking_level: _offloadNormalizeThinkingLevel(p.executor_thinking_level, "medium"),
       min_lines: minLines,
       min_tokens: minTokens,
@@ -17483,9 +17505,10 @@
     }
     const st = offloadState.status;
     const ov = _offloadOverallStatusMeta(st);
-    const modeLbl = _offloadModeShort(st.default_mode);
+    const defaultMode = st.default_mode === "chat" ? "chat" : "task";
+    const modeLbl = _offloadModeShort(defaultMode);
     const targetThinking = _offloadNormalizeThinkingLevel(st.target_thinking_level, "medium");
-    const modelLbl = _offloadFormatModelWithThinking(st.target_model, targetThinking);
+    const modelLbl = _offloadFormatModelWithThinking(st.target_model, targetThinking, defaultMode);
     subEl.textContent = `${ov.label} · ${modeLbl} · ${modelLbl}`;
   }
 
@@ -17984,14 +18007,17 @@
       return;
     }
     const st = offloadState.status || {};
-    const effectiveMode = offloadState.testMode === "default"
-      ? (st.default_mode === "chat" ? "chat" : "task")
-      : offloadState.testMode;
-    const effectiveModel = _offloadNormalizeModel(offloadState.testModel || st.target_model, "4 Neon").slice(0, 64);
-    const overrideThinking = _offloadNormalizeThinkingLevel(offloadState.testThinkingLevel, "");
-    const effectiveThinking = effectiveModel === "Auto"
-      ? ""
-      : (overrideThinking || _offloadNormalizeThinkingLevel(st.target_thinking_level, "medium"));
+    const effectiveMode = _offloadEffectiveTestMode(st);
+    let effectiveModel = _offloadNormalizeModel(offloadState.testModel || st.target_model, "4 Neon").slice(0, 64);
+    if (effectiveMode === "task" && effectiveModel === "Auto") {
+      effectiveModel = "4 Neon";
+    }
+    const overrideThinking = effectiveMode === "chat"
+      ? _offloadNormalizeThinkingLevel(offloadState.testThinkingLevel, "")
+      : "";
+    const effectiveThinking = _offloadSupportsThinking(effectiveMode, effectiveModel)
+      ? (overrideThinking || _offloadNormalizeThinkingLevel(st.target_thinking_level, "medium"))
+      : "";
     const summaryLine = prompt.split(/\r?\n/)[0].trim().slice(0, 80);
 
     offloadState.testDispatching = true;
@@ -18059,13 +18085,15 @@
     const st = offloadState.status || {};
     const enabled = Boolean(st.enabled);
     const defaultMode = st.default_mode === "chat" ? "chat" : "task";
+    const isTaskMode = defaultMode === "task";
     const acctIdx = _offloadExtractAccountIndex(st);
     const targetUrl = String(st.target_url || `https://gemini.google.com/u/${acctIdx}/app`);
-    const targetModel = _offloadNormalizeModel(st.target_model, "4 Neon");
-    const availModels = _offloadResolveAvailableModels(st, targetModel);
+    const rawTargetModel = _offloadNormalizeModel(st.target_model, "4 Neon");
+    const targetModel = (isTaskMode && rawTargetModel === "Auto") ? "4 Neon" : rawTargetModel;
+    const availModels = _offloadResolveAvailableModels(st, rawTargetModel);
     const targetThinking = _offloadNormalizeThinkingLevel(st.target_thinking_level, "medium");
     const thinkingLevels = _offloadResolveThinkingLevels(st);
-    const isAutoModel = targetModel === "Auto";
+    const isAutoModel = !isTaskMode && targetModel === "Auto";
     const ov = _offloadOverallStatusMeta(st);
     const browser = st.browser && typeof st.browser === "object" ? st.browser : {};
     const bState = String(browser.state || "closed").toLowerCase();
@@ -18089,13 +18117,17 @@
 
     const modelBtns = availModels.map((m) => {
       const meta = _offloadModelMeta(m);
-      const act = meta.value === targetModel;
+      const isChatOnlyDisabled = isTaskMode && meta.value === "Auto";
+      const act = !isChatOnlyDisabled && meta.value === targetModel;
+      const isDisabled = offloadState.savingConfig || isChatOnlyDisabled;
       return `
-        <button type="button" class="offload-model-btn${act ? " active" : ""}" data-offload-model="${escHtml(meta.value)}" aria-pressed="${act ? "true" : "false"}"${offloadState.savingConfig ? " disabled" : ""}>
+        <button type="button" class="offload-model-btn${act ? " active" : ""}${isChatOnlyDisabled ? " is-chat-only" : ""}" data-offload-model="${escHtml(meta.value)}" aria-pressed="${act ? "true" : "false"}"${isChatOnlyDisabled ? ' aria-disabled="true"' : ""}${isDisabled ? " disabled" : ""}>
           <span class="offload-model-main">
             <span class="offload-model-head">
               <span class="offload-model-name">${escHtml(meta.title)}</span>
-              ${act ? `<span class="offload-dot ok" aria-hidden="true"></span>` : ""}
+              ${isChatOnlyDisabled
+                ? `<span class="offload-model-tag">${escHtml(t("offload.chatOnlyTag"))}</span>`
+                : (act ? `<span class="offload-dot ok" aria-hidden="true"></span>` : "")}
             </span>
             ${meta.desc ? `<span class="offload-model-desc">${escHtml(meta.desc)}</span>` : ""}
           </span>
@@ -18162,7 +18194,7 @@
             <div class="offload-pill-row">
               <span class="offload-pill primary">${escHtml(_offloadModeShort(tk.mode))}</span>
               ${tk.model ? `<span class="offload-pill">${escHtml(_offloadModelDisplayName(tk.model))}</span>` : ""}
-              ${_offloadRenderThinkingPill(tk.thinking_level)}
+              ${_offloadRenderThinkingPill(tk.thinking_level, tk.mode, tk.model)}
               ${tk.source ? `<span class="offload-pill">${escHtml(_offloadSourceLabel(tk.source))}</span>` : ""}
               ${dur ? `<span class="offload-pill offload-mono">${escHtml(dur)}</span>` : ""}
             </div>
@@ -18237,6 +18269,9 @@
           <div class="offload-model-grid">${modelBtns}</div>
         </div>
 
+        ${isTaskMode
+          ? `<p id="offload-thinking-task-note" class="offload-thinking-task-note">${escHtml(t("offload.thinkingTaskNote"))}</p>`
+          : `
         <div class="offload-field">
           <div class="offload-label">
             <span>${escHtml(t("offload.thinkingLabel"))}</span>
@@ -18246,7 +18281,7 @@
             ${thinkingBtns}
           </div>
           ${isAutoModel ? `<p class="offload-thinking-auto-note">${escHtml(t("offload.thinkingAutoNote"))}</p>` : ""}
-        </div>
+        </div>`}
       </div>
 
       <div class="offload-card">
@@ -18279,7 +18314,11 @@
     const dur = _offloadFmtDuration(det.duration_s);
     const savedTok = Number(det.saved_tokens || 0);
     const receipt = String(det.receipt_code || "").trim();
-    const thinkingLbl = _offloadThinkingLabel(det.thinking_level);
+    const taskMode = det.mode || taskSummaryObj?.mode || "task";
+    const taskModel = det.model || taskSummaryObj?.model || "";
+    const thinkingLbl = _offloadSupportsThinking(taskMode, taskModel)
+      ? _offloadThinkingLabel(det.thinking_level)
+      : "";
     const targetFile = String(det.target_file_path || "").trim();
     const errCode = String(det.error_code || "").trim();
     const errMsg = String(det.error_message || "").trim();
@@ -18366,7 +18405,11 @@
     const dur = _offloadFmtDuration(det.duration_s);
     const savedTok = Number(det.saved_tokens || 0);
     const receipt = String(det.receipt_code || "").trim();
-    const thinkingLbl = _offloadThinkingLabel(det.thinking_level);
+    const archMode = det.mode || archItem?.mode || "task";
+    const archModel = det.model || archItem?.model || "";
+    const thinkingLbl = _offloadSupportsThinking(archMode, archModel)
+      ? _offloadThinkingLabel(det.thinking_level)
+      : "";
     const subLbl = String(det.subtask_label || "").trim();
     const parentId = String(det.parent_job_id || "").trim();
     const targetFile = String(det.target_file_path || det.target_filename || det.archive_filename || "").trim();
@@ -18506,7 +18549,7 @@
                 <span class="offload-pill ${remoteBadgeCls}">${escHtml(remoteBadgeLbl)}</span>
                 <span class="offload-pill primary">${escHtml(_offloadModeShort(item?.mode))}</span>
                 ${item?.model ? `<span class="offload-pill">${escHtml(_offloadModelDisplayName(item.model))}</span>` : ""}
-                ${_offloadRenderThinkingPill(item?.thinking_level)}
+                ${_offloadRenderThinkingPill(item?.thinking_level, item?.mode, item?.model)}
                 ${subLbl ? `<span class="offload-pill accent">${escHtml(subLbl)}</span>` : ""}
                 ${parentId ? `<span class="offload-pill offload-mono">${escHtml(t("offload.parentJobTag", { id: parentId.slice(0, 10) }))}</span>` : ""}
               </div>
@@ -18661,7 +18704,7 @@
                   <span class="offload-pill ${sm.pill}">${escHtml(sm.label)}</span>
                   <span class="offload-pill primary">${escHtml(_offloadModeShort(item?.mode))}</span>
                   ${item?.model ? `<span class="offload-pill">${escHtml(_offloadModelDisplayName(item.model))}</span>` : ""}
-                  ${_offloadRenderThinkingPill(item?.thinking_level)}
+                  ${_offloadRenderThinkingPill(item?.thinking_level, item?.mode, item?.model)}
                   ${isLegacy ? `<span class="offload-pill offload-legacy-pill">${escHtml(t("offload.legacyBadge"))}</span>` : ""}
                   ${subLbl ? `<span class="offload-pill accent">${escHtml(subLbl)}</span>` : ""}
                   ${parentId ? `<span class="offload-pill offload-mono">${escHtml(t("offload.parentJobTag", { id: parentId.slice(0, 10) }))}</span>` : ""}
@@ -18712,7 +18755,7 @@
             <span class="offload-pill ${sm.pill}">${isActive ? `<span class="offload-dot busy pulse"></span>` : ""}${escHtml(sm.label)}</span>
             ${cur.mode ? `<span class="offload-pill primary">${escHtml(_offloadModeShort(cur.mode))}</span>` : ""}
             ${cur.model ? `<span class="offload-pill">${escHtml(_offloadModelDisplayName(cur.model))}</span>` : ""}
-            ${_offloadRenderThinkingPill(cur.thinking_level)}
+            ${_offloadRenderThinkingPill(cur.thinking_level, cur.mode, cur.model)}
             ${dur ? `<span class="offload-pill offload-mono">${escHtml(dur)}</span>` : ""}
           </div>
         </div>
@@ -18736,18 +18779,69 @@
     }
   }
 
+  function _offloadSyncTestFormByMode() {
+    const st = offloadState.status || {};
+    const effMode = _offloadEffectiveTestMode(st);
+    const isChat = effMode === "chat";
+    const defModel = _offloadNormalizeModel(st.target_model, "4 Neon");
+    const defModelForMode = (!isChat && defModel === "Auto") ? "4 Neon" : defModel;
+    if (!isChat && _offloadNormalizeModel(offloadState.testModel, "") === "Auto") {
+      offloadState.testModel = "";
+    }
+    const normTestModel = _offloadNormalizeModel(offloadState.testModel, "");
+    const effModel = normTestModel || defModelForMode;
+    const isAuto = isChat && effModel === "Auto";
+
+    const modelSel = $("offload-test-model");
+    if (modelSel) {
+      if (!isChat && _offloadNormalizeModel(modelSel.value, "") === "Auto") {
+        modelSel.value = "";
+      }
+      const defOpt = modelSel.querySelector('option[value=""]');
+      if (defOpt) {
+        defOpt.textContent = t("offload.testModelDefault", { model: _offloadModelDisplayName(defModelForMode) });
+      }
+      const autoOpt = modelSel.querySelector('option[value="Auto"]');
+      if (autoOpt) {
+        autoOpt.disabled = !isChat;
+        autoOpt.textContent = isChat ? _offloadModelDisplayName("Auto") : t("offload.modelAutoChatOnlyOpt");
+      }
+    }
+
+    $("offload-test-thinking-field")?.classList.toggle("hidden", !isChat);
+    $("offload-test-model-grid")?.classList.toggle("is-single", !isChat);
+
+    const thinkSel = $("offload-test-thinking");
+    if (thinkSel) {
+      thinkSel.classList.toggle("is-muted", isAuto);
+      const defOpt = thinkSel.querySelector('option[value=""]');
+      if (defOpt) {
+        const defThinking = _offloadNormalizeThinkingLevel(st.target_thinking_level, "medium");
+        const defDisp = isAuto ? t("offload.modelAutoTitle") : _offloadThinkingLabel(defThinking);
+        defOpt.textContent = t("offload.testThinkingDefault", { level: defDisp });
+      }
+    }
+    $("offload-test-thinking-auto-note")?.classList.toggle("hidden", !isChat || !isAuto);
+  }
+
   function _offloadRenderTestTab() {
     if (offloadState.offline && !offloadState.status) {
       return _offloadRenderOfflineCard();
     }
     const st = offloadState.status || {};
     const defModeLbl = _offloadModeShort(st.default_mode);
+    const effectiveTestMode = _offloadEffectiveTestMode(st);
+    const isChatTestMode = effectiveTestMode === "chat";
     const defModel = _offloadNormalizeModel(st.target_model, "4 Neon");
-    const defModelDisp = _offloadModelDisplayName(defModel);
+    const defModelForMode = (!isChatTestMode && defModel === "Auto") ? "4 Neon" : defModel;
+    const defModelDisp = _offloadModelDisplayName(defModelForMode);
     const availModels = _offloadResolveAvailableModels(st, defModel);
+    if (!isChatTestMode && _offloadNormalizeModel(offloadState.testModel, "") === "Auto") {
+      offloadState.testModel = "";
+    }
     const normTestModel = _offloadNormalizeModel(offloadState.testModel, "");
-    const effectiveTestModel = normTestModel || defModel;
-    const testIsAutoModel = effectiveTestModel === "Auto";
+    const effectiveTestModel = normTestModel || defModelForMode;
+    const testIsAutoModel = isChatTestMode && effectiveTestModel === "Auto";
     const defThinking = _offloadNormalizeThinkingLevel(st.target_thinking_level, "medium");
     const defThinkingDisp = testIsAutoModel ? t("offload.modelAutoTitle") : _offloadThinkingLabel(defThinking);
     const thinkingLevels = _offloadResolveThinkingLevels(st);
@@ -18757,7 +18851,12 @@
 
     const modelOpts = [
       `<option value=""${!normTestModel ? " selected" : ""}>${escHtml(t("offload.testModelDefault", { model: defModelDisp }))}</option>`,
-      ...availModels.map((m) => `<option value="${escHtml(m)}"${normTestModel === m ? " selected" : ""}>${escHtml(_offloadModelDisplayName(m))}</option>`),
+      ...availModels.map((m) => {
+        const isAutoOpt = m === "Auto";
+        const disabledAttr = !isChatTestMode && isAutoOpt ? " disabled" : "";
+        const lbl = !isChatTestMode && isAutoOpt ? t("offload.modelAutoChatOnlyOpt") : _offloadModelDisplayName(m);
+        return `<option value="${escHtml(m)}"${normTestModel === m ? " selected" : ""}${disabledAttr}>${escHtml(lbl)}</option>`;
+      }),
     ].join("");
 
     const thinkingOpts = [
@@ -18784,17 +18883,17 @@
           </div>
         </div>
 
-        <div class="offload-form-grid-2">
+        <div id="offload-test-model-grid" class="offload-form-grid-2${isChatTestMode ? "" : " is-single"}">
           <div class="offload-field">
             <label class="offload-label" for="offload-test-model"><span>${escHtml(t("offload.testModelLabel"))}</span></label>
             <select id="offload-test-model" class="offload-select">${modelOpts}</select>
           </div>
-          <div class="offload-field">
+          <div id="offload-test-thinking-field" class="offload-field${isChatTestMode ? "" : " hidden"}">
             <label class="offload-label" for="offload-test-thinking"><span>${escHtml(t("offload.testThinkingLabel"))}</span></label>
             <select id="offload-test-thinking" class="offload-select${testIsAutoModel ? " is-muted" : ""}">${thinkingOpts}</select>
           </div>
         </div>
-        <p id="offload-test-thinking-auto-note" class="offload-thinking-auto-note${testIsAutoModel ? "" : " hidden"}">${escHtml(t("offload.thinkingAutoNote"))}</p>
+        <p id="offload-test-thinking-auto-note" class="offload-thinking-auto-note${isChatTestMode && testIsAutoModel ? "" : " hidden"}">${escHtml(t("offload.thinkingAutoNote"))}</p>
 
         <div class="offload-field">
           <label class="offload-label" for="offload-test-prompt">
@@ -18842,6 +18941,30 @@
       : `<p class="offload-card-sub">${escHtml(t("offload.statsBreakdownEmpty"))}</p>`;
   }
 
+  function _offloadSyncPolicyFormByMode() {
+    const draft = offloadState.policyDraft || _offloadNormalizePolicy(offloadState.status?.policy);
+    const isChat = draft.executor_mode === "chat";
+    if (!isChat && _offloadNormalizeModel(draft.executor_model, "4 Neon") === "Auto") {
+      draft.executor_model = "4 Neon";
+    }
+    const isAuto = isChat && _offloadNormalizeModel(draft.executor_model, "4 Neon") === "Auto";
+
+    const execSel = $("offload-policy-exec-model");
+    if (execSel) {
+      if (!isChat && _offloadNormalizeModel(execSel.value, "") === "Auto") {
+        execSel.value = "4 Neon";
+      }
+      const autoOpt = execSel.querySelector('option[value="Auto"]');
+      if (autoOpt) {
+        autoOpt.disabled = !isChat;
+        autoOpt.textContent = isChat ? _offloadModelDisplayName("Auto") : t("offload.modelAutoChatOnlyOpt");
+      }
+    }
+    $("offload-policy-exec-thinking-field")?.classList.toggle("hidden", !isChat);
+    $("offload-policy-exec-thinking")?.classList.toggle("is-muted", isAuto);
+    $("offload-policy-thinking-auto-note")?.classList.toggle("hidden", !isChat || !isAuto);
+  }
+
   function _offloadRenderPolicyTab() {
     if (offloadState.offline && !offloadState.status) {
       return _offloadRenderOfflineCard();
@@ -18861,9 +18984,13 @@
     const estSavedPct = Number(quota.estimated_quota_saved_pct || 0);
     const remPct = Number(quota.remaining_pct ?? 100);
     const tripped = Boolean(quota.circuit_breaker_tripped);
-    const execModels = _offloadResolveAvailableModels(st, draft.executor_model);
+    const execIsChat = draft.executor_mode === "chat";
+    const execModelNorm = (!execIsChat && _offloadNormalizeModel(draft.executor_model, "4 Neon") === "Auto")
+      ? "4 Neon"
+      : _offloadNormalizeModel(draft.executor_model, "4 Neon");
+    const execModels = _offloadResolveAvailableModels(st, execModelNorm);
     const execThinkingLevels = _offloadResolveThinkingLevels(st);
-    const execIsAuto = _offloadNormalizeModel(draft.executor_model, "4 Neon") === "Auto";
+    const execIsAuto = execIsChat && execModelNorm === "Auto";
 
     const presetCardsHtml = OFFLOAD_POLICY_PRESETS.map((pr) => {
       const act = draft.preset === pr.id;
@@ -18966,17 +19093,23 @@
             <input id="offload-policy-commander" class="offload-input offload-mono" type="text" maxlength="64" value="${escHtml(draft.commander_model)}" />
           </div>
           <div class="offload-field">
-            <label class="offload-label" for="offload-policy-exec-model"><span>${escHtml(t("offload.policyExecModelLabel"))}</span></label>
-            <select id="offload-policy-exec-model" class="offload-select">
-              ${execModels.map((m) => `<option value="${escHtml(m)}"${draft.executor_model === m ? " selected" : ""}>${escHtml(_offloadModelDisplayName(m))}</option>`).join("")}
+            <label class="offload-label" for="offload-policy-exec-mode"><span>${escHtml(t("offload.policyExecModeLabel"))}</span></label>
+            <select id="offload-policy-exec-mode" class="offload-select">
+              <option value="task"${!execIsChat ? " selected" : ""}>${escHtml(t("offload.modeTask"))}</option>
+              <option value="chat"${execIsChat ? " selected" : ""}>${escHtml(t("offload.modeChat"))}</option>
             </select>
           </div>
         </div>
         <div class="offload-form-grid-2">
           <div class="offload-field">
-            <label class="offload-label" for="offload-policy-exec-thinking"><span>${escHtml(t("offload.policyExecThinkingLabel"))}</span></label>
-            <select id="offload-policy-exec-thinking" class="offload-select${execIsAuto ? " is-muted" : ""}">
-              ${execThinkingLevels.map((lvl) => `<option value="${escHtml(lvl)}"${draft.executor_thinking_level === lvl ? " selected" : ""}>${escHtml(_offloadThinkingLabel(lvl))}</option>`).join("")}
+            <label class="offload-label" for="offload-policy-exec-model"><span>${escHtml(t("offload.policyExecModelLabel"))}</span></label>
+            <select id="offload-policy-exec-model" class="offload-select">
+              ${execModels.map((m) => {
+                const isAutoOpt = m === "Auto";
+                const disabledAttr = !execIsChat && isAutoOpt ? " disabled" : "";
+                const lbl = !execIsChat && isAutoOpt ? t("offload.modelAutoChatOnlyOpt") : _offloadModelDisplayName(m);
+                return `<option value="${escHtml(m)}"${execModelNorm === m ? " selected" : ""}${disabledAttr}>${escHtml(lbl)}</option>`;
+              }).join("")}
             </select>
           </div>
           <div class="offload-field">
@@ -18984,7 +19117,13 @@
             <input id="offload-policy-min-lines" class="offload-input offload-mono" type="number" inputmode="numeric" min="10" max="2000" value="${escHtml(String(draft.min_lines))}" />
           </div>
         </div>
-        <p id="offload-policy-thinking-auto-note" class="offload-thinking-auto-note${execIsAuto ? "" : " hidden"}">${escHtml(t("offload.thinkingAutoNote"))}</p>
+        <div id="offload-policy-exec-thinking-field" class="offload-field${execIsChat ? "" : " hidden"}">
+          <label class="offload-label" for="offload-policy-exec-thinking"><span>${escHtml(t("offload.policyExecThinkingLabel"))}</span></label>
+          <select id="offload-policy-exec-thinking" class="offload-select${execIsAuto ? " is-muted" : ""}">
+            ${execThinkingLevels.map((lvl) => `<option value="${escHtml(lvl)}"${draft.executor_thinking_level === lvl ? " selected" : ""}>${escHtml(_offloadThinkingLabel(lvl))}</option>`).join("")}
+          </select>
+        </div>
+        <p id="offload-policy-thinking-auto-note" class="offload-thinking-auto-note${execIsChat && execIsAuto ? "" : " hidden"}">${escHtml(t("offload.thinkingAutoNote"))}</p>
         <div class="offload-switch-group">
           <div class="offload-switch-row">
             <div class="offload-switch-text">
@@ -23329,9 +23468,18 @@
           b.setAttribute("aria-checked", act ? "true" : "false");
         });
         if (seg) syncSegmentedGroup(seg, { animate: true });
+        const curModel = _offloadNormalizeModel(offloadState.status?.target_model, "4 Neon");
+        const autoSwitchedModel = nextMode === "task" && curModel === "Auto";
+        const patch = autoSwitchedModel
+          ? { default_mode: "task", target_model: "4 Neon" }
+          : { default_mode: nextMode };
         await saveOffloadConfig(
-          { default_mode: nextMode },
-          { toastMsg: t("offload.modeSwitched", { mode: _offloadModeShort(nextMode) }) }
+          patch,
+          {
+            toastMsg: autoSwitchedModel
+              ? t("offload.modeTaskAutoFallback")
+              : t("offload.modeSwitched", { mode: _offloadModeShort(nextMode) }),
+          }
         );
         return;
       }
@@ -23350,7 +23498,10 @@
 
       const modelBtn = e.target.closest("[data-offload-model]");
       if (modelBtn) {
+        if (modelBtn.disabled || modelBtn.classList.contains("is-chat-only")) return;
         const model = _offloadNormalizeModel(modelBtn.dataset.offloadModel, "");
+        const curMode = offloadState.status?.default_mode === "chat" ? "chat" : "task";
+        if (curMode === "task" && model === "Auto") return;
         const curModel = _offloadNormalizeModel(offloadState.status?.target_model, "4 Neon");
         if (!model || model === curModel) return;
         haptic("light");
@@ -23363,6 +23514,8 @@
 
       const thinkingBtn = e.target.closest("[data-offload-thinking]");
       if (thinkingBtn) {
+        const curMode = offloadState.status?.default_mode === "chat" ? "chat" : "task";
+        if (curMode !== "chat") return;
         const level = _offloadNormalizeThinkingLevel(thinkingBtn.dataset.offloadThinking, "");
         const curLevel = _offloadNormalizeThinkingLevel(offloadState.status?.target_thinking_level, "medium");
         if (!level || level === curLevel) return;
@@ -23442,6 +23595,7 @@
           b.setAttribute("aria-checked", act ? "true" : "false");
         });
         if (seg) syncSegmentedGroup(seg, { animate: true });
+        _offloadSyncTestFormByMode();
         return;
       }
 
@@ -23543,6 +23697,7 @@
         const draft = offloadState.policyDraft || _offloadNormalizePolicy(offloadState.status?.policy);
         const minInp = $("offload-policy-min-lines");
         const cmdInp = $("offload-policy-commander");
+        const execModeSel = $("offload-policy-exec-mode");
         const execSel = $("offload-policy-exec-model");
         const execThinkSel = $("offload-policy-exec-thinking");
         const rawLines = parseInt(minInp ? minInp.value : draft.min_lines, 10);
@@ -23550,9 +23705,11 @@
           showToast(t("offload.policyInvalidMinLines"));
           return;
         }
+        const nextExecMode = (execModeSel ? execModeSel.value : draft.executor_mode) === "chat" ? "chat" : "task";
         const nextPolicy = _offloadNormalizePolicy({
           ...draft,
           commander_model: String(cmdInp ? cmdInp.value : draft.commander_model).trim() || "gemini-4-hydrogen-medium",
+          executor_mode: nextExecMode,
           executor_model: _offloadNormalizeModel(execSel ? execSel.value : draft.executor_model, "4 Neon"),
           executor_thinking_level: _offloadNormalizeThinkingLevel(
             execThinkSel ? execThinkSel.value : draft.executor_thinking_level,
@@ -23620,32 +23777,28 @@
           { toastMsg: t("offload.accountSwitched", { idx }) }
         );
       } else if (id === "offload-test-model") {
-        offloadState.testModel = _offloadNormalizeModel(e.target.value, "");
-        const st = offloadState.status || {};
-        const defModel = _offloadNormalizeModel(st.target_model, "4 Neon");
-        const effModel = offloadState.testModel || defModel;
-        const isAuto = effModel === "Auto";
-        const thinkSel = $("offload-test-thinking");
-        if (thinkSel) {
-          thinkSel.classList.toggle("is-muted", isAuto);
-          const defOpt = thinkSel.querySelector('option[value=""]');
-          if (defOpt) {
-            const defThinking = _offloadNormalizeThinkingLevel(st.target_thinking_level, "medium");
-            const defDisp = isAuto ? t("offload.modelAutoTitle") : _offloadThinkingLabel(defThinking);
-            defOpt.textContent = t("offload.testThinkingDefault", { level: defDisp });
-          }
-        }
-        $("offload-test-thinking-auto-note")?.classList.toggle("hidden", !isAuto);
+        const nextTestModel = _offloadNormalizeModel(e.target.value, "");
+        const effMode = _offloadEffectiveTestMode(offloadState.status || {});
+        offloadState.testModel = (effMode === "task" && nextTestModel === "Auto") ? "" : nextTestModel;
+        _offloadSyncTestFormByMode();
       } else if (id === "offload-test-thinking") {
         offloadState.testThinkingLevel = _offloadNormalizeThinkingLevel(e.target.value, "");
-      } else if (id === "offload-policy-exec-model") {
+      } else if (id === "offload-policy-exec-mode") {
         const draft = offloadState.policyDraft || _offloadNormalizePolicy(offloadState.status?.policy);
-        draft.executor_model = _offloadNormalizeModel(e.target.value, "4 Neon").slice(0, 64);
+        draft.executor_mode = e.target.value === "chat" ? "chat" : "task";
+        if (draft.executor_mode === "task" && _offloadNormalizeModel(draft.executor_model, "4 Neon") === "Auto") {
+          draft.executor_model = "4 Neon";
+        }
         offloadState.policyDraft = draft;
         offloadState.policyDirty = true;
-        const isAuto = draft.executor_model === "Auto";
-        $("offload-policy-exec-thinking")?.classList.toggle("is-muted", isAuto);
-        $("offload-policy-thinking-auto-note")?.classList.toggle("hidden", !isAuto);
+        _offloadSyncPolicyFormByMode();
+      } else if (id === "offload-policy-exec-model") {
+        const draft = offloadState.policyDraft || _offloadNormalizePolicy(offloadState.status?.policy);
+        const nextExecModel = _offloadNormalizeModel(e.target.value, "4 Neon").slice(0, 64);
+        draft.executor_model = (draft.executor_mode !== "chat" && nextExecModel === "Auto") ? "4 Neon" : nextExecModel;
+        offloadState.policyDraft = draft;
+        offloadState.policyDirty = true;
+        _offloadSyncPolicyFormByMode();
       } else if (id === "offload-policy-exec-thinking") {
         const draft = offloadState.policyDraft || _offloadNormalizePolicy(offloadState.status?.policy);
         draft.executor_thinking_level = _offloadNormalizeThinkingLevel(e.target.value, "medium");

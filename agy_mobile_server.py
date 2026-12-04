@@ -52,11 +52,12 @@ from typing import Any
 from aiohttp import WSMsgType, web
 
 APP_NAME = "Antigravity Link Server"
-APP_VERSION = "1.9.5"
-APK_FILENAME = "Antigravity-Mobile-Universal-v2.3.apk"
-_DEFAULT_APK_VERSION_CODE = 34
+APP_VERSION = "1.9.6"
+APK_FILENAME = "Antigravity-Mobile-Universal-v2.4.apk"
+_DEFAULT_APK_VERSION_CODE = 35
 DEFAULT_GITHUB_REPO = "jij793053-prog/antigravity-mobile-workbench"
 _APK_FALLBACK_FILENAMES: tuple[str, ...] = (
+    "Antigravity-Mobile-Universal-v2.3.apk",
     "Antigravity-Mobile-Universal-v2.2.apk",
     "Antigravity-Mobile-Universal-v2.1.apk",
     "Antigravity-Mobile-Universal-v2.0.apk",
@@ -71,7 +72,7 @@ DIST_DIR = PROJECT_DIR / "dist"
 
 
 def _resolve_current_apk() -> tuple[str, pathlib.Path]:
-    """Return `(filename, path)` for the latest built APK (prefers v2.3, falls back to v2.2, v2.1, v2.0, v1.9, v1.8 then v1.7 dynamically)."""
+    """Return `(filename, path)` for the latest built APK (prefers v2.4, falls back to v2.3, v2.2, v2.1, v2.0, v1.9, v1.8 then v1.7 dynamically)."""
     primary = DIST_DIR / APK_FILENAME
     if primary.is_file():
         return APK_FILENAME, primary

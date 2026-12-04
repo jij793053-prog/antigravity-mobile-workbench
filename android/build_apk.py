@@ -30,7 +30,7 @@ MANIFEST_PATH = MAIN_DIR / "AndroidManifest.xml"
 WWW_SRC_DIR = PROJECT_DIR / "www"
 BUILD_DIR = ANDROID_DIR / "build"
 DIST_DIR = PROJECT_DIR / "dist"
-OUTPUT_APK = DIST_DIR / "Antigravity-Mobile-Universal-v2.3.apk"
+OUTPUT_APK = DIST_DIR / "Antigravity-Mobile-Universal-v2.4.apk"
 LATEST_META_PATH = DIST_DIR / "latest_apk_meta.json"
 
 KEYSTORE_PATH = Path(os.environ.get("AGY_KEYSTORE_PATH", str(ANDROID_DIR / "antigravity_mobile.jks")))
@@ -43,8 +43,8 @@ ZXING_JAR = Path(os.environ.get("ZXING_CORE_JAR", str(ANDROID_DIR / "libs" / "zx
 
 MIN_SDK = "26"
 TARGET_SDK = "34"
-VERSION_CODE = "34"
-VERSION_NAME = "1.9.5"
+VERSION_CODE = "35"
+VERSION_NAME = "1.9.6"
 
 
 def _version_tuple(name: str) -> tuple[int, ...]:
