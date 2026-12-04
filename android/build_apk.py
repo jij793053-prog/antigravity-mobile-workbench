@@ -30,7 +30,7 @@ MANIFEST_PATH = MAIN_DIR / "AndroidManifest.xml"
 WWW_SRC_DIR = PROJECT_DIR / "www"
 BUILD_DIR = ANDROID_DIR / "build"
 DIST_DIR = PROJECT_DIR / "dist"
-OUTPUT_APK = DIST_DIR / "Antigravity-Mobile-Universal-v2.4.apk"
+OUTPUT_APK = DIST_DIR / "Antigravity-Mobile-Universal-v2.8.apk"
 LATEST_META_PATH = DIST_DIR / "latest_apk_meta.json"
 
 KEYSTORE_PATH = Path(os.environ.get("AGY_KEYSTORE_PATH", str(ANDROID_DIR / "antigravity_mobile.jks")))
@@ -39,12 +39,28 @@ KEY_PASS_ENV = "AGY_KEYSTORE_PASS"
 KEY_DNAME = "CN=Antigravity Mobile, OU=Antigravity, O=Antigravity, L=Universal, S=Universal, C=US"
 
 ZXING_MAVEN_URL = "https://repo1.maven.org/maven2/com/google/zxing/core/3.5.3/core-3.5.3.jar"
-ZXING_JAR = Path(os.environ.get("ZXING_CORE_JAR", str(ANDROID_DIR / "libs" / "zxing-core-3.5.3.jar")))
+
+
+def detect_zxing_jar() -> Path:
+    env_val = os.environ.get("ZXING_CORE_JAR", "").strip()
+    if env_val:
+        return Path(env_val)
+    cands = [
+        ANDROID_DIR / "libs" / "zxing-core-3.5.3.jar",
+        PROJECT_DIR.parent.parent / "cache" / "libs" / "zxing-core-3.5.3.jar",
+    ]
+    for cand in cands:
+        if cand.is_file():
+            return cand
+    return cands[0]
+
+
+ZXING_JAR = detect_zxing_jar()
 
 MIN_SDK = "26"
 TARGET_SDK = "34"
-VERSION_CODE = "35"
-VERSION_NAME = "1.9.6"
+VERSION_CODE = "39"
+VERSION_NAME = "1.9.10"
 
 
 def _version_tuple(name: str) -> tuple[int, ...]:
@@ -58,7 +74,9 @@ def detect_sdk_root() -> Path:
         if val:
             return Path(val)
 
-    candidates: list[Path] = []
+    candidates: list[Path] = [
+        PROJECT_DIR.parent.parent / "cache" / "android-sdk",
+    ]
     if os.name == "nt":
         local_app = os.environ.get("LOCALAPPDATA", "").strip()
         if local_app:

@@ -33,6 +33,7 @@ const SAFE_STATIC_PATHS = new Set([
 const HEADER_ONLY_AUTH_PATHS = new Set([
   '/api/local-auth',
   '/api/files/reveal',
+  '/api/files/open',
   '/__sidecar/start-server',
   '/__sidecar/events',
   '/__sidecar/poll',
@@ -165,13 +166,13 @@ function logReject(statusCode, method, pathname, reason, req, urlObj) {
 }
 
 function hasUnsafePath(rawUrl, pathname) {
-  const lowerRaw = String(rawUrl || '').toLowerCase();
+  const rawPathOnly = String(rawUrl || '').split(/[?#]/, 1)[0].toLowerCase();
   if (
     pathname.startsWith('//') ||
     pathname.startsWith('/\\') ||
     pathname.includes('\\') ||
-    lowerRaw.includes('%5c') ||
-    lowerRaw.includes('%2f%2f') ||
+    rawPathOnly.includes('%5c') ||
+    rawPathOnly.includes('%2f%2f') ||
     pathname.split('/').includes('..')
   ) {
     return true;
@@ -629,7 +630,9 @@ function proxyStreamingHttp(req, res, upstreamPath) {
   const isLongOp =
     upstreamPath.startsWith('/api/upload') ||
     upstreamPath.startsWith('/api/chat/send') ||
+    upstreamPath.startsWith('/api/files/preview') ||
     upstreamPath.startsWith('/api/files/download') ||
+    upstreamPath.startsWith('/api/translate') ||
     upstreamPath.startsWith('/download-apk');
   const reqTimeoutMs = isLongOp ? 180000 : 30000;
 
@@ -644,7 +647,22 @@ function proxyStreamingHttp(req, res, upstreamPath) {
       timeout: reqTimeoutMs,
     },
     (upRes) => {
-      const respHeaders = sanitizeResponseHeaders(upRes.headers, { 'keep-alive': undefined });
+      const extraRespHeaders = { 'keep-alive': undefined };
+      const isInlinePdfPreview =
+        upstreamPath.startsWith('/api/files/preview') &&
+        String(upRes.headers['content-type'] || '').toLowerCase().includes('application/pdf') &&
+        !String(upRes.headers['content-disposition'] || '').toLowerCase().startsWith('attachment');
+      if (isInlinePdfPreview) {
+        // Chromium's PDF viewer inside an iframe fails if CSP includes `sandbox` or `frame-ancestors 'self'`.
+        // Inside Antigravity Electron sidecar (authenticated by SIDECAR_TOKEN), also strip X-Frame-Options.
+        if (SIDECAR_TOKEN) {
+          extraRespHeaders['x-frame-options'] = undefined;
+          extraRespHeaders['content-security-policy'] = undefined;
+        } else {
+          extraRespHeaders['content-security-policy'] = "frame-ancestors 'self'";
+        }
+      }
+      const respHeaders = sanitizeResponseHeaders(upRes.headers, extraRespHeaders);
       res.writeHead(upRes.statusCode || 502, respHeaders);
       upRes.pipe(res);
     }

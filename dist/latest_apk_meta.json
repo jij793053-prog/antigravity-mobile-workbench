@@ -1,12 +1,14 @@
 {
-  "apk_name": "Antigravity-Mobile-Universal-v2.4.apk",
-  "version_code": 35,
-  "version_name": "1.9.6",
-  "size_bytes": 834615,
-  "sha256": "412362e0ff0cdb8bd2234d220c2a3aa0b8cf5e2e0fe3c05ba686f3b5eb4da484",
-  "built_at": "2026-12-04T00:05:11Z",
+  "apk_name": "Antigravity-Mobile-Universal-v2.8.apk",
+  "version_code": 39,
+  "version_name": "1.9.10",
+  "size_bytes": 883767,
+  "sha256": "9241debedf78a700d5084516d7e5c3333c39d42957db7444757058e66c4c5d69",
+  "built_at": "2026-12-04T12:42:55Z",
   "changelog": [
-    "任务(Task)模式自动隐藏思考等级并禁用自动模型，与真实Gemini网页端完全对齐",
-    "策略页新增执行模式切换并按模式联动显示思考等级"
+    "对话内多条外包任务自动折叠为单条汇总胶囊，点击可展开逐条查看",
+    "算力外包「策略」页三板块支持折叠收纳，一屏清晰直达保存按钮",
+    "修复实时执行过程折叠栏偶现 [object Object] 标签显示异常",
+    "内置外包 5 套清晰策略预设、温和节流间隔与对话每轮/各窗口额度消耗统计"
   ]
 }

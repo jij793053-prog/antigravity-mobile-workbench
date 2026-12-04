@@ -18,6 +18,7 @@ import asyncio
 import atexit
 import base64
 import collections
+import concurrent.futures
 import copy
 import ctypes
 from datetime import datetime, timezone
@@ -36,6 +37,7 @@ import re
 import secrets
 import shutil
 import socket
+import sqlite3
 import ssl
 import struct
 import subprocess
@@ -52,11 +54,15 @@ from typing import Any
 from aiohttp import WSMsgType, web
 
 APP_NAME = "Antigravity Link Server"
-APP_VERSION = "1.9.6"
-APK_FILENAME = "Antigravity-Mobile-Universal-v2.4.apk"
-_DEFAULT_APK_VERSION_CODE = 35
+APP_VERSION = "1.9.10"
+APK_FILENAME = "Antigravity-Mobile-Universal-v2.8.apk"
+_DEFAULT_APK_VERSION_CODE = 39
 DEFAULT_GITHUB_REPO = "jij793053-prog/antigravity-mobile-workbench"
 _APK_FALLBACK_FILENAMES: tuple[str, ...] = (
+    "Antigravity-Mobile-Universal-v2.7.apk",
+    "Antigravity-Mobile-Universal-v2.6.apk",
+    "Antigravity-Mobile-Universal-v2.5.apk",
+    "Antigravity-Mobile-Universal-v2.4.apk",
     "Antigravity-Mobile-Universal-v2.3.apk",
     "Antigravity-Mobile-Universal-v2.2.apk",
     "Antigravity-Mobile-Universal-v2.1.apk",
@@ -72,7 +78,7 @@ DIST_DIR = PROJECT_DIR / "dist"
 
 
 def _resolve_current_apk() -> tuple[str, pathlib.Path]:
-    """Return `(filename, path)` for the latest built APK (prefers v2.4, falls back to v2.3, v2.2, v2.1, v2.0, v1.9, v1.8 then v1.7 dynamically)."""
+    """Return `(filename, path)` for the latest built APK (prefers v2.8, falls back to v2.7..v1.7 dynamically)."""
     primary = DIST_DIR / APK_FILENAME
     if primary.is_file():
         return APK_FILENAME, primary
@@ -143,9 +149,13 @@ _NO_WINDOW = 0x08000000 if os.name == "nt" else 0
 
 _SENSITIVE_NAMES = {
     "agy_env.json", "webui.json", "mobile_config.json", ".agy_preserved_replies.json",
+    ".agy_last_quota.json", "plugin_host.json",
     ".env", ".netrc", ".npmrc", ".pypirc", ".git-credentials",
     "id_rsa", "id_ed25519", "id_ecdsa", "id_dsa", "authorized_keys", "known_hosts",
-    "credentials", "credentials.json", "secrets.json",
+    "credentials", "credentials.json", "credentials.yaml", "credentials.yml",
+    "secrets.json", "secrets.yaml", "secrets.yml",
+    "oauth.json", "oauth_creds.json", "accounts.json", "auth.json",
+    "cookies.json", "storage_state.json", ".credentials.json",
     "login data", "cookies", "history", "web data", "local state",
     "passwd", "shadow", "sam",
 }
@@ -153,9 +163,15 @@ _SENSITIVE_SUFFIXES = (".pem", ".key", ".pfx", ".p12", ".kdbx", ".jks", ".keysto
 _SENSITIVE_SEGS = (
     "/.ssh/", "/.aws/", "/.gnupg/",
     "/.docker/config.json/", "/.kube/config/", "/.config/gh/hosts.yml/",
+    "/.dsh/", "/.gemini/antigravity/daemon/", "/.gemini/antigravity-mobile/",
+    "/.gemini/antigravity-cli/mobile_ask/",
     "/appdata/roaming/", "/appdata/local/",
     "/etc/passwd/", "/etc/shadow/", "/proc/",
 )
+_SAFE_OPEN_EXTS = frozenset({
+    ".pdf", ".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp",
+    ".mp4", ".mp3", ".wav", ".docx", ".xlsx", ".pptx", ".txt", ".log",
+})
 
 MODEL_GROUPS: list[dict[str, Any]] = [
     {
@@ -991,7 +1007,7 @@ _TAILSCALE_FUNNEL_CACHE: tuple[float, str] = (0.0, "")
 
 _USAGE_CACHE_LOCK = threading.Lock()
 _USAGE_FILE_CACHE: collections.OrderedDict[
-    str, tuple[int, int, list[tuple[float, str, int, int, int]], int]
+    str, tuple[int, int, list[tuple[float, str, int, int, int]], int, dict[str, Any]]
 ] = collections.OrderedDict()
 _USAGE_CACHE_MAX = 16384
 _USAGE_GLOBAL_CACHE_LOCK = threading.Lock()
@@ -1034,6 +1050,7 @@ _ANN_INDEX_TTL_SEC = 1.5
 
 _ALLOWED_ROOTS_CACHE_LOCK = threading.Lock()
 _ALLOWED_ROOTS_CACHE: tuple[float, tuple[Any, ...], tuple[pathlib.Path, ...]] | None = None
+_PREVIEW_ALLOWED_ROOTS_CACHE: tuple[float, tuple[Any, ...], tuple[pathlib.Path, ...]] | None = None
 _ALLOWED_ROOTS_TTL_SEC = 15.0
 
 _AGY_BIN_CACHE_LOCK = threading.Lock()
@@ -1798,34 +1815,174 @@ def _norm_cmp_text(raw: Any) -> str:
     return re.sub(r"\s+", " ", str(raw or "").strip())
 
 
+_THINKING_STEP_MAX_CHARS = 6000
+_THINKING_TURN_MAX_CHARS = 16000
+_TOOL_ARGS_PREVIEW_MAX_CHARS = 1200
+_TOOL_OUTPUT_PREVIEW_MAX_CHARS = 1600
+_TOOL_SNAPSHOT_FIELDS: tuple[str, ...] = (
+    "call_id",
+    "status",
+    "category",
+    "action",
+    "file_path",
+    "rel_path",
+    "start_line",
+    "end_line",
+    "total_lines",
+    "previewable",
+    "files",
+    "args_preview",
+    "output_preview",
+    "exit_code",
+    "started_at",
+    "completed_at",
+    "duration_ms",
+    "step_index",
+)
+
+
+def _record_live_thinking_delta(run_rec: dict[str, Any], delta: str) -> int:
+    """Append a live thinking delta into `run_rec` and open/extend the active live thinking step."""
+    run_rec.setdefault("thinking_chunks", []).append(delta)
+    if isinstance(run_rec.get("_seg_thinking"), list):
+        run_rec["_seg_thinking"].append(delta)
+    now_iso = _utc_now_iso_ms()
+    cur_step = run_rec.get("_live_th_step")
+    if not isinstance(cur_step, dict):
+        steps_list = run_rec.setdefault("thinking_steps", [])
+        cur_step = {
+            "step_index": len(steps_list),
+            "_parts": [],
+            "started_at": now_iso,
+            "completed_at": "",
+            "duration_ms": None,
+            "tool_call_ids": [],
+        }
+        steps_list.append(cur_step)
+        run_rec["_live_th_step"] = cur_step
+    cur_step["_parts"].append(delta)
+    cur_step["completed_at"] = now_iso
+    return sum(len(x) for x in run_rec["thinking_chunks"])
+
+
+def _close_live_thinking_step(run_rec: dict[str, Any], tool_call_id: str = "") -> None:
+    cur_step = run_rec.get("_live_th_step")
+    if isinstance(cur_step, dict):
+        if not cur_step.get("completed_at"):
+            cur_step["completed_at"] = _utc_now_iso_ms()
+        if tool_call_id and tool_call_id not in cur_step["tool_call_ids"]:
+            cur_step["tool_call_ids"].append(tool_call_id)
+        run_rec["_live_th_step"] = None
+    elif tool_call_id:
+        steps_list = run_rec.get("thinking_steps")
+        if isinstance(steps_list, list) and steps_list:
+            last_st = steps_list[-1]
+            if isinstance(last_st, dict) and isinstance(last_st.get("tool_call_ids"), list):
+                if tool_call_id not in last_st["tool_call_ids"]:
+                    last_st["tool_call_ids"].append(tool_call_id)
+
+
+def _snapshot_live_thinking(
+    run_rec: dict[str, Any],
+    end_iso: str = "",
+) -> tuple[str, bool, list[dict[str, Any]], int | None]:
+    chunks = list(run_rec.get("thinking_chunks") or [])
+    th_text, th_trunc = _cap_thinking_from_start("".join(chunks), _THINKING_TURN_MAX_CHARS)
+    out_steps: list[dict[str, Any]] = []
+    for st in list(run_rec.get("thinking_steps") or []):
+        if not isinstance(st, dict):
+            continue
+        raw_st = "".join(list(st.get("_parts") or [])) if "_parts" in st else str(st.get("text") or "")
+        st_txt, st_trunc = _cap_thinking_from_start(raw_st, _THINKING_STEP_MAX_CHARS)
+        if not st_txt:
+            continue
+        if st_trunc:
+            th_trunc = True
+        s_at = str(st.get("started_at") or "")
+        c_at = str(st.get("completed_at") or end_iso or "")
+        out_steps.append({
+            "step_index": int(st.get("step_index") or len(out_steps)),
+            "text": st_txt,
+            "truncated": st_trunc,
+            "started_at": s_at,
+            "completed_at": c_at,
+            "duration_ms": _calc_duration_ms(s_at, c_at),
+            "tool_call_ids": list(st.get("tool_call_ids") or []),
+        })
+    dur_vals = [int(x["duration_ms"]) for x in out_steps if isinstance(x.get("duration_ms"), int)]
+    th_dur_total = sum(dur_vals) if dur_vals else None
+    return th_text, th_trunc, out_steps, th_dur_total
+
+
+def _cap_thinking_from_start(raw: Any, max_chars: int = _THINKING_TURN_MAX_CHARS) -> tuple[str, bool]:
+    txt = str(raw or "").strip()
+    if not txt:
+        return "", False
+    if len(txt) <= max_chars:
+        return txt, False
+    return txt[:max_chars].rstrip() + "…", True
+
+
+def _copy_normalized_tool_item(t: dict[str, Any], *, mark_active_done: bool = False) -> dict[str, Any] | None:
+    name = str(t.get("name") or "").strip()
+    if not name:
+        return None
+    state = str(t.get("state") or "DONE").upper()
+    if mark_active_done and state == "ACTIVE":
+        state = "DONE"
+    raw_status = str(t.get("status") or "").strip().lower()
+    if not raw_status or (mark_active_done and raw_status == "running"):
+        if state == "ACTIVE":
+            raw_status = "running"
+        elif state == "REJECTED":
+            raw_status = "rejected"
+        else:
+            raw_status = "done"
+    item: dict[str, Any] = {
+        "name": name,
+        "target": str(t.get("target") or ""),
+        "state": state,
+        "status": raw_status,
+    }
+    for fk in _TOOL_SNAPSHOT_FIELDS:
+        if fk == "status":
+            continue
+        if fk in t and t[fk] is not None:
+            val = t[fk]
+            if fk == "files" and isinstance(val, list):
+                item[fk] = [dict(x) for x in val if isinstance(x, dict)]
+            else:
+                item[fk] = val
+    raw_off = t.get("offload")
+    if isinstance(raw_off, dict) and raw_off:
+        off_copy = dict(raw_off)
+        if isinstance(off_copy.get("subtask_labels"), list):
+            off_copy["subtask_labels"] = list(off_copy["subtask_labels"])
+        item["offload"] = off_copy
+    return item
+
+
 def _normalize_tool_items_for_snapshot(
     tools: list[Any] | None,
     *,
     mark_active_done: bool = False,
 ) -> list[dict[str, Any]]:
     out: list[dict[str, Any]] = []
+    idx_by_cid: dict[str, int] = {}
     if not isinstance(tools, list):
         return out
     for t in tools:
         if not isinstance(t, dict):
             continue
-        name = str(t.get("name") or "").strip()
-        if not name:
+        item = _copy_normalized_tool_item(t, mark_active_done=mark_active_done)
+        if item is None:
             continue
-        state = str(t.get("state") or "DONE").upper()
-        if mark_active_done and state == "ACTIVE":
-            state = "DONE"
-        item: dict[str, Any] = {
-            "name": name,
-            "target": str(t.get("target") or ""),
-            "state": state,
-        }
-        raw_off = t.get("offload")
-        if isinstance(raw_off, dict) and raw_off:
-            off_copy = dict(raw_off)
-            if isinstance(off_copy.get("subtask_labels"), list):
-                off_copy["subtask_labels"] = list(off_copy["subtask_labels"])
-            item["offload"] = off_copy
+        cid_k = str(item.get("call_id") or "").strip()
+        if cid_k and cid_k in idx_by_cid:
+            out[idx_by_cid[cid_k]] = item
+            continue
+        if cid_k:
+            idx_by_cid[cid_k] = len(out)
         out.append(item)
     return out
 
@@ -1841,7 +1998,7 @@ def _flush_run_segment(run_rec: dict[str, Any]) -> None:
         return
     seg_tools = _normalize_tool_items_for_snapshot(run_rec.get("_seg_tools"), mark_active_done=True)
     seg_th_list = run_rec.get("_seg_thinking")
-    seg_th = "".join(seg_th_list).strip()[-2000:] if isinstance(seg_th_list, list) else ""
+    seg_th, _ = _cap_thinking_from_start("".join(seg_th_list) if isinstance(seg_th_list, list) else "")
     segs = run_rec.setdefault("segments", [])
     if isinstance(segs, list):
         segs.append({
@@ -1863,7 +2020,7 @@ def _collect_run_segments(
     *,
     end_iso: str,
     fallback_text: str = "",
-    fallback_tools: list[dict[str, str]] | None = None,
+    fallback_tools: list[dict[str, Any]] | None = None,
     fallback_thinking: str = "",
 ) -> list[dict[str, Any]]:
     """Return ordered assistant text/tool segments streamed during a run."""
@@ -1875,19 +2032,20 @@ def _collect_run_segments(
                 continue
             stxt = _clean_assistant_text(str(seg.get("text") or ""))
             stools = _normalize_tool_items_for_snapshot(seg.get("tools"), mark_active_done=True)
-            if stxt or stools:
+            sth, _ = _cap_thinking_from_start(seg.get("thinking") or "")
+            if stxt or stools or sth:
                 out.append({
                     "text": stxt,
                     "tools": stools,
-                    "thinking": str(seg.get("thinking") or "").strip()[-2000:],
+                    "thinking": sth,
                     "time": str(seg.get("time") or end_iso),
                 })
     tail_chunks = run_rec.get("_seg_chunks")
     tail_txt = _clean_assistant_text("".join(tail_chunks)) if isinstance(tail_chunks, list) else ""
     tail_tools = _normalize_tool_items_for_snapshot(run_rec.get("_seg_tools"), mark_active_done=True)
     tail_th_list = run_rec.get("_seg_thinking")
-    tail_th = "".join(tail_th_list).strip()[-2000:] if isinstance(tail_th_list, list) else ""
-    if tail_txt or tail_tools:
+    tail_th, _ = _cap_thinking_from_start("".join(tail_th_list) if isinstance(tail_th_list, list) else "")
+    if tail_txt or tail_tools or tail_th:
         out.append({
             "text": tail_txt,
             "tools": tail_tools,
@@ -1897,11 +2055,12 @@ def _collect_run_segments(
     if not out:
         fb_txt = _clean_assistant_text(fallback_text)
         fb_tools = _normalize_tool_items_for_snapshot(fallback_tools, mark_active_done=True)
-        if fb_txt or fb_tools:
+        fb_th, _ = _cap_thinking_from_start(fallback_thinking or "")
+        if fb_txt or fb_tools or fb_th:
             out.append({
                 "text": fb_txt,
                 "tools": fb_tools,
-                "thinking": str(fallback_thinking or "").strip()[-2000:],
+                "thinking": fb_th,
                 "time": end_iso,
             })
     return out
@@ -1996,7 +2155,7 @@ def _record_preserved_interrupted_reply(
                 "time": seg_time,
                 "text": _clean_assistant_text(str(seg.get("text") or "")),
                 "tools": _normalize_tool_items_for_snapshot(seg.get("tools"), mark_active_done=True),
-                "thinking": str(seg.get("thinking") or "").strip()[-2000:],
+                "thinking": _cap_thinking_from_start(seg.get("thinking") or "")[0],
                 "model": str(model or ""),
                 "interrupted": True,
                 "cancel_reason": str(cancel_reason or "user"),
@@ -2293,13 +2452,41 @@ def _reconcile_active_run_with_messages(
                 res_msgs.pop()
 
         persisted_asst = [m for m in res_msgs[last_u_idx + 1 :] if m.get("role") == "assistant"]
-        persisted_tool_cnt = sum(len(m.get("tools") or []) for m in persisted_asst)
-        if persisted_tool_cnt > 0:
-            live_tools = list(active_run_snap.get("tools") or [])
-            if len(live_tools) > persisted_tool_cnt:
-                active_run_snap["tools"] = live_tools[persisted_tool_cnt:]
-            else:
-                active_run_snap["tools"] = []
+        persisted_tools_all: list[dict[str, Any]] = []
+        for pm in persisted_asst:
+            for pt in (pm.get("tools") or []):
+                if isinstance(pt, dict) and pt.get("name"):
+                    persisted_tools_all.append(pt)
+        if persisted_tools_all:
+            live_tools = _normalize_tool_items_for_snapshot(active_run_snap.get("tools"))
+            consumed: list[bool] = [False] * len(live_tools)
+            persisted_cids = {
+                str(pt.get("call_id") or "").strip()
+                for pt in persisted_tools_all
+                if str(pt.get("call_id") or "").strip() and not str(pt.get("call_id") or "").startswith("hist_")
+            }
+            for pt in persisted_tools_all:
+                pt_cid = str(pt.get("call_id") or "").strip()
+                pt_name = str(pt.get("name") or "").strip().lower()
+                pt_key = str(pt.get("file_path") or pt.get("target") or "").strip().lower()
+                matched_idx: int | None = None
+                if pt_cid and pt_cid in persisted_cids:
+                    for li, lt in enumerate(live_tools):
+                        if not consumed[li] and str(lt.get("call_id") or "").strip() == pt_cid:
+                            matched_idx = li
+                            break
+                if matched_idx is None:
+                    for li, lt in enumerate(live_tools):
+                        if consumed[li]:
+                            continue
+                        lt_name = str(lt.get("name") or "").strip().lower()
+                        lt_key = str(lt.get("file_path") or lt.get("target") or "").strip().lower()
+                        if lt_name == pt_name and ((not pt_key) or (not lt_key) or pt_key == lt_key):
+                            matched_idx = li
+                            break
+                if matched_idx is not None:
+                    consumed[matched_idx] = True
+            active_run_snap["tools"] = [lt for li, lt in enumerate(live_tools) if not consumed[li]]
         if popped_stub_tools and len(popped_stub_tools) > len(active_run_snap.get("tools") or []) and not str(active_run_snap.get("streamText") or "").strip():
             active_run_snap["tools"] = popped_stub_tools
 
@@ -2758,6 +2945,39 @@ def _get_allowed_file_roots() -> tuple[pathlib.Path, ...]:
     return res
 
 
+def _get_preview_allowed_roots() -> tuple[pathlib.Path, ...]:
+    """Read-only allowlist for file preview/download (includes workspace, brains, and safe skill/plugin/knowledge dirs)."""
+    global _PREVIEW_ALLOWED_ROOTS_CACHE
+    base_roots = _get_allowed_file_roots()
+    raw_key = (base_roots, HOME_DIR)
+    now_m = time.monotonic()
+    with _ALLOWED_ROOTS_CACHE_LOCK:
+        cached = _PREVIEW_ALLOWED_ROOTS_CACHE
+        if cached is not None and (now_m - cached[0]) < _ALLOWED_ROOTS_TTL_SEC and cached[1] == raw_key:
+            return cached[2]
+
+    roots: list[pathlib.Path] = list(base_roots)
+    extra_candidates: tuple[pathlib.Path, ...] = (
+        HOME_DIR / ".gemini" / "antigravity" / "builtin" / "skills",
+        HOME_DIR / ".gemini" / "antigravity-cli" / "builtin" / "skills",
+        HOME_DIR / ".gemini" / "config" / "skills",
+        HOME_DIR / ".gemini" / "config" / "plugins",
+        HOME_DIR / ".gemini" / "antigravity" / "knowledge",
+        HOME_DIR / ".gemini" / "antigravity-cli" / "mcp",
+    )
+    for r in extra_candidates:
+        try:
+            rp = r.resolve()
+        except Exception:
+            rp = r
+        if rp not in roots:
+            roots.append(rp)
+    res = tuple(roots)
+    with _ALLOWED_ROOTS_CACHE_LOCK:
+        _PREVIEW_ALLOWED_ROOTS_CACHE = (now_m, raw_key, res)
+    return res
+
+
 def _is_within_allowed_roots(rp: pathlib.Path, roots: tuple[pathlib.Path, ...] | None = None) -> bool:
     check_roots = roots if roots is not None else _get_allowed_file_roots()
     for root in check_roots:
@@ -2779,11 +2999,92 @@ def _is_sensitive_path(p: pathlib.Path) -> bool:
         name_low in _SENSITIVE_NAMES
         or name_low == ".env"
         or name_low.startswith(".env.")
+        or name_low.startswith(("id_rsa", "id_ed25519", "id_ecdsa", "id_dsa"))
         or name_low.endswith(_SENSITIVE_SUFFIXES)
+        or (name_low.endswith(".json") and any(tok in name_low for tok in ("credentials", "oauth", "secret")))
     ):
         return True
     posix_low = "/" + rp.as_posix().lstrip("/").lower() + "/"
+    if name_low == "settings.json" and "/.gemini/" in posix_low:
+        return True
     return any(seg in posix_low for seg in _SENSITIVE_SEGS)
+
+
+_SECRET_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
+    (re.compile(r"\bBearer\s+[A-Za-z0-9._\-+/=]{12,}\b", re.IGNORECASE), "Bearer [REDACTED]"),
+    (re.compile(r"\b(agymob_[A-Za-z0-9]{12,})\b"), "[REDACTED]"),
+    (re.compile(r"\b(sk-[A-Za-z0-9_\-]{16,})\b"), "[REDACTED]"),
+    (re.compile(r"\b(AIza[0-9A-Za-z\-_]{20,})\b"), "[REDACTED]"),
+    (re.compile(r"\b(gh[pousr]_[A-Za-z0-9]{20,})\b"), "[REDACTED]"),
+    (
+        re.compile(
+            r"(?i)\b(password|passwd|api[_-]?key|secret|access[_-]?token|refresh[_-]?token|auth[_-]?token|client[_-]?secret)\s*([:=])\s*(['\"]?)[^\s'\",;]{6,}\3"
+        ),
+        r"\1\2[REDACTED]",
+    ),
+)
+
+
+def _redact_secrets(text: str) -> str:
+    out = str(text or "")
+    if not out:
+        return ""
+    for pat, repl in _SECRET_PATTERNS:
+        out = pat.sub(repl, out)
+    return out
+
+
+def _format_display_rel_path(rp: pathlib.Path) -> str:
+    try:
+        ws_res = WORKSPACE_ROOT.resolve()
+        if rp.is_relative_to(ws_res):
+            rel = rp.relative_to(ws_res).as_posix()
+            return rel or rp.name
+    except Exception:
+        pass
+    try:
+        home_res = HOME_DIR.resolve()
+        if rp.is_relative_to(home_res):
+            return "~/" + rp.relative_to(home_res).as_posix()
+    except Exception:
+        pass
+    return rp.as_posix()
+
+
+def _resolve_preview_file_info(
+    raw_path: Any,
+    preview_roots: tuple[pathlib.Path, ...] | None = None,
+) -> tuple[str, str, bool]:
+    """Return `(canonical_posix_path, rel_path, previewable)` for a candidate file path."""
+    s = _unwrap_json_str(raw_path) if isinstance(raw_path, str) else str(raw_path or "").strip()
+    if not s:
+        return "", "", False
+    if s.startswith("file:///"):
+        s = urllib.parse.unquote(s[8:]).split("#")[0].strip()
+    elif s.startswith("file://"):
+        s = urllib.parse.unquote(s[7:]).split("#")[0].strip()
+    if re.match(r"^/[A-Za-z]:/", s):
+        s = s[1:]
+    if not s:
+        return "", "", False
+    if _has_unsafe_raw_path(s, allow_absolute=True):
+        return "", "", False
+    p_cand = pathlib.Path(s)
+    if not p_cand.is_absolute():
+        if _has_unsafe_raw_path(s, allow_absolute=False):
+            return "", "", False
+        p_cand = WORKSPACE_ROOT / s
+    try:
+        rp = p_cand.resolve()
+    except Exception:
+        return "", "", False
+    roots = preview_roots if preview_roots is not None else _get_preview_allowed_roots()
+    if _is_sensitive_path(rp):
+        return "", _format_display_rel_path(rp), False
+    ps = rp.as_posix()
+    rel = _format_display_rel_path(rp)
+    previewable = _is_within_allowed_roots(rp, roots) and rp.is_file()
+    return ps, rel, previewable
 
 
 def _is_antigravity_ide_path(path_text: str) -> bool:
@@ -3983,12 +4284,22 @@ _OFFLOAD_DEFAULT_THINKING_LEVEL = "medium"
 _OFFLOAD_ARCHIVE_REMOTE_FILTERS: frozenset[str] = frozenset({"all", "active", "deleted"})
 _OFFLOAD_ARCHIVE_TEXT_MAX_BYTES = 256 * 1024
 _OFFLOAD_ARCHIVE_DELETE_MAX_IDS = 100
-_OFFLOAD_POLICY_PRESETS: frozenset[str] = frozenset({
-    "hydrogen_to_neon",
-    "heavy_only",
-    "manual_only",
+_OFFLOAD_POLICY_CANONICAL_PRESETS: tuple[str, ...] = (
+    "auto_smart",
+    "files_only",
+    "heavy_coding",
     "custom",
-})
+    "manual_only",
+)
+_OFFLOAD_POLICY_PRESET_ALIASES: dict[str, str] = {
+    "hydrogen_to_neon": "auto_smart",
+    "heavy_only": "heavy_coding",
+}
+_OFFLOAD_POLICY_PRESETS: frozenset[str] = frozenset(
+    (*_OFFLOAD_POLICY_CANONICAL_PRESETS, *_OFFLOAD_POLICY_PRESET_ALIASES.keys())
+)
+_OFFLOAD_POLICY_CUSTOM_PROMPT_MAX_CHARS = 800
+_OFFLOAD_POLICY_DEFAULT_COOLDOWN_S = 8
 _OFFLOAD_TASK_STATUS_FILTERS: frozenset[str] = frozenset({
     "all",
     "running",
@@ -4020,6 +4331,9 @@ _OFFLOAD_POLICY_ALLOWED_KEYS: frozenset[str] = frozenset({
     "min_tokens",
     "auto_verify_by_commander",
     "direct_to_disk_default",
+    "custom_prompt",
+    "task_cooldown_s",
+    "visible_browser",
 })
 _OFFLOAD_BROWSER_ALLOWED_KEYS: tuple[str, ...] = (
     "state",
@@ -4053,6 +4367,9 @@ _OFFLOAD_POLICY_STATUS_KEYS: tuple[str, ...] = (
     "min_tokens",
     "auto_verify_by_commander",
     "direct_to_disk_default",
+    "custom_prompt",
+    "task_cooldown_s",
+    "visible_browser",
 )
 _OFFLOAD_TASK_ALLOWED_KEYS: tuple[str, ...] = (
     "id",
@@ -5362,8 +5679,9 @@ def _clean_user_text(raw: str, strip_att_note: bool = False) -> str:
             if "\n- 请基于当前 Swarm 会话" in txt:
                 txt = txt.split("\n- 请基于当前 Swarm 会话", 1)[0].strip()
 
-    # Strip internal swarm helper boilerplate & leading /swarm prefix
+    # Strip internal swarm helper boilerplate & per-turn offload mode directive
     txt = re.sub(r"^【多智能体协作模式】[^\n]*\n*", "", txt).strip()
+    txt = re.sub(r"【本轮外包指令：[^】]*】\s*", "", txt).strip()
 
     # Handle all raw upload instruction blocks (supports CRLF and multiple blocks)
     att_matches = list(_UPLOAD_ATT_BLOCK_RE.finditer(txt))
@@ -5456,28 +5774,39 @@ def _parse_jsonl(p: pathlib.Path) -> list[dict[str, Any]]:
     return steps
 
 
-def _load_full_steps(tf: pathlib.Path, needed: set[int]) -> dict[int, dict[str, Any]]:
-    if not needed:
+def _load_full_steps(
+    tf: pathlib.Path,
+    needed: set[int],
+    needed_pairs: set[tuple[int, str]] | None = None,
+) -> dict[Any, dict[str, Any]]:
+    if not needed and not needed_pairs:
         return {}
     tfull = tf.with_name("transcript_full.jsonl")
     if not tfull.is_file():
         return {}
-    out: dict[int, dict[str, Any]] = {}
-    rem = set(needed)
+    out: dict[Any, dict[str, Any]] = {}
+    rem_si = set(needed)
+    rem_pairs = set(needed_pairs or set())
     try:
         with tfull.open("r", encoding="utf-8", errors="replace") as fh:
             for ln in fh:
-                if not rem:
+                if not rem_si and not rem_pairs:
                     break
                 m = _STEP_IDX_RE.search(ln[:120])
-                if m and int(m.group(1)) not in rem:
+                if m and int(m.group(1)) not in rem_si:
                     continue
                 try:
                     o = json.loads(ln)
                     si = o.get("step_index")
-                    if isinstance(si, int) and si in rem:
-                        out[si] = o
-                        rem.discard(si)
+                    if isinstance(si, int) and si in rem_si:
+                        ca = str(o.get("created_at") or "").strip()
+                        pair = (si, ca)
+                        if pair in rem_pairs:
+                            out[pair] = o
+                            rem_pairs.discard(pair)
+                        out.setdefault(si, o)
+                        if not any(p_si == si for p_si, _ in rem_pairs):
+                            rem_si.discard(si)
                 except Exception:
                     continue
     except Exception:
@@ -5624,20 +5953,32 @@ def _parse_ask_question_args(args: Any) -> list[dict[str, Any]]:
     return out
 
 
-def _strip_generic_timestamps(raw_content: str) -> tuple[str, str]:
+def _strip_generic_meta_headers(raw_content: str) -> tuple[str, str, str]:
+    """Strip leading `Created At:` / `Completed At:` headers and return `(body, created_at, completed_at)`."""
     lines = str(raw_content or "").replace("\r\n", "\n").split("\n")
     idx = 0
+    created_at = ""
     completed_at = ""
     while idx < len(lines):
         ln = lines[idx].strip()
         if ln.startswith("Created At:"):
+            val = ln.split(":", 1)[1].strip()
+            if val and not created_at:
+                created_at = val
             idx += 1
         elif ln.startswith("Completed At:"):
-            completed_at = ln.split(":", 1)[1].strip()
+            val = ln.split(":", 1)[1].strip()
+            if val:
+                completed_at = val
             idx += 1
         else:
             break
     body = "\n".join(lines[idx:]).strip()
+    return body, created_at, completed_at
+
+
+def _strip_generic_timestamps(raw_content: str) -> tuple[str, str]:
+    body, _, completed_at = _strip_generic_meta_headers(raw_content)
     return body, completed_at
 
 
@@ -6321,25 +6662,583 @@ def _apply_offload_tool_metadata(
     return tool_item
 
 
-def _summarize_tool(tc: dict[str, Any]) -> dict[str, Any]:
-    name = str(tc.get("name") or "")
-    args = tc.get("args") if isinstance(tc.get("args"), dict) else {}
-    cname, cargs = _resolve_offload_tool_call(name, args)
-    if cname:
-        item: dict[str, Any] = {"name": cname, "target": ""}
-        return _apply_offload_tool_metadata(item, cname, cargs, has_later_turn=True)
+_SHOWING_LINES_RE = re.compile(r"^Showing lines\s+(\d+)-(\d+)(?:\s+of\s+(\d+))?", re.MULTILINE)
+_EXIT_CODE_RE = re.compile(r"(?:^|\n)Command exited with code\s+(-?\d+)\b")
+_CMD_OUTPUT_HDR_RE = re.compile(r"^(?:Command exited with code\s+-?\d+\.?\s*\n*)?(?:Command output:\s*\n*)?", re.IGNORECASE)
+
+_TOOL_META_MAP: dict[str, tuple[str, str]] = {
+    "read_file": ("read", "analyzed"),
+    "view_file": ("read", "analyzed"),
+    "view_file_outline": ("read", "analyzed"),
+    "view_code_item": ("read", "analyzed"),
+    "read_resource": ("read", "read"),
+    "read": ("read", "read"),
+    "edit_file": ("edit", "edited"),
+    "replace_file_content": ("edit", "edited"),
+    "multi_replace_file_content": ("edit", "edited"),
+    "edit": ("edit", "edited"),
+    "write_file": ("create", "created"),
+    "write_to_file": ("create", "created"),
+    "create_file": ("create", "created"),
+    "save_file": ("create", "created"),
+    "write": ("create", "created"),
+    "list_dir": ("search", "listed"),
+    "list_resources": ("search", "listed"),
+    "find_by_name": ("search", "searched"),
+    "grep_search": ("search", "searched"),
+    "search_web": ("search", "searched"),
+    "search_marketplace": ("search", "searched"),
+    "glob": ("search", "searched"),
+    "grep": ("search", "searched"),
+    "run_command": ("command", "command"),
+    "bash": ("command", "command"),
+    "execute_command": ("command", "command"),
+    "shell": ("command", "command"),
+    "command_status": ("command", "command"),
+    "read_terminal": ("command", "command"),
+    "send_command_input": ("command", "command"),
+    "offload_task_to_app": ("other", "output"),
+    "offload_batch_subtasks": ("other", "output"),
+}
+_ACP_KIND_TO_META: dict[str, tuple[str, str]] = {
+    "read": ("read", "analyzed"),
+    "edit": ("edit", "edited"),
+    "delete": ("edit", "edited"),
+    "move": ("edit", "edited"),
+    "execute": ("command", "command"),
+    "search": ("search", "searched"),
+    "fetch": ("search", "searched"),
+}
+_TOOL_PATH_KEYS: tuple[str, ...] = (
+    "Path",
+    "TargetFile",
+    "AbsolutePath",
+    "File",
+    "target_file_path",
+    "path",
+    "file_path",
+    "DirectoryPath",
+    "SearchPath",
+    "SearchDirectory",
+)
+_TOOL_TARGET_KEYS: tuple[str, ...] = (
+    "Path",
+    "TargetFile",
+    "AbsolutePath",
+    "File",
+    "DirectoryPath",
+    "SearchPath",
+    "CommandLine",
+    "command",
+    "toolSummary",
+    "query",
+    "Url",
+    "url",
+    "path",
+    "file_path",
+    "focus",
+    "Role",
+)
+
+
+def _parse_pos_int(val: Any) -> int | None:
+    if isinstance(val, bool) or val is None:
+        return None
+    if isinstance(val, int):
+        return val if val >= 1 else None
+    s = _unwrap_json_str(val) if isinstance(val, str) else str(val).strip()
+    if s and s.isdigit():
+        n = int(s)
+        return n if n >= 1 else None
+    return None
+
+
+def _unwrap_tool_args(raw_args: Any) -> dict[str, Any]:
+    if isinstance(raw_args, dict):
+        src = raw_args
+    else:
+        src = _parse_maybe_json_dict(raw_args)
+    if not isinstance(src, dict):
+        return {}
+    out: dict[str, Any] = {}
+    for k, v in src.items():
+        if isinstance(v, str):
+            out[k] = _unwrap_json_str(v)
+        else:
+            out[k] = v
+    return out
+
+
+def _coerce_raw_output_text(raw_output: Any) -> str:
+    if raw_output is None:
+        return ""
+    if isinstance(raw_output, str):
+        return raw_output
+    if isinstance(raw_output, list):
+        parts: list[str] = []
+        for item in raw_output[:16]:
+            if isinstance(item, dict):
+                if isinstance(item.get("text"), str):
+                    parts.append(item["text"])
+                elif isinstance(item.get("content"), dict) and isinstance(item["content"].get("text"), str):
+                    parts.append(item["content"]["text"])
+                elif item.get("type") == "diff" and item.get("path"):
+                    parts.append(f"Diff: {item['path']}")
+            elif isinstance(item, str):
+                parts.append(item)
+        if parts:
+            return "\n".join(parts)
+    if isinstance(raw_output, dict):
+        if isinstance(raw_output.get("text"), str):
+            return raw_output["text"]
+        if isinstance(raw_output.get("content"), list):
+            inner = _coerce_raw_output_text(raw_output["content"])
+            if inner:
+                return inner
+        if isinstance(raw_output.get("output"), str):
+            return raw_output["output"]
+        if isinstance(raw_output.get("stdout"), str) or isinstance(raw_output.get("stderr"), str):
+            so = str(raw_output.get("stdout") or "")
+            se = str(raw_output.get("stderr") or "")
+            return "\n".join(x for x in (so, se) if x)
+        try:
+            return json.dumps(raw_output, ensure_ascii=False)
+        except Exception:
+            return str(raw_output)
+    return str(raw_output)
+
+
+def _format_args_preview(args: dict[str, Any], max_chars: int = _TOOL_ARGS_PREVIEW_MAX_CHARS) -> str:
+    if not args:
+        return ""
+    lines: list[str] = []
+    verbose_keys = {"Content", "content", "Replacement", "Target", "ReplacedText", "prompt", "text", "brief"}
+    for k, v in args.items():
+        if v is None or v == "":
+            continue
+        if isinstance(v, (dict, list)):
+            try:
+                s = json.dumps(v, ensure_ascii=False)
+            except Exception:
+                s = str(v)
+        else:
+            s = str(v)
+        s = s.strip()
+        if not s:
+            continue
+        lim = 180 if str(k) in verbose_keys else 360
+        if len(s) > lim:
+            s = s[:lim].rstrip() + f"… ({len(s)} chars)"
+        lines.append(f"{k}: {s}")
+    joined = _redact_secrets("\n".join(lines))
+    if len(joined) > max_chars:
+        return joined[:max_chars].rstrip() + "…"
+    return joined
+
+
+def _format_output_preview(name_low: str, body: str, max_chars: int = _TOOL_OUTPUT_PREVIEW_MAX_CHARS) -> str:
+    txt = str(body or "").strip()
+    if not txt:
+        return ""
+    if name_low in ("run_command", "bash", "execute_command", "shell"):
+        stripped = _CMD_OUTPUT_HDR_RE.sub("", txt, count=1).strip()
+        if stripped:
+            txt = stripped
+    txt = _redact_secrets(txt)
+    if len(txt) > max_chars:
+        return txt[:max_chars].rstrip() + "…"
+    return txt
+
+
+def _calc_duration_ms(started_at: str, completed_at: str) -> int | None:
+    if not started_at or not completed_at:
+        return None
+    t0 = _parse_iso_ts(started_at)
+    t1 = _parse_iso_ts(completed_at)
+    if t0 > 0.0 and t1 >= t0:
+        return max(0, int(round((t1 - t0) * 1000.0)))
+    return None
+
+
+def _enrich_tool_item(
+    name: str,
+    raw_args: Any = None,
+    *,
+    call_id: str = "",
+    state: str = "DONE",
+    raw_output: Any = None,
+    step_status: str = "",
+    started_at: str = "",
+    completed_at: str = "",
+    step_index: int | None = None,
+    locations: list[Any] | None = None,
+    title_hint: str = "",
+    kind_hint: str = "",
+    has_later_turn: bool = True,
+    prev_item: dict[str, Any] | None = None,
+    preview_roots: tuple[pathlib.Path, ...] | None = None,
+) -> dict[str, Any]:
+    prev = prev_item if isinstance(prev_item, dict) else {}
+    tname = str(name or prev.get("name") or "").strip()
+    args = _unwrap_tool_args(raw_args)
+    roots = preview_roots if preview_roots is not None else _get_preview_allowed_roots()
+
+    cname, cargs_off = _resolve_offload_tool_call(tname, args)
+    is_offload = bool(cname)
+    eff_name = cname if is_offload else tname
+    name_low = eff_name.lower()
+
+    state_u = str(state or prev.get("state") or "DONE").upper()
+    if state_u not in ("ACTIVE", "DONE", "REJECTED"):
+        state_u = "DONE"
+    st_u = str(step_status or "").strip().upper()
+
+    raw_out_str = _coerce_raw_output_text(raw_output)
+    body, gen_created_at, gen_completed_at = _strip_generic_meta_headers(raw_out_str) if raw_out_str else ("", "", "")
+    body_low = body.strip().lower()
+
+    if st_u in ("REJECTED", "CANCELED", "CANCELLED") or body_low.startswith(
+        ("rejected", "user rejected", "denied", "permission denied")
+    ):
+        state_u = "REJECTED"
+
+    exit_code: int | None = prev.get("exit_code") if isinstance(prev.get("exit_code"), int) else None
+    if body:
+        m_ec = _EXIT_CODE_RE.search(body)
+        if m_ec:
+            try:
+                exit_code = int(m_ec.group(1))
+            except Exception:
+                pass
+
+    if state_u == "ACTIVE":
+        norm_status = "running"
+    elif state_u == "REJECTED":
+        norm_status = "rejected"
+    elif st_u in ("ERROR", "FAILED") or (exit_code is not None and exit_code != 0):
+        norm_status = "error"
+    else:
+        norm_status = "done"
+
+    if name_low in _TOOL_META_MAP:
+        category, action = _TOOL_META_MAP[name_low]
+        if name_low in ("write_file", "write_to_file") and str(args.get("Append") or "").lower() in ("true", "1"):
+            category, action = ("edit", "edited")
+    else:
+        k_low = str(kind_hint or "").strip().lower()
+        category, action = _ACP_KIND_TO_META.get(k_low, ("other", "other"))
+
+    start_line = _parse_pos_int(args.get("StartLine") if "StartLine" in args else args.get("start_line"))
+    end_line = _parse_pos_int(args.get("EndLine") if "EndLine" in args else args.get("end_line"))
+    total_lines: int | None = prev.get("total_lines") if isinstance(prev.get("total_lines"), int) else None
+
+    if name_low == "multi_replace_file_content" and (start_line is None or end_line is None):
+        raw_chunks = args.get("ReplacementChunks")
+        if isinstance(raw_chunks, str):
+            try:
+                raw_chunks = json.loads(raw_chunks)
+            except Exception:
+                raw_chunks = None
+        if isinstance(raw_chunks, list):
+            c_starts: list[int] = []
+            c_ends: list[int] = []
+            for ch in raw_chunks:
+                if isinstance(ch, dict):
+                    cs = _parse_pos_int(ch.get("StartLine"))
+                    ce = _parse_pos_int(ch.get("EndLine"))
+                    if cs is not None:
+                        c_starts.append(cs)
+                    if ce is not None:
+                        c_ends.append(ce)
+            if c_starts and start_line is None:
+                start_line = min(c_starts)
+            if c_ends and end_line is None:
+                end_line = max(c_ends)
+
+    if body:
+        m_lines = _SHOWING_LINES_RE.search(body)
+        if m_lines:
+            g_start = _parse_pos_int(m_lines.group(1))
+            g_end = _parse_pos_int(m_lines.group(2))
+            g_total = _parse_pos_int(m_lines.group(3)) if m_lines.group(3) else None
+            if start_line is None and g_start is not None:
+                start_line = g_start
+            if g_end is not None and (end_line is None or (start_line == g_start and g_end < end_line)):
+                end_line = g_end
+            if g_total is not None:
+                total_lines = g_total
+
+    if start_line is None and isinstance(locations, list):
+        for loc in locations:
+            if isinstance(loc, dict):
+                l_num = _parse_pos_int(loc.get("line"))
+                if l_num is not None:
+                    start_line = l_num
+                    if end_line is None:
+                        end_line = l_num
+                    break
+
+    if start_line is None and isinstance(prev.get("start_line"), int):
+        start_line = prev["start_line"]
+    if end_line is None and isinstance(prev.get("end_line"), int):
+        end_line = prev["end_line"]
+
+    raw_fp = ""
+    if not is_offload:
+        for pk in _TOOL_PATH_KEYS:
+            val = args.get(pk)
+            if isinstance(val, str) and val.strip():
+                raw_fp = val.strip()
+                break
+        if not raw_fp and isinstance(locations, list):
+            for loc in locations:
+                if isinstance(loc, dict) and loc.get("path"):
+                    raw_fp = str(loc["path"]).strip()
+                    break
+
+    file_path = ""
+    rel_path = ""
+    previewable = False
+    if raw_fp:
+        file_path, rel_path, previewable = _resolve_preview_file_info(raw_fp, roots)
+    elif prev.get("file_path") or prev.get("rel_path"):
+        file_path = str(prev.get("file_path") or "")
+        rel_path = str(prev.get("rel_path") or "")
+        previewable = bool(prev.get("previewable", False))
+
     target = ""
-    if name == "ask_question":
+    if eff_name == "ask_question":
         qs = _parse_ask_question_args(args)
         if qs and qs[0].get("question"):
             target = str(qs[0]["question"]).strip().splitlines()[0][:80]
-    if not target:
-        for k in ("Path", "TargetFile", "CommandLine", "toolSummary", "query", "Url", "path", "Role"):
-            val = args.get(k)
+    if not target and rel_path and category in ("read", "edit", "create", "search"):
+        target = rel_path[:100]
+    if not target and args:
+        for tk in _TOOL_TARGET_KEYS:
+            val = args.get(tk)
             if val:
-                target = str(val).strip().splitlines()[0][:80]
+                target = _redact_secrets(str(val).strip().splitlines()[0])[:90]
                 break
-    return {"name": name, "target": target}
+    if not target and title_hint and title_hint.strip() != eff_name:
+        target = _redact_secrets(title_hint.strip().splitlines()[0])[:90]
+    if not target and prev.get("target"):
+        target = str(prev["target"])
+
+    eff_started = gen_created_at or started_at or str(prev.get("started_at") or "")
+    eff_completed = gen_completed_at or completed_at or str(prev.get("completed_at") or "")
+    duration_ms = _calc_duration_ms(eff_started, eff_completed)
+    if duration_ms is None and isinstance(prev.get("duration_ms"), int):
+        duration_ms = prev["duration_ms"]
+
+    args_preview = _format_args_preview(args) or str(prev.get("args_preview") or "")
+    output_preview = _format_output_preview(name_low, body) if body else str(prev.get("output_preview") or "")
+
+    eff_cid = str(call_id or prev.get("call_id") or "").strip()
+    item: dict[str, Any] = {
+        "name": eff_name,
+        "target": target,
+        "state": state_u,
+        "status": norm_status,
+        "category": category,
+        "action": action,
+        "file_path": file_path,
+        "rel_path": rel_path,
+        "start_line": start_line,
+        "end_line": end_line,
+        "total_lines": total_lines,
+        "previewable": previewable,
+        "args_preview": args_preview,
+        "output_preview": output_preview,
+        "exit_code": exit_code,
+        "started_at": eff_started,
+        "completed_at": eff_completed,
+        "duration_ms": duration_ms,
+        "step_index": step_index if step_index is not None else prev.get("step_index"),
+    }
+    if eff_cid:
+        item["call_id"] = eff_cid
+
+    if is_offload:
+        _apply_offload_tool_metadata(
+            item,
+            eff_name,
+            cargs_off,
+            raw_output=raw_output,
+            step_status=st_u or state_u,
+            has_later_turn=has_later_turn,
+            prev_meta=prev.get("offload") if isinstance(prev.get("offload"), dict) else None,
+        )
+        off_meta = item.get("offload") if isinstance(item.get("offload"), dict) else {}
+        if off_meta.get("status") == "error":
+            item["status"] = "error"
+        elif off_meta.get("status") == "cancelled":
+            item["state"] = "REJECTED"
+            item["status"] = "rejected"
+        elif off_meta.get("status") in ("success", "partial"):
+            item["state"] = "DONE"
+            item["status"] = "done"
+
+        cand_off_paths: list[str] = []
+        for op in _extract_offload_target_paths({"name": eff_name, "args": cargs_off}):
+            if op and op not in cand_off_paths:
+                cand_off_paths.append(op)
+        if off_meta.get("target_file_path"):
+            tfp = str(off_meta["target_file_path"])
+            if tfp not in cand_off_paths:
+                cand_off_paths.append(tfp)
+        if raw_out_str:
+            off_res = _parse_offload_tool_result_dict(raw_out_str)
+            wf_s = str(off_res.get("written_file") or "").strip().strip('"')
+            if wf_s and wf_s not in cand_off_paths:
+                cand_off_paths.append(wf_s)
+            for bri in (off_res.get("results") if isinstance(off_res.get("results"), list) else [])[:20]:
+                if isinstance(bri, dict):
+                    wfb = str(bri.get("written_file") or bri.get("target_file_path") or "").strip().strip('"')
+                    if wfb and wfb not in cand_off_paths:
+                        cand_off_paths.append(wfb)
+        files_out: list[dict[str, Any]] = []
+        seen_fp_keys: set[str] = set()
+        for c_op in cand_off_paths:
+            fps, rps, pvw = _resolve_preview_file_info(c_op, roots)
+            fk = (fps or c_op).lower() if os.name == "nt" else (fps or c_op)
+            if not fk or fk in seen_fp_keys:
+                continue
+            seen_fp_keys.add(fk)
+            files_out.append({
+                "file_path": fps,
+                "rel_path": rps or _safe_basename_only(c_op),
+                "action": "output",
+                "start_line": None,
+                "end_line": None,
+                "previewable": pvw,
+            })
+        if files_out:
+            item["files"] = files_out
+            first_prev = next((x for x in files_out if x.get("previewable")), files_out[0])
+            if not item.get("file_path") and first_prev.get("file_path"):
+                item["file_path"] = first_prev["file_path"]
+                item["rel_path"] = first_prev["rel_path"]
+                item["previewable"] = bool(first_prev.get("previewable"))
+    elif isinstance(prev.get("files"), list) and prev["files"]:
+        item["files"] = [dict(x) for x in prev["files"] if isinstance(x, dict)]
+
+    return item
+
+
+def _upsert_tool_item(
+    tools_list: list[dict[str, Any]],
+    new_item: dict[str, Any],
+    *,
+    tool_idx_by_id: dict[str, int] | None = None,
+    seg_tools_list: list[dict[str, Any]] | None = None,
+    fallback_prefix: str = "",
+) -> tuple[int, bool]:
+    """Insert or update a tool entry in-place by `call_id` or active `(name, file_path/target)` match.
+
+    Returns `(index, changed)`.
+    """
+    cid_k = str(new_item.get("call_id") or "").strip()
+    tname_low = str(new_item.get("name") or "").strip().lower()
+    tstate = str(new_item.get("state") or "DONE").upper()
+    tkey = str(new_item.get("file_path") or new_item.get("target") or "").strip().lower()
+
+    match_idx: int | None = None
+    if cid_k:
+        if tool_idx_by_id is not None and cid_k in tool_idx_by_id:
+            cand_i = tool_idx_by_id[cid_k]
+            if 0 <= cand_i < len(tools_list):
+                match_idx = cand_i
+        if match_idx is None:
+            for idx, existing in enumerate(tools_list):
+                if str(existing.get("call_id") or "").strip() == cid_k:
+                    match_idx = idx
+                    break
+
+    if match_idx is None and tstate != "ACTIVE":
+        # Match an existing ACTIVE item with same name + target first (reverse), else earliest ACTIVE with same name
+        if tkey:
+            for idx in range(len(tools_list) - 1, -1, -1):
+                ex = tools_list[idx]
+                if ex.get("state") == "ACTIVE" and str(ex.get("name") or "").strip().lower() == tname_low:
+                    ex_key = str(ex.get("file_path") or ex.get("target") or "").strip().lower()
+                    if ex_key == tkey:
+                        match_idx = idx
+                        break
+        if match_idx is None:
+            for idx, ex in enumerate(tools_list):
+                if ex.get("state") == "ACTIVE" and str(ex.get("name") or "").strip().lower() == tname_low:
+                    match_idx = idx
+                    break
+
+    if match_idx is not None:
+        prev = tools_list[match_idx]
+        merged = dict(new_item)
+        if not merged.get("call_id") and prev.get("call_id"):
+            merged["call_id"] = prev["call_id"]
+        if not merged.get("started_at") and prev.get("started_at"):
+            merged["started_at"] = prev["started_at"]
+            if merged.get("completed_at") and merged.get("duration_ms") is None:
+                merged["duration_ms"] = _calc_duration_ms(str(merged["started_at"]), str(merged["completed_at"]))
+        if not merged.get("file_path") and prev.get("file_path"):
+            merged["file_path"] = prev["file_path"]
+            merged["rel_path"] = prev.get("rel_path") or merged.get("rel_path") or ""
+            merged["previewable"] = bool(prev.get("previewable", False))
+        if merged.get("start_line") is None and prev.get("start_line") is not None:
+            merged["start_line"] = prev["start_line"]
+        if merged.get("end_line") is None and prev.get("end_line") is not None:
+            merged["end_line"] = prev["end_line"]
+        if merged.get("total_lines") is None and prev.get("total_lines") is not None:
+            merged["total_lines"] = prev["total_lines"]
+        if not merged.get("args_preview") and prev.get("args_preview"):
+            merged["args_preview"] = prev["args_preview"]
+        if not merged.get("target") and prev.get("target"):
+            merged["target"] = prev["target"]
+        changed = (prev != merged)
+        tools_list[match_idx] = merged
+        eff_cid = str(merged.get("call_id") or "").strip()
+        if tool_idx_by_id is not None and eff_cid:
+            tool_idx_by_id[eff_cid] = match_idx
+        if seg_tools_list is not None:
+            seg_hit = None
+            if eff_cid:
+                for si, sx in enumerate(seg_tools_list):
+                    if str(sx.get("call_id") or "").strip() == eff_cid:
+                        seg_hit = si
+                        break
+            if seg_hit is None:
+                for si in range(len(seg_tools_list) - 1, -1, -1):
+                    sx = seg_tools_list[si]
+                    if sx.get("state") == "ACTIVE" and str(sx.get("name") or "").strip().lower() == tname_low:
+                        seg_hit = si
+                        break
+            if seg_hit is not None:
+                seg_tools_list[seg_hit] = dict(merged)
+            elif changed:
+                seg_tools_list.append(dict(merged))
+        return match_idx, changed
+
+    if tools_list and tools_list[-1] == new_item:
+        return len(tools_list) - 1, False
+
+    idx_new = len(tools_list)
+    if not cid_k and fallback_prefix:
+        cid_k = f"{fallback_prefix}_{idx_new}"
+        new_item["call_id"] = cid_k
+    tools_list.append(new_item)
+    if tool_idx_by_id is not None and cid_k:
+        tool_idx_by_id[cid_k] = idx_new
+    if seg_tools_list is not None:
+        seg_tools_list.append(dict(new_item))
+    return idx_new, True
+
+
+def _summarize_tool(tc: dict[str, Any]) -> dict[str, Any]:
+    return _enrich_tool_item(
+        str(tc.get("name") or ""),
+        tc.get("args"),
+        call_id=str(tc.get("call_id") or tc.get("id") or ""),
+        has_later_turn=True,
+    )
 
 
 _CONV_META_CACHE_LOCK = threading.Lock()
@@ -7098,35 +7997,32 @@ def _parse_single_transcript_cached(
         return stale_entry
     if steps:
         needed: set[int] = set()
-        watch_generic_until = -1
-        for s_idx, s in enumerate(steps):
+        needed_pairs: set[tuple[int, str]] = set()
+        for s in steps:
             tfs = s.get("truncated_fields") or []
             si = s.get("step_index")
             st_t = str(s.get("type") or "")
-            has_interesting_tc = False
-            if st_t == "PLANNER_RESPONSE":
-                tcs_c = s.get("tool_calls") or []
-                for tc in tcs_c:
-                    if not isinstance(tc, dict):
-                        continue
-                    tc_low = str(tc.get("name") or "").lower()
-                    is_off_tc = _is_offload_tool_call(tc)
-                    if tc_low in _FULL_STEP_HYDRATE_TOOLS or is_off_tc:
-                        has_interesting_tc = True
-                        if tc_low == "ask_question" or is_off_tc:
-                            watch_generic_until = max(watch_generic_until, s_idx + 8)
             if isinstance(si, int) and tfs:
-                if st_t in ("PLANNER_RESPONSE", "USER_INPUT") and "content" in tfs:
+                if (
+                    (st_t in ("PLANNER_RESPONSE", "USER_INPUT") and any(f in tfs for f in ("content", "thinking", "tool_calls")))
+                    or (st_t == "GENERIC" and "content" in tfs)
+                ):
                     needed.add(si)
-                elif st_t == "PLANNER_RESPONSE" and "tool_calls" in tfs and has_interesting_tc:
-                    needed.add(si)
-                elif st_t == "GENERIC" and "content" in tfs and s_idx <= watch_generic_until:
-                    needed.add(si)
+                    needed_pairs.add((si, str(s.get("created_at") or "").strip()))
         if needed:
-            full_map = _load_full_steps(tf, needed)
+            full_map = _load_full_steps(tf, needed, needed_pairs)
             if full_map:
-                steps = [full_map.get(s.get("step_index"), s) if isinstance(s.get("step_index"), int) else s for s in steps]
+                hydrated_steps: list[dict[str, Any]] = []
+                for s in steps:
+                    si = s.get("step_index")
+                    if isinstance(si, int) and (s.get("truncated_fields") or []):
+                        pair = (si, str(s.get("created_at") or "").strip())
+                        hydrated_steps.append(full_map.get(pair) or full_map.get(si) or s)
+                    else:
+                        hydrated_steps.append(s)
+                steps = hydrated_steps
 
+    preview_roots = _get_preview_allowed_roots()
     own_src = "desktop" if source == "desktop" else ("deepseek" if source == "deepseek" else "cli")
     own_messages: list[dict[str, Any]] = []
     deliverable_cands: list[str] = []
@@ -7134,9 +8030,85 @@ def _parse_single_transcript_cached(
     first_user_title = ""
     pending_tools: list[dict[str, Any]] = []
     pending_deliverable_cands: list[str] = []
-    pending_thinking: list[str] = []
+    pending_thinking_steps: list[dict[str, Any]] = []
     last_step_time = ""
     pending_tool_time = ""
+    pending_start_time = ""
+    pending_usage: dict[str, Any] = {
+        "in": 0, "ca": 0, "out": 0, "steps": 0,
+        "usd": 0.0, "cny": 0.0, "q5": 0.0, "qw": 0.0,
+        "has_ds": False, "has_agy": False,
+    }
+
+    def _reset_pending_usage() -> None:
+        pending_usage["in"] = 0
+        pending_usage["ca"] = 0
+        pending_usage["out"] = 0
+        pending_usage["steps"] = 0
+        pending_usage["usd"] = 0.0
+        pending_usage["cny"] = 0.0
+        pending_usage["q5"] = 0.0
+        pending_usage["qw"] = 0.0
+        pending_usage["has_ds"] = False
+        pending_usage["has_agy"] = False
+
+    def _finalize_pending_meta(end_time_hint: str) -> dict[str, Any]:
+        joined_th = "\n\n".join(str(st.get("text") or "") for st in pending_thinking_steps if st.get("text"))
+        th_text, th_trunc = _cap_thinking_from_start(joined_th, _THINKING_TURN_MAX_CHARS)
+        if not th_trunc and any(bool(st.get("truncated")) for st in pending_thinking_steps):
+            th_trunc = True
+        th_steps_out = [dict(st) for st in pending_thinking_steps]
+        th_dur_vals = [int(st["duration_ms"]) for st in th_steps_out if isinstance(st.get("duration_ms"), int)]
+        th_dur_total = sum(th_dur_vals) if th_dur_vals else None
+
+        started_at_val = pending_start_time or end_time_hint
+        if not started_at_val and pending_tools:
+            started_at_val = str(pending_tools[0].get("started_at") or "")
+        end_cands = [c for c in [end_time_hint] + [str(t.get("completed_at") or "") for t in pending_tools] if c]
+        completed_at_val = end_time_hint
+        best_end_ts = _parse_iso_ts(end_time_hint)
+        for cand_iso in end_cands:
+            cts = _parse_iso_ts(cand_iso)
+            if cts >= best_end_ts and cts > 0.0:
+                best_end_ts = cts
+                completed_at_val = cand_iso
+        dur_ms = _calc_duration_ms(started_at_val, completed_at_val)
+
+        u_in = int(pending_usage["in"])
+        u_ca = int(pending_usage["ca"])
+        u_out = int(pending_usage["out"])
+        u_tot = u_in + u_ca + u_out
+        usage_out: dict[str, Any] | None = None
+        if u_tot > 0:
+            p_tot = u_in + u_ca
+            is_ds_only = bool(pending_usage["has_ds"] and not pending_usage["has_agy"])
+            rates_info = _get_stv_quota_rates()
+            usage_out = {
+                "total_tokens": u_tot,
+                "input_tokens": u_in,
+                "cache_read_tokens": u_ca,
+                "output_tokens": u_out,
+                "cache_hit_pct": round((u_ca * 100.0 / p_tot), 1) if p_tot > 0 else 0.0,
+                "steps": max(1, int(pending_usage["steps"])),
+                "quota_5h_pct": round(float(pending_usage["q5"]), 3),
+                "quota_week_pct": round(float(pending_usage["qw"]), 3),
+                "cost_usd": round(float(pending_usage["usd"]), 4),
+                "cost_cny": round(float(pending_usage["cny"]), 4 if is_ds_only else 2),
+                "is_deepseek": is_ds_only,
+                "tier": "DeepSeek" if is_ds_only else str(rates_info.get("tier_short") or "Ultra"),
+                "subagent_tokens": 0,
+                "subagent_steps": 0,
+            }
+        return {
+            "thinking": th_text,
+            "thinking_truncated": th_trunc,
+            "thinking_steps": th_steps_out,
+            "started_at": started_at_val,
+            "completed_at": completed_at_val,
+            "duration_ms": dur_ms,
+            "thinking_duration_ms": th_dur_total,
+            "usage": usage_out,
+        }
 
     n_steps = len(steps)
     for s_idx, s in enumerate(steps):
@@ -7148,24 +8120,36 @@ def _parse_single_transcript_cached(
             continue
         if st_t == "USER_INPUT" and s.get("source") == "USER_EXPLICIT":
             msg_time = step_time or last_step_time
-            if pending_tools or pending_deliverable_cands:
+            if pending_tools or pending_deliverable_cands or pending_thinking_steps:
+                end_t = pending_tool_time or last_step_time or msg_time
+                pmeta = _finalize_pending_meta(end_t)
                 flush_msg: dict[str, Any] = {
                     "role": "assistant",
                     "text": "",
                     "tools": list(pending_tools),
-                    "thinking": "\n".join(pending_thinking)[-1200:],
+                    "thinking": pmeta["thinking"],
+                    "thinking_truncated": pmeta["thinking_truncated"],
+                    "thinking_steps": pmeta["thinking_steps"],
+                    "started_at": pmeta["started_at"],
+                    "completed_at": pmeta["completed_at"],
+                    "duration_ms": pmeta["duration_ms"],
+                    "thinking_duration_ms": pmeta["thinking_duration_ms"],
                     "model": last_model,
-                    "time": pending_tool_time or msg_time or last_step_time,
+                    "time": end_t or msg_time,
                     "isFinal": False,
                     "_src": own_src,
                 }
                 if pending_deliverable_cands:
                     flush_msg["_deliv_cands"] = list(pending_deliverable_cands)
+                if pmeta.get("usage"):
+                    flush_msg["usage"] = pmeta["usage"]
                 own_messages.append(flush_msg)
                 pending_tools.clear()
                 pending_deliverable_cands.clear()
-                pending_thinking.clear()
+                pending_thinking_steps.clear()
                 pending_tool_time = ""
+                pending_start_time = ""
+                _reset_pending_usage()
             raw_u_content = str(s.get("content") or "")
             u_atts = _extract_user_attachments(raw_u_content, s.get("media"))
             u_txt = _clean_user_text(raw_u_content, strip_att_note=bool(u_atts))
@@ -7185,16 +8169,35 @@ def _parse_single_transcript_cached(
             own_messages.append(u_msg)
         elif st_t == "PLANNER_RESPONSE":
             msg_time = step_time or last_step_time
+            if not pending_start_time and msg_time:
+                pending_start_time = msg_time
             if s.get("model"):
                 last_model = str(s["model"])
-            th = str(s.get("thinking") or "").strip()
-            if th:
-                pending_thinking.append(th)
+            _s_in = max(0, _safe_int(s.get("input_tokens"), 0))
+            _s_ca = max(0, _safe_int(s.get("cache_read_tokens"), 0))
+            _s_out = max(0, _safe_int(s.get("output_tokens"), 0))
+            if (_s_in + _s_ca + _s_out) > 0:
+                _s_mod = str(s.get("model") or last_model or "unknown").strip()
+                _s_ts = _parse_iso_ts(msg_time)
+                _s_usd, _s_q5, _s_qw, _s_cny = _calc_aligned_step_metrics(_s_mod, _s_in, _s_ca, _s_out, ts=_s_ts)
+                pending_usage["in"] += _s_in
+                pending_usage["ca"] += _s_ca
+                pending_usage["out"] += _s_out
+                pending_usage["steps"] += 1
+                pending_usage["usd"] += _s_usd
+                pending_usage["cny"] += _s_cny
+                pending_usage["q5"] += _s_q5
+                pending_usage["qw"] += _s_qw
+                if _is_deepseek_model(_s_mod):
+                    pending_usage["has_ds"] = True
+                elif _is_antigravity_usage_model(_s_mod):
+                    pending_usage["has_agy"] = True
             tcs = s.get("tool_calls") or []
 
             # Inspect immediate tool results & next user turn so ask_question / permission / plan cards stay structured
             generic_steps: list[dict[str, Any]] = []
             next_user_step: dict[str, Any] | None = None
+            next_step_time = ""
             has_later_turn = False
             collecting_generic = True
             for j in range(s_idx + 1, n_steps):
@@ -7202,71 +8205,88 @@ def _parse_single_transcript_cached(
                 sj_t = str(sj.get("type") or "")
                 if sj_t in ("EPHEMERAL_MESSAGE", "CHECKPOINT"):
                     continue
+                if not next_step_time and sj.get("created_at"):
+                    next_step_time = str(sj.get("created_at") or "").strip()
                 if collecting_generic and sj_t == "GENERIC":
                     generic_steps.append(sj)
                     continue
+                if collecting_generic and sj_t == "SYSTEM_MESSAGE":
+                    continue
                 collecting_generic = False
-                if sj_t in ("PLANNER_RESPONSE", "USER_INPUT"):
+                if sj_t in ("PLANNER_RESPONSE", "USER_INPUT", "ERROR_MESSAGE"):
                     has_later_turn = True
                     if sj_t == "USER_INPUT" and sj.get("source") == "USER_EXPLICIT" and next_user_step is None:
                         next_user_step = sj
                     break
 
+            step_idx_val = s.get("step_index") if isinstance(s.get("step_index"), int) else s_idx
+            step_call_ids: list[str] = []
+            step_first_gen_start = ""
             step_interactions: list[dict[str, Any]] = []
             for tc_pos, tc in enumerate(tcs):
                 if not isinstance(tc, dict) or not tc.get("name"):
                     continue
-                t_sum = _summarize_tool(tc)
                 g_match = generic_steps[tc_pos] if tc_pos < len(generic_steps) else None
                 g_st = ""
                 g_raw_content = ""
+                g_step_time = ""
                 if isinstance(g_match, dict):
                     g_st = str(g_match.get("status") or "").upper()
                     g_raw_content = str(g_match.get("content") or "")
-                    g_body, _ = _strip_generic_timestamps(g_raw_content)
-                    if g_st in ("REJECTED", "CANCELED", "CANCELLED") or g_body.lower().startswith(
-                        ("rejected", "user rejected", "denied", "permission denied")
-                    ):
-                        t_sum["state"] = "REJECTED"
-                if isinstance(t_sum.get("offload"), dict):
-                    _apply_offload_tool_metadata(
-                        t_sum,
-                        tc.get("name"),
-                        tc.get("args"),
-                        raw_output=g_raw_content if isinstance(g_match, dict) else None,
-                        step_status=g_st,
-                        has_later_turn=has_later_turn,
-                        prev_meta=t_sum.get("offload"),
-                    )
-                    if g_raw_content:
-                        off_res = _parse_offload_tool_result_dict(g_raw_content)
-                        wf_single = str(off_res.get("written_file") or "").strip().strip('"')
-                        if wf_single:
-                            deliverable_cands.append(wf_single)
-                            pending_deliverable_cands.append(wf_single)
-                        b_res = off_res.get("results") if isinstance(off_res.get("results"), list) else []
-                        for bri in b_res[:20]:
-                            if isinstance(bri, dict):
-                                wfb = str(bri.get("written_file") or bri.get("target_file_path") or "").strip().strip('"')
-                                if wfb:
-                                    deliverable_cands.append(wfb)
-                                    pending_deliverable_cands.append(wfb)
-                pending_tools.append(t_sum)
-                if msg_time:
-                    pending_tool_time = msg_time
+                    g_step_time = str(g_match.get("created_at") or "").strip()
                 tname = str(tc["name"])
-                targs = tc.get("args") if isinstance(tc.get("args"), dict) else {}
+                init_state = "ACTIVE" if (
+                    g_st in ("RUNNING", "PENDING", "WAITING")
+                    or (g_match is None and not has_later_turn and tname == "ask_question")
+                ) else "DONE"
+                call_id = str(tc.get("call_id") or tc.get("id") or f"hist_{step_idx_val}_{tc_pos}")
+                step_call_ids.append(call_id)
+                t_sum = _enrich_tool_item(
+                    tname,
+                    tc.get("args"),
+                    call_id=call_id,
+                    state=init_state,
+                    raw_output=g_raw_content if isinstance(g_match, dict) else None,
+                    step_status=g_st,
+                    started_at=msg_time,
+                    completed_at=g_step_time,
+                    step_index=step_idx_val,
+                    has_later_turn=has_later_turn,
+                    preview_roots=preview_roots,
+                )
+                if not step_first_gen_start and t_sum.get("started_at"):
+                    step_first_gen_start = str(t_sum["started_at"])
+                if isinstance(t_sum.get("offload"), dict) and g_raw_content:
+                    off_res = _parse_offload_tool_result_dict(g_raw_content)
+                    wf_single = _unwrap_json_str(str(off_res.get("written_file") or "")).strip()
+                    if wf_single:
+                        deliverable_cands.append(wf_single)
+                        pending_deliverable_cands.append(wf_single)
+                    b_res = off_res.get("results") if isinstance(off_res.get("results"), list) else []
+                    for bri in b_res[:20]:
+                        if isinstance(bri, dict):
+                            wfb = _unwrap_json_str(str(bri.get("written_file") or bri.get("target_file_path") or "")).strip()
+                            if wfb:
+                                deliverable_cands.append(wfb)
+                                pending_deliverable_cands.append(wfb)
+                pending_tools.append(t_sum)
+                t_end_ref = str(t_sum.get("completed_at") or msg_time or "")
+                if t_end_ref:
+                    pending_tool_time = t_end_ref
+                targs = _unwrap_tool_args(tc.get("args"))
                 off_paths = _extract_offload_target_paths(tc)
                 if off_paths:
                     for off_fp in off_paths:
-                        deliverable_cands.append(off_fp)
-                        pending_deliverable_cands.append(off_fp)
+                        off_clean = _unwrap_json_str(off_fp).strip()
+                        if off_clean:
+                            deliverable_cands.append(off_clean)
+                            pending_deliverable_cands.append(off_clean)
                 elif tname.lower() in _DELIVERABLE_TOOL_NAMES:
                     fp = ""
                     for pk in _DELIVERABLE_TOOL_PATH_KEYS:
                         val = targs.get(pk)
                         if val:
-                            fp = str(val).strip().strip('"')
+                            fp = str(val).strip()
                             if fp:
                                 break
                     if fp:
@@ -7330,7 +8350,7 @@ def _parse_single_transcript_cached(
                             "answeredAt": answered_at,
                         })
                 elif tname in ("write_file", "edit_file", "write_to_file"):
-                    pf_meta = _extract_plan_feedback_meta(tc)
+                    pf_meta = _extract_plan_feedback_meta({"name": tname, "args": targs})
                     if pf_meta is not None:
                         pf_status = "pending" if not has_later_turn else "answered"
                         if isinstance(g_match, dict):
@@ -7349,17 +8369,38 @@ def _parse_single_transcript_cached(
                             "path": pf_meta["path"],
                         })
 
+            th = str(s.get("thinking") or "").strip()
+            if th:
+                th_capped, th_step_trunc = _cap_thinking_from_start(th, _THINKING_STEP_MAX_CHARS)
+                th_end = step_first_gen_start or next_step_time
+                pending_thinking_steps.append({
+                    "step_index": step_idx_val,
+                    "text": th_capped,
+                    "truncated": th_step_trunc,
+                    "started_at": msg_time,
+                    "completed_at": th_end,
+                    "duration_ms": _calc_duration_ms(msg_time, th_end),
+                    "tool_call_ids": list(step_call_ids),
+                })
+
             a_txt = _clean_assistant_text(str(s.get("content") or ""))
             if a_txt or step_interactions:
                 if a_txt:
                     for u_dec in _extract_file_uri_cands(a_txt):
                         deliverable_cands.append(u_dec)
                         pending_deliverable_cands.append(u_dec)
+                pmeta = _finalize_pending_meta(msg_time)
                 a_msg: dict[str, Any] = {
                     "role": "assistant",
                     "text": a_txt,
                     "tools": list(pending_tools),
-                    "thinking": "\n".join(pending_thinking)[-2000:],
+                    "thinking": pmeta["thinking"],
+                    "thinking_truncated": pmeta["thinking_truncated"],
+                    "thinking_steps": pmeta["thinking_steps"],
+                    "started_at": pmeta["started_at"],
+                    "completed_at": pmeta["completed_at"],
+                    "duration_ms": pmeta["duration_ms"],
+                    "thinking_duration_ms": pmeta["thinking_duration_ms"],
                     "model": last_model,
                     "time": msg_time,
                     "isFinal": (not bool(tcs)) and (not step_interactions) and (not bool(s.get("interrupted"))),
@@ -7367,6 +8408,8 @@ def _parse_single_transcript_cached(
                 }
                 if pending_deliverable_cands:
                     a_msg["_deliv_cands"] = list(pending_deliverable_cands)
+                if pmeta.get("usage"):
+                    a_msg["usage"] = pmeta["usage"]
                 if s.get("interrupted"):
                     a_msg["interrupted"] = True
                 if step_interactions:
@@ -7374,22 +8417,34 @@ def _parse_single_transcript_cached(
                 own_messages.append(a_msg)
                 pending_tools.clear()
                 pending_deliverable_cands.clear()
-                pending_thinking.clear()
+                pending_thinking_steps.clear()
                 pending_tool_time = ""
+                pending_start_time = ""
+                _reset_pending_usage()
 
-    if pending_tools or pending_deliverable_cands:
+    if pending_tools or pending_deliverable_cands or pending_thinking_steps or (pending_usage["in"] + pending_usage["ca"] + pending_usage["out"] > 0):
+        end_t = pending_tool_time or last_step_time
+        pmeta = _finalize_pending_meta(end_t)
         eof_msg: dict[str, Any] = {
             "role": "assistant",
             "text": "",
             "tools": list(pending_tools),
-            "thinking": "\n".join(pending_thinking)[-1200:],
+            "thinking": pmeta["thinking"],
+            "thinking_truncated": pmeta["thinking_truncated"],
+            "thinking_steps": pmeta["thinking_steps"],
+            "started_at": pmeta["started_at"],
+            "completed_at": pmeta["completed_at"],
+            "duration_ms": pmeta["duration_ms"],
+            "thinking_duration_ms": pmeta["thinking_duration_ms"],
             "model": last_model,
-            "time": pending_tool_time or last_step_time,
+            "time": end_t,
             "isFinal": False,
             "_src": own_src,
         }
         if pending_deliverable_cands:
             eof_msg["_deliv_cands"] = list(pending_deliverable_cands)
+        if pmeta.get("usage"):
+            eof_msg["usage"] = pmeta["usage"]
         own_messages.append(eof_msg)
 
     # Deduplicate candidate paths keeping last-occurrence order so reversed() returns newest first
@@ -7508,6 +8563,9 @@ def load_conversation_detail(
     if _apply_revert_filter:
         messages = _filter_reverted_messages(messages, get_conv_revert_cutoff(cid))
 
+    if _include_parent or _include_cli_alias:
+        messages = _enrich_messages_with_calibrated_turn_usage(messages, [parent_desk, cid, aliased_cli])
+
     last_model = ""
     for m in reversed(messages):
         if m.get("model"):
@@ -7528,6 +8586,9 @@ def load_conversation_detail(
                 "attachments": ar_atts,
                 "started_at": ar.get("started_at"),
             }
+            ar_th, ar_th_trunc, ar_th_steps, ar_th_dur = _snapshot_live_thinking(ar, _utc_now_iso_ms())
+            ar_started_num = float(ar.get("started_at") or 0.0)
+            ar_elapsed_ms = max(0, int(round((time.time() - ar_started_num) * 1000.0))) if ar_started_num > 0.0 else None
             active_run_snap = {
                 "running": True,
                 "runId": str(ar.get("run_id") or ""),
@@ -7543,8 +8604,12 @@ def load_conversation_detail(
                 "swarmMode": bool(ar.get("swarm_mode", False)),
                 "tools": _normalize_tool_items_for_snapshot(ar.get("tools")),
                 "streamText": "".join(ar.get("chunks") or []),
-                "thinking": "".join(ar.get("thinking_chunks") or []),
+                "thinking": ar_th,
+                "thinkingTruncated": ar_th_trunc,
+                "thinkingSteps": ar_th_steps,
+                "thinkingDurationMs": ar_th_dur,
                 "startedAt": ar.get("started_at"),
+                "elapsedMs": ar_elapsed_ms,
                 "timestamp": str(ar.get("started_at_iso") or ""),
                 "pendingInteractions": live_pending_ix,
                 "userAlreadyInMessages": False,
@@ -8356,8 +9421,12 @@ def _build_queue_item(
     attachment_metas: list[dict[str, Any]] | None = None,
     orchestrator_planner: str = "",
     orchestrator_executor: str = "",
+    offload_mode: str = "auto",
 ) -> dict[str, Any]:
     pm = str(permission_mode or "").strip().lower()
+    om = str(offload_mode or "auto").strip().lower()
+    if om not in ("auto", "on", "off"):
+        om = "auto"
     is_steering = bool(steering)
     eff_mode = "interrupt" if (is_steering or str(mode or "").strip().lower() == "interrupt") else "queue"
     return {
@@ -8369,6 +9438,7 @@ def _build_queue_item(
         "attachments": list(attachments),
         "attachment_metas": [dict(m) for m in (attachment_metas or []) if isinstance(m, dict)],
         "swarm_mode": bool(swarm_mode),
+        "offload_mode": om,
         "priority": "urgent" if (is_steering or priority == "urgent") else "normal",
         "status": "steering" if is_steering else "queued",
         "steering": is_steering,
@@ -8415,6 +9485,7 @@ def _drain_next_queued_run(cid: str) -> dict[str, Any] | None:
             trigger_mode=trig_mode,
             orchestrator_planner=q_orch_p,
             orchestrator_executor=q_orch_e,
+            offload_mode=str(item.get("offload_mode") or "auto"),
         )
         if res.get("ok"):
             with _CONV_QUEUES_LOCK:
@@ -9472,14 +10543,16 @@ def _start_dsh_acp_run(
                         content = upd.get("content") if isinstance(upd.get("content"), dict) else {}
                         th_delta = str(content.get("text") or "")
                         if th_delta:
-                            run_rec["thinking_chunks"].append(th_delta)
+                            th_len = _record_live_thinking_delta(run_rec, th_delta)
                             _broadcast_ws({
                                 "type": "run_thinking",
                                 "conversation_id": disp_cid,
                                 "run_id": run_id,
                                 "delta": th_delta,
+                                "thinking_len": th_len,
                             })
                     elif ukind == "agent_message_chunk":
+                        _close_live_thinking_step(run_rec)
                         content = upd.get("content") if isinstance(upd.get("content"), dict) else {}
                         delta = str(content.get("text") or "")
                         if delta:
@@ -9494,68 +10567,62 @@ def _start_dsh_acp_run(
                             tstate = "REJECTED" if raw_st == "rejected" else "DONE"
                         else:
                             tstate = "ACTIVE"
+                        prev_item: dict[str, Any] | None = None
+                        if tc_id and tc_id in tool_idx_by_id:
+                            cand_i = tool_idx_by_id[tc_id]
+                            if 0 <= cand_i < len(run_rec["tools"]):
+                                prev_item = run_rec["tools"][cand_i]
                         # DSH ACP puts tool name in `title` (not `name`) and input args in `rawInput`
-                        tname = str(upd.get("title") or upd.get("name") or "").strip()
+                        tname = str(upd.get("title") or upd.get("name") or (prev_item.get("name") if prev_item else "") or "").strip()
                         targs = upd.get("rawInput") if isinstance(upd.get("rawInput"), dict) else (
                             upd.get("args") if isinstance(upd.get("args"), dict) else {}
                         )
-                        target = ""
-                        if isinstance(targs, dict):
-                            for tk in ("path", "file_path", "Path", "TargetFile", "command", "CommandLine", "pattern", "query", "url", "Url"):
-                                if targs.get(tk):
-                                    target = str(targs[tk]).strip().splitlines()[0][:80]
-                                    break
-                        if tc_id and tc_id in tool_idx_by_id:
-                            idx_t = tool_idx_by_id[tc_id]
-                            prev_item = run_rec["tools"][idx_t]
-                            tool_item: dict[str, Any] = {
-                                "name": tname or prev_item.get("name") or "tool",
-                                "target": target or prev_item.get("target") or "",
-                                "state": tstate,
-                            }
-                            _apply_offload_tool_metadata(
-                                tool_item,
-                                tname or prev_item.get("name"),
-                                targs,
-                                raw_output=upd.get("rawOutput") if "rawOutput" in upd else upd.get("content"),
-                                step_status=raw_st or tstate,
-                                has_later_turn=(tstate != "ACTIVE"),
-                                prev_meta=prev_item.get("offload") if isinstance(prev_item.get("offload"), dict) else None,
-                            )
-                            changed_tool = (prev_item != tool_item)
-                            run_rec["tools"][idx_t] = tool_item
-                            if tc_id in raw_tool_idx_by_id and targs:
-                                raw_tool_calls[raw_tool_idx_by_id[tc_id]]["args"] = targs
-                        elif tname:
-                            tool_item = {"name": tname, "target": target, "state": tstate}
-                            _apply_offload_tool_metadata(
-                                tool_item,
+                        if tname:
+                            now_iso_t = _utc_now_iso_ms()
+                            raw_out = upd.get("rawOutput") if "rawOutput" in upd else upd.get("content")
+                            tool_item = _enrich_tool_item(
                                 tname,
                                 targs,
-                                raw_output=upd.get("rawOutput") if "rawOutput" in upd else upd.get("content"),
+                                call_id=tc_id,
+                                state=tstate,
+                                raw_output=raw_out,
                                 step_status=raw_st or tstate,
+                                started_at=(prev_item.get("started_at") if prev_item else "") or now_iso_t,
+                                completed_at=now_iso_t if tstate != "ACTIVE" else "",
+                                locations=upd.get("locations") if isinstance(upd.get("locations"), list) else None,
+                                title_hint=str(upd.get("title") or ""),
+                                kind_hint=str(upd.get("kind") or ""),
                                 has_later_turn=(tstate != "ACTIVE"),
+                                prev_item=prev_item,
                             )
-                            idx_t = len(run_rec["tools"])
-                            run_rec["tools"].append(tool_item)
-                            if tc_id:
-                                tool_idx_by_id[tc_id] = idx_t
-                            r_idx = len(raw_tool_calls)
-                            raw_tool_calls.append({"name": tname, "args": targs if isinstance(targs, dict) else {}})
-                            if tc_id:
-                                raw_tool_idx_by_id[tc_id] = r_idx
-                            changed_tool = True
-                        else:
-                            changed_tool = False
-                            tool_item = None
-                        if changed_tool and tool_item is not None:
-                            delta_coalescer.flush()
-                            _broadcast_ws({
-                                "type": "run_tool",
-                                "conversation_id": disp_cid,
-                                "run_id": run_id,
-                                "tool": tool_item,
-                            })
+                            idx_t, changed_tool = _upsert_tool_item(
+                                run_rec["tools"],
+                                tool_item,
+                                tool_idx_by_id=tool_idx_by_id,
+                                fallback_prefix="dsh",
+                            )
+                            eff_cid_dsh = str(run_rec["tools"][idx_t].get("call_id") or tc_id or "")
+                            _close_live_thinking_step(run_rec, eff_cid_dsh)
+                            if tc_id and tc_id in raw_tool_idx_by_id:
+                                if targs:
+                                    raw_tool_calls[raw_tool_idx_by_id[tc_id]]["args"] = targs
+                            else:
+                                r_idx = len(raw_tool_calls)
+                                raw_tool_calls.append({
+                                    "call_id": eff_cid_dsh,
+                                    "name": str(run_rec["tools"][idx_t].get("name") or tname),
+                                    "args": targs if isinstance(targs, dict) else {},
+                                })
+                                if tc_id:
+                                    raw_tool_idx_by_id[tc_id] = r_idx
+                            if changed_tool:
+                                delta_coalescer.flush()
+                                _broadcast_ws({
+                                    "type": "run_tool",
+                                    "conversation_id": disp_cid,
+                                    "run_id": run_id,
+                                    "tool": run_rec["tools"][idx_t],
+                                })
                     elif ukind == "usage_update":
                         u_used = _safe_int(upd.get("used"), 0)
                         u_size = _safe_int(upd.get("size"), 1048576)
@@ -9752,7 +10819,10 @@ def _start_dsh_acp_run(
             final_thinking = "".join(run_rec["thinking_chunks"]).strip()
             end_iso = _utc_now_iso_ms()
             is_canceled_dsh = bool(run_rec.get("canceled"))
-            norm_dsh_tools = _normalize_tool_items_for_snapshot(run_rec.get("tools"), mark_active_done=is_canceled_dsh)
+            norm_dsh_tools = _normalize_tool_items_for_snapshot(run_rec.get("tools"), mark_active_done=True)
+            _close_live_thinking_step(run_rec)
+            th_out, th_trunc_out, th_steps_out, th_dur_out = _snapshot_live_thinking(run_rec, end_iso)
+            turn_dur_ms = _calc_duration_ms(started_iso, end_iso)
 
             # Read exact token usage from flushed DSH v4 zstd session file (fallback to usage_update / estimate)
             usage_rec = _read_dsh_session_latest_usage(bound_dsh_sid)
@@ -9813,10 +10883,16 @@ def _start_dsh_acp_run(
                     "interrupted": (cancel_reason == "interrupt"),
                     "response": final_resp,
                     "tools": norm_dsh_tools,
-                    "thinking": final_thinking[-2000:] if final_thinking else "",
+                    "thinking": th_out,
+                    "thinking_truncated": th_trunc_out,
+                    "thinking_steps": th_steps_out,
+                    "thinking_duration_ms": th_dur_out,
+                    "started_at": started_iso,
+                    "completed_at": end_iso,
+                    "duration_ms": turn_dur_ms,
                     "model": eff_model,
                     "timestamp": end_iso,
-                    "has_partial": bool(final_resp or norm_dsh_tools),
+                    "has_partial": bool(final_resp or norm_dsh_tools or th_out),
                     "queue": end_q_snap,
                 }
                 if dsh_segs:
@@ -9849,7 +10925,14 @@ def _start_dsh_acp_run(
                     "run_id": run_id,
                     "queue_id": str(queue_id or ""),
                     "response": final_resp,
-                    "tools": run_rec["tools"],
+                    "tools": norm_dsh_tools,
+                    "thinking": th_out,
+                    "thinking_truncated": th_trunc_out,
+                    "thinking_steps": th_steps_out,
+                    "thinking_duration_ms": th_dur_out,
+                    "started_at": started_iso,
+                    "completed_at": end_iso,
+                    "duration_ms": turn_dur_ms,
                     "usage": usage_rec,
                     "model": eff_model,
                     "provider": "deepseek",
@@ -10075,15 +11158,17 @@ def _start_deepseek_direct_run(
                                 rc = delta_obj.get("reasoning_content")
                                 if rc:
                                     rc_s = str(rc)
-                                    run_rec["thinking_chunks"].append(rc_s)
+                                    th_len_dir = _record_live_thinking_delta(run_rec, rc_s)
                                     _broadcast_ws({
                                         "type": "run_thinking",
                                         "conversation_id": disp_cid,
                                         "run_id": run_id,
                                         "delta": rc_s,
+                                        "thinking_len": th_len_dir,
                                     })
                                 ct = delta_obj.get("content")
                                 if ct:
+                                    _close_live_thinking_step(run_rec)
                                     ct_s = str(ct)
                                     run_rec["chunks"].append(ct_s)
                                     delta_coalescer.push(disp_cid, ct_s)
@@ -10145,6 +11230,9 @@ def _start_deepseek_direct_run(
                     _ACTIVE_RUNS.pop(disp_cid, None)
 
             delta_coalescer.flush(close=True)
+            _close_live_thinking_step(run_rec)
+            dir_th_out, dir_th_trunc, dir_th_steps, dir_th_dur = _snapshot_live_thinking(run_rec, end_iso)
+            dir_turn_dur_ms = _calc_duration_ms(started_iso, end_iso)
             cancel_reason = str(run_rec.get("cancel_reason") or ("user" if run_rec.get("canceled") else ""))
             end_q_snap = get_conv_queue_snapshot(disp_cid)
             should_drain = False
@@ -10165,10 +11253,16 @@ def _start_deepseek_direct_run(
                     "interrupted": (cancel_reason == "interrupt"),
                     "response": final_resp,
                     "tools": [],
-                    "thinking": final_thinking[-2000:] if final_thinking else "",
+                    "thinking": dir_th_out,
+                    "thinking_truncated": dir_th_trunc,
+                    "thinking_steps": dir_th_steps,
+                    "thinking_duration_ms": dir_th_dur,
+                    "started_at": started_iso,
+                    "completed_at": end_iso,
+                    "duration_ms": dir_turn_dur_ms,
                     "model": eff_model,
                     "timestamp": end_iso,
-                    "has_partial": bool(final_resp),
+                    "has_partial": bool(final_resp or dir_th_out),
                     "queue": end_q_snap,
                 }
                 if dir_segs:
@@ -10202,6 +11296,13 @@ def _start_deepseek_direct_run(
                     "queue_id": str(queue_id or ""),
                     "response": final_resp,
                     "tools": [],
+                    "thinking": dir_th_out,
+                    "thinking_truncated": dir_th_trunc,
+                    "thinking_steps": dir_th_steps,
+                    "thinking_duration_ms": dir_th_dur,
+                    "started_at": started_iso,
+                    "completed_at": end_iso,
+                    "duration_ms": dir_turn_dur_ms,
                     "usage": usage_rec,
                     "model": eff_model,
                     "provider": "deepseek",
@@ -10642,9 +11743,16 @@ def _start_acp_chat_run(
                         content = upd.get("content") if isinstance(upd.get("content"), dict) else {}
                         th_delta = str(content.get("text") or "")
                         if th_delta:
-                            run_rec["thinking_chunks"].append(th_delta)
-                            run_rec["_seg_thinking"].append(th_delta)
+                            th_len_acp = _record_live_thinking_delta(run_rec, th_delta)
+                            _broadcast_ws({
+                                "type": "run_thinking",
+                                "conversation_id": cur_disp,
+                                "run_id": run_id,
+                                "delta": th_delta,
+                                "thinking_len": th_len_acp,
+                            })
                     elif ukind == "agent_message_chunk":
+                        _close_live_thinking_step(run_rec)
                         content = upd.get("content") if isinstance(upd.get("content"), dict) else {}
                         delta = str(content.get("text") or "")
                         if delta:
@@ -10659,7 +11767,7 @@ def _start_acp_chat_run(
                             run_rec["_seg_chunks"].append(delta)
                             delta_coalescer.push(cur_disp, delta)
                     elif ukind in ("tool_call", "tool_call_update"):
-                        tname = str(upd.get("name") or "").strip()
+                        tc_id = str(upd.get("toolCallId") or "").strip()
                         raw_st = str(upd.get("status") or "").lower()
                         if raw_st == "completed":
                             tstate = "DONE"
@@ -10667,79 +11775,51 @@ def _start_acp_chat_run(
                             tstate = "REJECTED" if raw_st == "rejected" else "DONE"
                         else:
                             tstate = "ACTIVE"
+                        prev_t: dict[str, Any] | None = None
+                        if tc_id and tc_id in tool_idx_by_id:
+                            cand_i = tool_idx_by_id[tc_id]
+                            if 0 <= cand_i < len(run_rec["tools"]):
+                                prev_t = run_rec["tools"][cand_i]
+                        tname = str(upd.get("name") or (prev_t.get("name") if prev_t else "") or upd.get("title") or "").strip()
                         targs = upd.get("args") if isinstance(upd.get("args"), dict) else (upd.get("rawInput") if isinstance(upd.get("rawInput"), dict) else {})
                         if tname == "ask_question" and raw_st in ("in_progress", "pending"):
                             run_rec["ended_with_question"] = True
-                        target = ""
-                        if tname == "ask_question":
-                            qs = _parse_ask_question_args(targs)
-                            if qs and qs[0].get("question"):
-                                target = str(qs[0]["question"]).strip().splitlines()[0][:80]
-                        if not target and isinstance(targs, dict):
-                            for tk in ("Path", "TargetFile", "CommandLine", "toolSummary", "query", "Url", "path", "Role"):
-                                if targs.get(tk):
-                                    target = str(targs[tk]).strip().splitlines()[0][:80]
-                                    break
-                        if not target and upd.get("title"):
-                            target = str(upd["title"]).strip().splitlines()[0][:80]
                         if tname:
                             if run_rec["_seg_chunks"]:
                                 _flush_run_segment(run_rec)
-                            tool_item: dict[str, Any] = {"name": tname, "target": target, "state": tstate}
-                            tc_id = str(upd.get("toolCallId") or "").strip()
+                            now_iso_acp = _utc_now_iso_ms()
                             raw_out = upd.get("rawOutput") if "rawOutput" in upd else (upd.get("result") if "result" in upd else upd.get("content"))
-                            prev_off_meta: dict[str, Any] | None = None
-                            if tc_id and tc_id in tool_idx_by_id:
-                                prev_t = run_rec["tools"][tool_idx_by_id[tc_id]]
-                                if isinstance(prev_t.get("offload"), dict):
-                                    prev_off_meta = prev_t.get("offload")
-                            elif tstate != "ACTIVE" and run_rec["tools"] and run_rec["tools"][-1].get("state") == "ACTIVE":
-                                prev_t = run_rec["tools"][-1]
-                                if isinstance(prev_t.get("offload"), dict):
-                                    prev_off_meta = prev_t.get("offload")
-                            _apply_offload_tool_metadata(
-                                tool_item,
+                            tool_item = _enrich_tool_item(
                                 tname,
                                 targs,
+                                call_id=tc_id,
+                                state=tstate,
                                 raw_output=raw_out,
                                 step_status=raw_st or tstate,
+                                started_at=(prev_t.get("started_at") if prev_t else "") or now_iso_acp,
+                                completed_at=now_iso_acp if tstate != "ACTIVE" else "",
+                                locations=upd.get("locations") if isinstance(upd.get("locations"), list) else None,
+                                title_hint=str(upd.get("title") or ""),
+                                kind_hint=str(upd.get("kind") or ""),
                                 has_later_turn=(tstate != "ACTIVE"),
-                                prev_meta=prev_off_meta,
+                                prev_item=prev_t,
                             )
-                            eff_tname = str(tool_item.get("name") or tname)
-                            changed_tool = True
-                            if tc_id and tc_id in tool_idx_by_id:
-                                idx_t = tool_idx_by_id[tc_id]
-                                if run_rec["tools"][idx_t] == tool_item:
-                                    changed_tool = False
-                                else:
-                                    run_rec["tools"][idx_t] = tool_item
-                                if run_rec["_seg_tools"] and run_rec["_seg_tools"][-1]["name"] in (tname, eff_tname):
-                                    run_rec["_seg_tools"][-1] = dict(tool_item)
-                            else:
-                                if tstate != "ACTIVE" and run_rec["tools"] and run_rec["tools"][-1]["name"] in (tname, eff_tname) and run_rec["tools"][-1].get("state") == "ACTIVE":
-                                    idx_t = len(run_rec["tools"]) - 1
-                                    run_rec["tools"][idx_t] = tool_item
-                                    if run_rec["_seg_tools"] and run_rec["_seg_tools"][-1]["name"] in (tname, eff_tname):
-                                        run_rec["_seg_tools"][-1] = dict(tool_item)
-                                    else:
-                                        run_rec["_seg_tools"].append(dict(tool_item))
-                                elif run_rec["tools"] and run_rec["tools"][-1] == tool_item:
-                                    idx_t = len(run_rec["tools"]) - 1
-                                    changed_tool = False
-                                else:
-                                    idx_t = len(run_rec["tools"])
-                                    run_rec["tools"].append(tool_item)
-                                    run_rec["_seg_tools"].append(dict(tool_item))
-                                if tc_id:
-                                    tool_idx_by_id[tc_id] = idx_t
+                            idx_t, changed_tool = _upsert_tool_item(
+                                run_rec["tools"],
+                                tool_item,
+                                tool_idx_by_id=tool_idx_by_id,
+                                seg_tools_list=run_rec["_seg_tools"],
+                                fallback_prefix="acp",
+                            )
+                            stored_tool = run_rec["tools"][idx_t]
+                            _close_live_thinking_step(run_rec, str(stored_tool.get("call_id") or tc_id or ""))
                             if changed_tool:
                                 delta_coalescer.flush()
                                 _broadcast_ws({
                                     "type": "run_tool",
                                     "conversation_id": cur_disp,
                                     "run_id": run_id,
-                                    "tool": tool_item,
+                                    "tool": stored_tool,
                                 })
         except Exception:
             pass
@@ -10936,8 +12016,10 @@ def _start_acp_chat_run(
                 final_resp = _clean_assistant_text("".join(run_rec["chunks"]))
             end_iso = _utc_now_iso_ms()
             is_canceled_acp = bool(run_rec.get("canceled"))
-            norm_acp_tools = _normalize_tool_items_for_snapshot(run_rec.get("tools"), mark_active_done=is_canceled_acp)
-            final_acp_thinking = "".join(run_rec.get("thinking_chunks") or []).strip()[-2000:]
+            norm_acp_tools = _normalize_tool_items_for_snapshot(run_rec.get("tools"), mark_active_done=True)
+            _close_live_thinking_step(run_rec)
+            final_acp_thinking, acp_th_trunc, acp_th_steps, acp_th_dur = _snapshot_live_thinking(run_rec, end_iso)
+            acp_turn_dur_ms = _calc_duration_ms(started_iso, end_iso)
             cid_end = disp_cid or bound_cid or pending_key
             if cid_end != pending_key:
                 _migrate_conv_queue(pending_key, cid_end)
@@ -10983,9 +12065,15 @@ def _start_acp_chat_run(
                     "response": final_resp,
                     "tools": norm_acp_tools,
                     "thinking": final_acp_thinking,
+                    "thinking_truncated": acp_th_trunc,
+                    "thinking_steps": acp_th_steps,
+                    "thinking_duration_ms": acp_th_dur,
+                    "started_at": started_iso,
+                    "completed_at": end_iso,
+                    "duration_ms": acp_turn_dur_ms,
                     "model": eff_model,
                     "timestamp": end_iso,
-                    "has_partial": bool(final_resp or norm_acp_tools),
+                    "has_partial": bool(final_resp or norm_acp_tools or final_acp_thinking),
                     "queue": end_q_snap,
                 }
                 if acp_segs:
@@ -11030,7 +12118,14 @@ def _start_acp_chat_run(
                     "run_id": run_id,
                     "queue_id": str(queue_id or ""),
                     "response": final_resp,
-                    "tools": run_rec["tools"],
+                    "tools": norm_acp_tools,
+                    "thinking": final_acp_thinking,
+                    "thinking_truncated": acp_th_trunc,
+                    "thinking_steps": acp_th_steps,
+                    "thinking_duration_ms": acp_th_dur,
+                    "started_at": started_iso,
+                    "completed_at": end_iso,
+                    "duration_ms": acp_turn_dur_ms,
                     "usage": usage,
                     "model": eff_model,
                     "orchestrator_planner": str(orchestrator_planner or ""),
@@ -11079,6 +12174,7 @@ def start_cli_chat_run(
     trigger_mode: str = "normal",
     orchestrator_planner: str | None = None,
     orchestrator_executor: str | None = None,
+    offload_mode: str = "auto",
 ) -> dict[str, Any]:
     global _PENDING_SPAWNS
 
@@ -11175,6 +12271,15 @@ def start_cli_chat_run(
         att_txt = "\n".join(f"- {ap.as_posix()}" for ap in valid_att_paths)
         if att_txt:
             parts.append(f"【用户从手机上传的无损原始文件/原图（未经压缩，请直接调用 read_file 查看原文件）】\n{att_txt}")
+    eff_offload_mode = str(offload_mode or "auto").strip().lower()
+    if eff_offload_mode == "on":
+        parts.append(
+            "【本轮外包指令：用户已在本轮显式开启网页端算力外包，请优先通过 agent-app-offload（offload_task_to_app / offload_batch_subtasks，默认 mode=\"task\" + preferred_model=\"4 Neon\"）将独立写代码模块、重型研发/重构任务以及大文件/PDF/多卷文档解析与产出任务分流到网页端执行并在本地验收；若外包服务暂停/熔断/需登录再自动回退本地。】"
+        )
+    elif eff_offload_mode == "off":
+        parts.append(
+            "【本轮外包指令：用户已在本轮显式关闭网页端算力外包，本轮严禁调用 agent-app-offload（offload_task_to_app / offload_batch_subtasks），请直接使用本地算力完成。】"
+        )
     clean_p = prompt.strip()
     has_prefix_parts = bool(parts)
     prompt_has_swarm = bool(re.match(r"^/swarm(?:\s|$)", clean_p))
@@ -11419,57 +12524,69 @@ def start_cli_chat_run(
                             _migrate_conv_queue(pending_key, disp_cid)
                             init_evt.set()
                         st_type = str(su.get("step_type") or "")
-                        if st_type == "tool":
-                            tname = str(su.get("tool_name") or (su.get("tool_info") or {}).get("name") or "").strip()
-                            tstate = str(su.get("state") or "").upper()
-                            tparams = (su.get("tool_info") or {}).get("parameters") or {}
-                            target = ""
-                            if isinstance(tparams, dict):
-                                for tk in ("Path", "TargetFile", "CommandLine", "toolSummary", "query", "path"):
-                                    if tparams.get(tk):
-                                        target = str(tparams[tk]).strip().splitlines()[0][:80]
-                                        break
+                        if st_type in ("thinking", "agent_thought", "thought", "reasoning") or su.get("thinking_delta") or su.get("thinking"):
+                            th_delta = str(su.get("thinking_delta") or su.get("text_delta") or su.get("thinking") or "")
+                            if th_delta:
+                                th_len_cli = _record_live_thinking_delta(run_rec, th_delta)
+                                _broadcast_ws({
+                                    "type": "run_thinking",
+                                    "conversation_id": disp_cid or bound_cid or pending_key,
+                                    "run_id": run_id,
+                                    "delta": th_delta,
+                                    "thinking_len": th_len_cli,
+                                })
+                        elif st_type == "tool":
+                            tinfo = su.get("tool_info") if isinstance(su.get("tool_info"), dict) else {}
+                            tname = str(su.get("tool_name") or tinfo.get("name") or "").strip()
+                            raw_st = str(su.get("state") or "").upper()
+                            if raw_st in ("ACTIVE", "RUNNING", "PENDING", "IN_PROGRESS"):
+                                tstate = "ACTIVE"
+                            elif raw_st in ("REJECTED", "CANCELED", "CANCELLED"):
+                                tstate = "REJECTED"
+                            else:
+                                tstate = "DONE"
+                            tparams = tinfo.get("parameters") if isinstance(tinfo.get("parameters"), dict) else {}
+                            cli_cid_val = str(
+                                su.get("call_id")
+                                or su.get("tool_call_id")
+                                or tinfo.get("call_id")
+                                or su.get("step_index")
+                                or ""
+                            ).strip()
                             if tname:
                                 if run_rec["_seg_chunks"]:
                                     _flush_run_segment(run_rec)
-                                tool_item: dict[str, Any] = {"name": tname, "target": target, "state": tstate}
-                                prev_cli_off = (
-                                    run_rec["tools"][-1].get("offload")
-                                    if (tstate == "DONE" and run_rec["tools"] and isinstance(run_rec["tools"][-1].get("offload"), dict))
-                                    else None
-                                )
-                                _apply_offload_tool_metadata(
-                                    tool_item,
+                                now_iso_cli = _utc_now_iso_ms()
+                                raw_out = su.get("result") if "result" in su else su.get("output")
+                                tool_item = _enrich_tool_item(
                                     tname,
                                     tparams,
-                                    raw_output=su.get("result") if "result" in su else su.get("output"),
-                                    step_status=tstate,
+                                    call_id=cli_cid_val,
+                                    state=tstate,
+                                    raw_output=raw_out,
+                                    step_status=raw_st or tstate,
+                                    started_at=now_iso_cli if tstate == "ACTIVE" else "",
+                                    completed_at=now_iso_cli if tstate != "ACTIVE" else "",
                                     has_later_turn=(tstate != "ACTIVE"),
-                                    prev_meta=prev_cli_off,
                                 )
-                                eff_cli_name = str(tool_item.get("name") or tname)
-                                changed_tool = True
-                                if tstate == "DONE" and run_rec["tools"] and run_rec["tools"][-1]["name"] in (tname, eff_cli_name):
-                                    if run_rec["tools"][-1] == tool_item:
-                                        changed_tool = False
-                                    else:
-                                        run_rec["tools"][-1] = tool_item
-                                    if run_rec["_seg_tools"] and run_rec["_seg_tools"][-1]["name"] in (tname, eff_cli_name):
-                                        run_rec["_seg_tools"][-1] = dict(tool_item)
-                                elif run_rec["tools"] and run_rec["tools"][-1] == tool_item:
-                                    changed_tool = False
-                                else:
-                                    run_rec["tools"].append(tool_item)
-                                    run_rec["_seg_tools"].append(dict(tool_item))
+                                idx_t, changed_tool = _upsert_tool_item(
+                                    run_rec["tools"],
+                                    tool_item,
+                                    seg_tools_list=run_rec["_seg_tools"],
+                                    fallback_prefix="cli",
+                                )
+                                stored_cli_tool = run_rec["tools"][idx_t]
+                                _close_live_thinking_step(run_rec, str(stored_cli_tool.get("call_id") or ""))
                                 if changed_tool:
                                     delta_coalescer.flush()
                                     _broadcast_ws({
                                         "type": "run_tool",
                                         "conversation_id": disp_cid or bound_cid or pending_key,
                                         "run_id": run_id,
-                                        "tool": tool_item,
+                                        "tool": stored_cli_tool,
                                     })
                         elif st_type == "agent_response":
+                            _close_live_thinking_step(run_rec)
                             delta = str(su.get("text_delta") or "")
                             if delta:
                                 if run_rec.get("_need_para_sep"):
@@ -11505,8 +12622,10 @@ def start_cli_chat_run(
                 final_resp = _clean_assistant_text("".join(run_rec["chunks"]))
             end_iso = _utc_now_iso_ms()
             is_canceled_cli = bool(run_rec.get("canceled"))
-            norm_cli_tools = _normalize_tool_items_for_snapshot(run_rec.get("tools"), mark_active_done=is_canceled_cli)
-            final_cli_thinking = "".join(run_rec.get("thinking_chunks") or []).strip()[-2000:]
+            norm_cli_tools = _normalize_tool_items_for_snapshot(run_rec.get("tools"), mark_active_done=True)
+            _close_live_thinking_step(run_rec)
+            final_cli_thinking, cli_th_trunc, cli_th_steps, cli_th_dur = _snapshot_live_thinking(run_rec, end_iso)
+            cli_turn_dur_ms = _calc_duration_ms(started_iso, end_iso)
             cid_end = disp_cid or bound_cid or run_rec.get("display_cid") or run_rec.get("cid") or pending_key
             if cid_end != pending_key:
                 _migrate_conv_queue(pending_key, cid_end)
@@ -11552,9 +12671,15 @@ def start_cli_chat_run(
                     "response": final_resp,
                     "tools": norm_cli_tools,
                     "thinking": final_cli_thinking,
+                    "thinking_truncated": cli_th_trunc,
+                    "thinking_steps": cli_th_steps,
+                    "thinking_duration_ms": cli_th_dur,
+                    "started_at": started_iso,
+                    "completed_at": end_iso,
+                    "duration_ms": cli_turn_dur_ms,
                     "model": eff_model,
                     "timestamp": end_iso,
-                    "has_partial": bool(final_resp or norm_cli_tools),
+                    "has_partial": bool(final_resp or norm_cli_tools or final_cli_thinking),
                     "queue": end_q_snap,
                 }
                 if cli_segs:
@@ -11597,7 +12722,14 @@ def start_cli_chat_run(
                     "run_id": run_id,
                     "queue_id": str(queue_id or ""),
                     "response": final_resp,
-                    "tools": run_rec["tools"],
+                    "tools": norm_cli_tools,
+                    "thinking": final_cli_thinking,
+                    "thinking_truncated": cli_th_trunc,
+                    "thinking_steps": cli_th_steps,
+                    "thinking_duration_ms": cli_th_dur,
+                    "started_at": started_iso,
+                    "completed_at": end_iso,
+                    "duration_ms": cli_turn_dur_ms,
                     "usage": usage,
                     "model": eff_model,
                     "orchestrator_planner": resolved_orch_planner,
@@ -11664,7 +12796,7 @@ def _check_auth(request: web.Request) -> bool:
 
 
 _PUBLIC_API_PATHS = {"/api/pair/claim", "/api/local-auth"}
-_NO_CORS_PATHS = {"/api/local-auth", "/pair", "/api/files/reveal"}
+_NO_CORS_PATHS = {"/api/local-auth", "/pair", "/api/files/reveal", "/api/files/open"}
 _PREVIEW_IMAGE_MIMES: dict[str, str] = {
     ".png": "image/png",
     ".jpg": "image/jpeg",
@@ -11678,6 +12810,66 @@ _PREVIEW_IMAGE_MIMES: dict[str, str] = {
     ".heif": "image/heif",
 }
 _MAX_IMAGE_PREVIEW_BYTES = 25 * 1024 * 1024
+_MAX_PDF_PREVIEW_BYTES = 50 * 1024 * 1024
+_MAX_TEXT_PREVIEW_BYTES = 256 * 1024
+_MAX_TEXT_PREVIEW_LINES = 2000
+_MAX_TEXT_LINE_SCAN_BYTES = 25 * 1024 * 1024
+_MAX_TEXT_LINE_SCAN_LINES = 250000
+
+_CODE_EXT_LANG_MAP: dict[str, str] = {
+    ".py": "python",
+    ".pyw": "python",
+    ".js": "javascript",
+    ".mjs": "javascript",
+    ".cjs": "javascript",
+    ".ts": "typescript",
+    ".tsx": "tsx",
+    ".jsx": "jsx",
+    ".json": "json",
+    ".jsonl": "json",
+    ".css": "css",
+    ".scss": "scss",
+    ".less": "less",
+    ".html": "html",
+    ".htm": "html",
+    ".xml": "xml",
+    ".yaml": "yaml",
+    ".yml": "yaml",
+    ".toml": "toml",
+    ".ini": "ini",
+    ".conf": "ini",
+    ".cfg": "ini",
+    ".tex": "latex",
+    ".sty": "latex",
+    ".cls": "latex",
+    ".bib": "latex",
+    ".sh": "bash",
+    ".bash": "bash",
+    ".zsh": "bash",
+    ".ps1": "powershell",
+    ".psm1": "powershell",
+    ".bat": "batch",
+    ".cmd": "batch",
+    ".java": "java",
+    ".kt": "kotlin",
+    ".kts": "kotlin",
+    ".c": "c",
+    ".h": "c",
+    ".cpp": "cpp",
+    ".cc": "cpp",
+    ".hpp": "cpp",
+    ".rs": "rust",
+    ".go": "go",
+    ".sql": "sql",
+    ".rb": "ruby",
+    ".php": "php",
+    ".vue": "html",
+    ".svelte": "html",
+    ".gradle": "groovy",
+    ".properties": "ini",
+    ".pbtxt": "protobuf",
+    ".proto": "protobuf",
+}
 
 
 def _is_strict_loopback_request(request: web.Request, *, allow_same_origin_iframe: bool = False) -> bool:
@@ -13436,6 +14628,9 @@ async def handle_chat_send(request: web.Request) -> web.Response:
         return web.json_response({"ok": False, "error": f"invalid orchestrator_executor: {req_orch_executor}"}, status=400)
     attachments = body.get("attachments") if isinstance(body.get("attachments"), list) else []
     swarm_mode = bool(body.get("swarm_mode", False))
+    offload_mode = str(body.get("offload_mode") or "auto").strip().lower()
+    if offload_mode not in ("auto", "on", "off"):
+        offload_mode = "auto"
     mode = str(body.get("mode") or "normal").strip().lower()
     if mode not in ("normal", "queue", "interrupt"):
         return web.json_response({"ok": False, "error": "invalid mode"}, status=400)
@@ -13553,6 +14748,7 @@ async def handle_chat_send(request: web.Request) -> web.Response:
                 "normal",
                 eff_orch_planner,
                 eff_orch_executor,
+                offload_mode,
             )
         finally:
             if not is_new and start_key:
@@ -13611,6 +14807,7 @@ async def handle_chat_send(request: web.Request) -> web.Response:
         attachment_metas=att_metas_q,
         orchestrator_planner=eff_orch_planner,
         orchestrator_executor=eff_orch_executor,
+        offload_mode=offload_mode,
     )
     with _CONV_QUEUES_LOCK:
         q = _consolidate_queue_unlocked(target_cid, cands)
@@ -14230,20 +15427,149 @@ def _build_image_thumbnail_bytes(p: pathlib.Path, max_dim: int = 720) -> bytes |
         return None
 
 
+def _resolve_requested_file_path(
+    raw_p: str,
+    *,
+    allow_dir: bool = False,
+    use_preview_roots: bool = True,
+) -> tuple[pathlib.Path | None, int, str]:
+    s = str(raw_p or "").strip()
+    if not s:
+        return None, 400, "missing path"
+    if _has_unsafe_raw_path(s, allow_absolute=True):
+        return None, 403, "非法文件路径"
+    cand = pathlib.Path(s)
+    if not cand.is_absolute():
+        if _has_unsafe_raw_path(s, allow_absolute=False):
+            return None, 403, "非法文件路径"
+        cand = WORKSPACE_ROOT / s
+    try:
+        p = cand.resolve()
+    except Exception:
+        return None, 400, "invalid path"
+    roots = _get_preview_allowed_roots() if use_preview_roots else _get_allowed_file_roots()
+    if not _is_within_allowed_roots(p, roots) or _is_sensitive_path(p):
+        return None, 403, "禁止访问工作区之外或受保护的文件"
+    if allow_dir:
+        if not p.exists():
+            return None, 404, "文件或文件夹不存在"
+    elif not p.is_file():
+        return None, 404, "文件不存在"
+    return p, 200, ""
+
+
+def _infer_preview_kind_and_lang(p: pathlib.Path, *, is_pdf: bool = False) -> tuple[str, str, str]:
+    ext = p.suffix.lower()
+    if is_pdf or ext == ".pdf":
+        return "pdf", "application/pdf", "pdf"
+    if ext == ".svg":
+        return "svg", "image/svg+xml", "svg"
+    if ext in (".md", ".markdown", ".mdx"):
+        return "markdown", "text/markdown", "markdown"
+    if ext in (".txt", ".log", ".csv", ".tsv"):
+        return "text", "text/plain", "text"
+    if ext in _CODE_EXT_LANG_MAP:
+        mime = mimetypes.guess_type(p.name)[0] or "text/plain"
+        return "code", mime, _CODE_EXT_LANG_MAP[ext]
+    name_low = p.name.lower()
+    if name_low in ("dockerfile", "makefile", "cmakelists.txt", ".gitignore", ".gitattributes"):
+        return "code", "text/plain", name_low.lstrip(".")
+    mime = mimetypes.guess_type(p.name)[0] or "text/plain"
+    return "text", mime, "text"
+
+
+def _read_text_file_window(
+    p: pathlib.Path,
+    *,
+    start_line: int | None = None,
+    end_line: int | None = None,
+    max_bytes: int = _MAX_TEXT_PREVIEW_BYTES,
+    max_lines: int = _MAX_TEXT_PREVIEW_LINES,
+) -> dict[str, Any]:
+    with p.open("rb") as bfh:
+        head_bytes = bfh.read(4096)
+    if head_bytes.lstrip().startswith(b"%PDF-"):
+        return {"is_pdf": True, "is_binary": True}
+    if b"\x00" in head_bytes[:1024]:
+        return {"is_pdf": False, "is_binary": True}
+
+    hl_start: int | None = None
+    hl_end: int | None = None
+    if start_line is not None:
+        req_start = max(1, int(start_line))
+        req_end = max(req_start, int(end_line) if end_line is not None else req_start)
+        hl_start = req_start
+        hl_end = req_end
+        if (req_end - req_start) < 200:
+            win_start = max(1, req_start - 30)
+        else:
+            win_start = req_start
+    else:
+        win_start = 1
+
+    def _scan_from(target_start: int) -> tuple[list[str], int, int, int, bool]:
+        buf: list[str] = []
+        used_bytes = 0
+        total_ln = 0
+        scanned_bytes = 0
+        actual_end = 0
+        hit_cap = False
+        stopped_scan = False
+        with p.open("r", encoding="utf-8", errors="replace") as fh:
+            for lineno, line in enumerate(fh, 1):
+                total_ln = lineno
+                scanned_bytes += len(line)
+                clean_ln = line.rstrip("\r\n")
+                if lineno >= target_start and not hit_cap:
+                    ln_bytes = len(clean_ln.encode("utf-8", errors="replace")) + 1
+                    if buf and (len(buf) >= max_lines or (used_bytes + ln_bytes) > max_bytes):
+                        hit_cap = True
+                    else:
+                        if not buf and ln_bytes > max_bytes:
+                            clean_ln = clean_ln[:max_bytes]
+                            buf.append(clean_ln)
+                            used_bytes += len(clean_ln.encode("utf-8", errors="replace"))
+                            actual_end = lineno
+                            hit_cap = True
+                        else:
+                            buf.append(clean_ln)
+                            used_bytes += ln_bytes
+                            actual_end = lineno
+                if hit_cap and (lineno >= _MAX_TEXT_LINE_SCAN_LINES or scanned_bytes >= _MAX_TEXT_LINE_SCAN_BYTES):
+                    stopped_scan = True
+                    break
+        return buf, total_ln, (target_start if buf else 0), actual_end, hit_cap, stopped_scan
+
+    lines_buf, total_lines, actual_start, actual_end, hit_cap, stopped_scan = _scan_from(win_start)
+    if not lines_buf and total_lines > 0 and win_start > total_lines:
+        win_start = max(1, total_lines - 199)
+        lines_buf, total_lines, actual_start, actual_end, hit_cap, stopped_scan = _scan_from(win_start)
+
+    if total_lines == 0:
+        actual_start = 1
+        actual_end = 0
+    has_prev = actual_start > 1
+    has_next = (actual_end < total_lines) or stopped_scan
+    return {
+        "is_pdf": False,
+        "is_binary": False,
+        "content": "\n".join(lines_buf),
+        "total_lines": total_lines,
+        "start_line": actual_start,
+        "end_line": actual_end,
+        "highlight_start": hl_start,
+        "highlight_end": hl_end,
+        "has_prev": has_prev,
+        "has_next": has_next,
+        "truncated": bool(has_prev or has_next or hit_cap),
+    }
+
+
 async def handle_file_preview(request: web.Request) -> web.StreamResponse:
     raw_p = str(request.query.get("path") or "").strip()
-    if not raw_p:
-        return web.json_response({"ok": False, "error": "missing path"}, status=400)
-    if _has_unsafe_raw_path(raw_p, allow_absolute=True):
-        return web.json_response({"ok": False, "error": "非法文件路径"}, status=403)
-    try:
-        p = pathlib.Path(raw_p).resolve()
-    except Exception:
-        return web.json_response({"ok": False, "error": "invalid path"}, status=400)
-    if not _is_within_allowed_roots(p) or _is_sensitive_path(p):
-        return web.json_response({"ok": False, "error": "禁止访问工作区之外或受保护的文件"}, status=403)
-    if not p.is_file():
-        return web.json_response({"ok": False, "error": "文件不存在"}, status=404)
+    p, err_status, err_msg = _resolve_requested_file_path(raw_p, allow_dir=False, use_preview_roots=True)
+    if p is None:
+        return web.json_response({"ok": False, "error": err_msg}, status=err_status)
 
     try:
         st_p = p.stat()
@@ -14252,8 +15578,41 @@ async def handle_file_preview(request: web.Request) -> web.StreamResponse:
         return web.json_response({"ok": False, "error": str(exc)}, status=500)
 
     ext = p.suffix.lower()
-    # Never serve .svg inline as image/svg+xml (falls through to safe UTF-8 text preview JSON below)
+    ps = p.as_posix()
+    rel_path = _format_display_rel_path(p)
+    q_path = urllib.parse.quote(ps)
+    preview_url = f"/api/files/preview?path={q_path}"
+    raw_url = f"/api/files/preview?path={q_path}&raw=1"
+    download_url = f"/api/files/download?path={q_path}"
+    is_loopback = _is_strict_loopback_request(request)
+    can_reveal = is_loopback
+    can_open = is_loopback and (ext in _SAFE_OPEN_EXTS)
+
+    want_raw = str(request.query.get("raw") or "").strip().lower() in ("1", "true", "yes")
+    want_meta = str(request.query.get("meta") or "").strip().lower() in ("1", "true", "yes")
+
     if ext in _PREVIEW_IMAGE_MIMES:
+        if want_meta and not want_raw:
+            return await _json_response_with_etag_async(
+                request,
+                {
+                    "ok": True,
+                    "binary": True,
+                    "kind": "image",
+                    "name": p.name,
+                    "path": ps,
+                    "rel_path": rel_path,
+                    "ext": ext,
+                    "mime": _PREVIEW_IMAGE_MIMES[ext],
+                    "size": fsize,
+                    "can_reveal": can_reveal,
+                    "can_open": can_open,
+                    "preview_url": preview_url,
+                    "raw_url": raw_url,
+                    "download_url": download_url,
+                },
+                inject_revision=False,
+            )
         if fsize > _MAX_IMAGE_PREVIEW_BYTES:
             return web.json_response({"ok": False, "error": "图片文件超过 25MB 预览限制，请直接下载"}, status=413)
         want_thumb = str(request.query.get("thumb") or "").strip().lower() in ("1", "true", "yes")
@@ -14309,33 +15668,170 @@ async def handle_file_preview(request: web.Request) -> web.StreamResponse:
         for hk, hv in img_hdrs.items():
             resp.headers[hk] = hv
         return resp
-    try:
-        def _read_preview_chunk() -> bytes:
-            with p.open("rb") as fh:
-                return fh.read(65536)
 
-        raw_b = await asyncio.to_thread(_read_preview_chunk)
-        sandbox_hdrs = {
-            "Content-Security-Policy": "default-src 'none'; sandbox",
+    if ext == ".svg" and want_raw:
+        if fsize > _MAX_IMAGE_PREVIEW_BYTES:
+            return web.json_response({"ok": False, "error": "SVG 文件超过 25MB 预览限制，请直接下载"}, status=413)
+        svg_rev = f"{st_p.st_mtime_ns:x}-{fsize:x}"
+        qname = urllib.parse.quote(p.name)
+        svg_hdrs = {
+            "ETag": f'"{svg_rev}"',
+            "X-Revision": svg_rev,
+            "Cache-Control": "private, max-age=3600",
+            "Content-Disposition": f"inline; filename*=UTF-8''{qname}",
+            "Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'; sandbox",
             "X-Content-Type-Options": "nosniff",
             "Referrer-Policy": "no-referrer",
         }
-        if b"\x00" in raw_b[:512]:
+        if _etag_matches(request.headers.get("If-None-Match", ""), svg_rev):
+            return web.Response(status=304, headers=svg_hdrs)
+        resp = web.FileResponse(p)
+        resp.headers["Content-Type"] = "image/svg+xml"
+        for hk, hv in svg_hdrs.items():
+            resp.headers[hk] = hv
+        return resp
+
+    req_start = _parse_pos_int(request.query.get("start_line"))
+    req_end = _parse_pos_int(request.query.get("end_line"))
+    sandbox_hdrs = {
+        "Content-Security-Policy": "default-src 'none'; sandbox",
+        "X-Content-Type-Options": "nosniff",
+        "Referrer-Policy": "no-referrer",
+    }
+
+    if ext == ".pdf":
+        if want_raw:
+            if fsize > _MAX_PDF_PREVIEW_BYTES:
+                return web.json_response({"ok": False, "error": "PDF 文件超过 50MB 预览限制，请直接下载"}, status=413)
+            pdf_rev = f"{st_p.st_mtime_ns:x}-{fsize:x}"
+            qname = urllib.parse.quote(p.name)
+            pdf_hdrs = {
+                "ETag": f'"{pdf_rev}"',
+                "X-Revision": pdf_rev,
+                "Cache-Control": "private, max-age=3600",
+                "Content-Disposition": f"inline; filename*=UTF-8''{qname}",
+                "X-Content-Type-Options": "nosniff",
+                "Referrer-Policy": "no-referrer",
+            }
+            if _etag_matches(request.headers.get("If-None-Match", ""), pdf_rev):
+                return web.Response(status=304, headers=pdf_hdrs)
+            resp = web.FileResponse(p)
+            resp.headers["Content-Type"] = "application/pdf"
+            for hk, hv in pdf_hdrs.items():
+                resp.headers[hk] = hv
+            return resp
+        return await _json_response_with_etag_async(
+            request,
+            {
+                "ok": True,
+                "binary": True,
+                "kind": "pdf",
+                "name": p.name,
+                "path": ps,
+                "rel_path": rel_path,
+                "ext": ".pdf",
+                "mime": "application/pdf",
+                "size": fsize,
+                "can_reveal": can_reveal,
+                "can_open": can_open,
+                "preview_url": preview_url,
+                "raw_url": raw_url,
+                "download_url": download_url,
+            },
+            headers=sandbox_hdrs,
+            inject_revision=False,
+        )
+
+    try:
+        scan_res = await asyncio.to_thread(
+            _read_text_file_window,
+            p,
+            start_line=req_start,
+            end_line=req_end,
+        )
+        if scan_res.get("is_pdf"):
+            if want_raw:
+                if fsize > _MAX_PDF_PREVIEW_BYTES:
+                    return web.json_response({"ok": False, "error": "PDF 文件超过 50MB 预览限制，请直接下载"}, status=413)
+                qname = urllib.parse.quote(p.name)
+                resp = web.FileResponse(p)
+                resp.headers["Content-Type"] = "application/pdf"
+                resp.headers["Content-Disposition"] = f"inline; filename*=UTF-8''{qname}"
+                resp.headers["X-Content-Type-Options"] = "nosniff"
+                resp.headers["Referrer-Policy"] = "no-referrer"
+                return resp
             return await _json_response_with_etag_async(
                 request,
-                {"ok": True, "binary": True, "name": p.name, "size": fsize, "content": ""},
+                {
+                    "ok": True,
+                    "binary": True,
+                    "kind": "pdf",
+                    "name": p.name,
+                    "path": ps,
+                    "rel_path": rel_path,
+                    "ext": ext or ".pdf",
+                    "mime": "application/pdf",
+                    "size": fsize,
+                    "can_reveal": can_reveal,
+                    "can_open": can_open,
+                    "preview_url": preview_url,
+                    "raw_url": raw_url,
+                    "download_url": download_url,
+                },
                 headers=sandbox_hdrs,
                 inject_revision=False,
             )
+        if scan_res.get("is_binary"):
+            return await _json_response_with_etag_async(
+                request,
+                {
+                    "ok": True,
+                    "binary": True,
+                    "kind": "binary",
+                    "name": p.name,
+                    "path": ps,
+                    "rel_path": rel_path,
+                    "ext": ext,
+                    "mime": mimetypes.guess_type(p.name)[0] or "application/octet-stream",
+                    "size": fsize,
+                    "can_reveal": can_reveal,
+                    "can_open": can_open,
+                    "content": "",
+                    "preview_url": preview_url,
+                    "raw_url": "",
+                    "download_url": download_url,
+                },
+                headers=sandbox_hdrs,
+                inject_revision=False,
+            )
+        kind, mime_str, lang_str = _infer_preview_kind_and_lang(p)
         return await _json_response_with_etag_async(
             request,
             {
                 "ok": True,
                 "binary": False,
+                "kind": kind,
                 "name": p.name,
+                "path": ps,
+                "rel_path": rel_path,
+                "ext": ext,
+                "mime": mime_str,
+                "language": lang_str,
                 "size": fsize,
-                "truncated": fsize > 65536,
-                "content": raw_b.decode("utf-8", errors="replace"),
+                "total_lines": scan_res["total_lines"],
+                "start_line": scan_res["start_line"],
+                "end_line": scan_res["end_line"],
+                "highlight_start": scan_res["highlight_start"],
+                "highlight_end": scan_res["highlight_end"],
+                "truncated": scan_res["truncated"],
+                "has_prev": scan_res["has_prev"],
+                "has_next": scan_res["has_next"],
+                "content": scan_res["content"],
+                "can_reveal": can_reveal,
+                "can_open": can_open,
+                "preview_url": preview_url,
+                "raw_url": raw_url if kind == "svg" else preview_url,
+                "download_url": download_url,
             },
             headers=sandbox_hdrs,
             inject_revision=False,
@@ -14346,18 +15842,10 @@ async def handle_file_preview(request: web.Request) -> web.StreamResponse:
 
 async def handle_file_download(request: web.Request) -> web.StreamResponse:
     raw_p = str(request.query.get("path") or "").strip()
-    if not raw_p:
-        return web.Response(status=400, text="missing path")
-    if _has_unsafe_raw_path(raw_p, allow_absolute=True):
-        return web.Response(status=403, text="forbidden")
-    try:
-        p = pathlib.Path(raw_p).resolve()
-    except Exception:
-        return web.Response(status=400, text="invalid path")
-    if not _is_within_allowed_roots(p) or _is_sensitive_path(p):
-        return web.Response(status=403, text="forbidden")
-    if not p.is_file():
-        return web.Response(status=404, text="not found")
+    p, err_status, _ = _resolve_requested_file_path(raw_p, allow_dir=False, use_preview_roots=True)
+    if p is None:
+        msg = "missing path" if err_status == 400 else ("forbidden" if err_status == 403 else "not found")
+        return web.Response(status=err_status, text=msg)
     resp = web.FileResponse(p)
     qname = urllib.parse.quote(p.name)
     resp.headers["Content-Disposition"] = f"attachment; filename*=UTF-8''{qname}"
@@ -14460,6 +15948,26 @@ def _reveal_path_in_os(p: pathlib.Path) -> None:
     )
 
 
+def _open_path_in_os_default(p: pathlib.Path) -> None:
+    """Open a strictly allowlisted non-executable document/media file in the OS default viewer (shell=False)."""
+    if p.suffix.lower() not in _SAFE_OPEN_EXTS:
+        raise ValueError("disallowed file extension")
+    if os.name == "nt":
+        win_path = os.path.normpath(str(p))
+        if any(ch in win_path for ch in ("\r", "\n", "\x00", '"')):
+            raise ValueError("unsafe path characters")
+        os.startfile(win_path)
+        return
+    cmd = ["open", "--", str(p)] if sys.platform == "darwin" else ["xdg-open", str(p)]
+    subprocess.Popen(
+        cmd,
+        shell=False,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+
+
 async def handle_file_reveal(request: web.Request) -> web.Response:
     if not _is_strict_loopback_request(request):
         return web.json_response({"ok": False, "error": "仅允许本机电脑端定位文件夹"}, status=403)
@@ -14470,24 +15978,292 @@ async def handle_file_reveal(request: web.Request) -> web.Response:
     if not isinstance(body, dict):
         return web.json_response({"ok": False, "error": "invalid payload"}, status=400)
     raw_p = str(body.get("path") or "").strip()
-    if not raw_p:
-        return web.json_response({"ok": False, "error": "missing path"}, status=400)
-    if _has_unsafe_raw_path(raw_p, allow_absolute=True):
-        return web.json_response({"ok": False, "error": "非法文件路径"}, status=403)
-    try:
-        p = pathlib.Path(raw_p).resolve()
-    except Exception:
-        return web.json_response({"ok": False, "error": "invalid path"}, status=400)
-    if not _is_within_allowed_roots(p) or _is_sensitive_path(p):
-        return web.json_response({"ok": False, "error": "禁止访问工作区之外或受保护的路径"}, status=403)
-    if not p.exists():
-        return web.json_response({"ok": False, "error": "文件或文件夹不存在"}, status=404)
+    p, err_status, err_msg = _resolve_requested_file_path(raw_p, allow_dir=True, use_preview_roots=True)
+    if p is None:
+        return web.json_response({"ok": False, "error": err_msg}, status=err_status)
     is_dir = p.is_dir()
     try:
         await asyncio.to_thread(_reveal_path_in_os, p)
     except Exception as exc:
         return web.json_response({"ok": False, "error": f"打开文件夹失败: {exc}"}, status=500)
     return web.json_response({"ok": True, "path": str(p), "is_dir": is_dir})
+
+
+async def handle_file_open(request: web.Request) -> web.Response:
+    if not _is_strict_loopback_request(request):
+        return web.json_response({"ok": False, "error": "仅允许本机电脑端外部打开文件"}, status=403)
+    try:
+        body = await request.json()
+    except Exception:
+        return web.json_response({"ok": False, "error": "invalid json"}, status=400)
+    if not isinstance(body, dict):
+        return web.json_response({"ok": False, "error": "invalid payload"}, status=400)
+    raw_p = str(body.get("path") or "").strip()
+    p, err_status, err_msg = _resolve_requested_file_path(raw_p, allow_dir=False, use_preview_roots=True)
+    if p is None:
+        return web.json_response({"ok": False, "error": err_msg}, status=err_status)
+    if p.suffix.lower() not in _SAFE_OPEN_EXTS:
+        return web.json_response({"ok": False, "error": "出于安全限制，仅允许外部打开安全文档或媒体格式"}, status=403)
+    try:
+        await asyncio.to_thread(_open_path_in_os_default, p)
+    except Exception as exc:
+        return web.json_response({"ok": False, "error": f"打开文件失败: {exc}"}, status=500)
+    return web.json_response({"ok": True, "path": str(p)})
+
+
+_TRANSLATE_CACHE_LOCK = threading.Lock()
+_TRANSLATE_CACHE: collections.OrderedDict[str, str] = collections.OrderedDict()
+_TRANSLATE_CACHE_MAX = 512
+_TRANSLATE_CHUNK_CHARS = 1350
+_TRANSLATE_GTX_COOLDOWN_UNTIL = 0.0
+_TRANSLATE_PROTECT_RE = re.compile(
+    r"(```[\s\S]*?```|`[^`\n]{1,220}`|(?:[A-Za-z]:[/\\]|/(?:Users|home|etc|var|opt|usr)/)[^\s`'\"<>|),;，。；）]{2,200}|#L\d+(?:-L?\d+)?)"
+)
+_TRANSLATE_CJK_RE = re.compile(r"[\u4e00-\u9fff]")
+
+
+def _resolve_translate_target(sample_text: str, raw_target: str) -> str:
+    t_norm = str(raw_target or "").strip().lower()
+    if t_norm in ("zh", "zh-cn", "zh_cn", "zh-hans"):
+        cjk = len(_TRANSLATE_CJK_RE.findall(sample_text))
+        non_ws = max(1, len(re.sub(r"\s+", "", sample_text)))
+        if cjk / non_ws >= 0.45:
+            return "en"
+        return "zh-CN"
+    if t_norm in ("en", "en-us", "en-gb"):
+        cjk = len(_TRANSLATE_CJK_RE.findall(sample_text))
+        non_ws = max(1, len(re.sub(r"\s+", "", sample_text)))
+        if cjk / non_ws < 0.08:
+            return "zh-CN"
+        return "en"
+    cjk = len(_TRANSLATE_CJK_RE.findall(sample_text))
+    non_ws = max(1, len(re.sub(r"\s+", "", sample_text)))
+    return "en" if (cjk / non_ws >= 0.35) else "zh-CN"
+
+
+def _protect_code_tokens_for_translate(text: str) -> tuple[str, list[str]]:
+    tokens: list[str] = []
+
+    def _repl(match: re.Match[str]) -> str:
+        idx = len(tokens)
+        tokens.append(match.group(0))
+        return f"[[AGYCODE{idx}]]"
+
+    return _TRANSLATE_PROTECT_RE.sub(_repl, text), tokens
+
+
+def _restore_code_tokens_after_translate(text: str, tokens: list[str]) -> str:
+    if not tokens:
+        return text
+
+    def _repl(match: re.Match[str]) -> str:
+        idx = int(match.group(1))
+        if 0 <= idx < len(tokens):
+            return tokens[idx]
+        return match.group(0)
+
+    return re.sub(r"\[\[\s*AGYCODE\s*(\d+)\s*\]\]", _repl, text, flags=re.IGNORECASE)
+
+
+def _split_translate_chunks(text: str, max_chars: int = _TRANSLATE_CHUNK_CHARS) -> list[str]:
+    if len(text) <= max_chars:
+        return [text]
+    chunks: list[str] = []
+    paras = text.split("\n\n")
+    cur = ""
+    for para in paras:
+        sep = "\n\n" if cur else ""
+        if len(cur) + len(sep) + len(para) <= max_chars:
+            cur = f"{cur}{sep}{para}"
+            continue
+        if cur:
+            chunks.append(cur)
+            cur = ""
+        if len(para) <= max_chars:
+            cur = para
+            continue
+        # Split oversized single paragraph by lines / sentences
+        lines = para.split("\n")
+        for ln in lines:
+            lsep = "\n" if cur else ""
+            if len(cur) + len(lsep) + len(ln) <= max_chars:
+                cur = f"{cur}{lsep}{ln}"
+                continue
+            if cur:
+                chunks.append(cur)
+                cur = ""
+            if len(ln) <= max_chars:
+                cur = ln
+                continue
+            start = 0
+            while start < len(ln):
+                end = min(len(ln), start + max_chars)
+                if end < len(ln):
+                    cut = max(ln.rfind(". ", start, end), ln.rfind(" ", start, end))
+                    if cut > start + max_chars // 2:
+                        end = cut + 1
+                chunks.append(ln[start:end])
+                start = end
+    if cur:
+        chunks.append(cur)
+    return chunks
+
+
+def _google_translate_chunk_sync(chunk: str, target_lang: str, timeout_sec: float = 12.0) -> str:
+    global _TRANSLATE_GTX_COOLDOWN_UNTIL
+    if not chunk.strip():
+        return chunk
+    q_enc = urllib.parse.quote(chunk)
+    tl_enc = urllib.parse.quote(target_lang)
+    hdrs = {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
+        "Accept": "application/json,text/plain,*/*",
+    }
+    errors: list[str] = []
+    now_ts = time.time()
+
+    # 1. Primary A: clients5.google.com (high reliability, Google neural quality, low rate-limit sensitivity)
+    try:
+        url_c5 = f"https://clients5.google.com/translate_a/t?client=dict-chrome-ex&sl=auto&tl={tl_enc}&q={q_enc}"
+        with urllib.request.urlopen(urllib.request.Request(url_c5, method="GET", headers=hdrs), timeout=timeout_sec) as resp:
+            parsed2 = json.loads(resp.read().decode("utf-8", errors="replace"))
+        if isinstance(parsed2, list) and parsed2:
+            if isinstance(parsed2[0], str):
+                out2 = "".join(str(x) for x in parsed2 if isinstance(x, str))
+                if out2.strip():
+                    return out2
+            if isinstance(parsed2[0], list) and parsed2[0] and isinstance(parsed2[0][0], str):
+                out2 = "".join(str(seg[0]) for seg in parsed2 if isinstance(seg, list) and seg and isinstance(seg[0], str))
+                if out2.strip():
+                    return out2
+    except Exception as exc:
+        errors.append(f"clients5:{exc}")
+
+    # 2. Fallback B: translate.googleapis.com (with 5-min cooldown on HTTP 429)
+    if now_ts >= _TRANSLATE_GTX_COOLDOWN_UNTIL:
+        try:
+            url1 = f"https://translate.googleapis.com/translate_a/single?client=gtx&sl=auto&tl={tl_enc}&dt=t&q={q_enc}"
+            with urllib.request.urlopen(urllib.request.Request(url1, method="GET", headers=hdrs), timeout=timeout_sec) as resp:
+                parsed = json.loads(resp.read().decode("utf-8", errors="replace"))
+            if isinstance(parsed, list) and parsed and isinstance(parsed[0], list):
+                parts = [seg[0] for seg in parsed[0] if isinstance(seg, list) and seg and isinstance(seg[0], str)]
+                if parts:
+                    return "".join(parts)
+        except Exception as exc:
+            if "429" in str(exc):
+                _TRANSLATE_GTX_COOLDOWN_UNTIL = time.time() + 300.0
+            errors.append(f"gtx:{exc}")
+
+    # 3. Fallback C: MyMemory public translate (<= 450 chars per slice)
+    try:
+        src_lang = "zh-CN" if target_lang.lower().startswith("en") else "en"
+        mm_chunks = _split_translate_chunks(chunk, 450)
+        mm_parts: list[str] = []
+        for mc in mm_chunks:
+            url3 = (
+                "https://api.mymemory.translated.net/get"
+                f"?q={urllib.parse.quote(mc)}&langpair={urllib.parse.quote(src_lang)}|{tl_enc}"
+            )
+            with urllib.request.urlopen(urllib.request.Request(url3, method="GET", headers=hdrs), timeout=timeout_sec) as resp:
+                parsed3 = json.loads(resp.read().decode("utf-8", errors="replace"))
+            tr_txt = str((parsed3.get("responseData") or {}).get("translatedText") or "").strip()
+            if not tr_txt:
+                raise ValueError("empty mymemory response")
+            mm_parts.append(tr_txt)
+        if mm_parts:
+            return "\n\n".join(mm_parts) if len(mm_parts) > 1 and "\n\n" in chunk else "".join(mm_parts)
+    except Exception as exc:
+        errors.append(f"mymemory:{exc}")
+
+    raise RuntimeError("; ".join(errors) or "translate failed")
+
+
+def _translate_single_text_sync(raw_text: str, target_lang: str) -> tuple[str, bool]:
+    txt = str(raw_text or "")
+    if not txt.strip():
+        return txt, True
+    cache_key = hashlib.sha256(f"{target_lang}\n{txt}".encode("utf-8", errors="replace")).hexdigest()
+    with _TRANSLATE_CACHE_LOCK:
+        hit = _TRANSLATE_CACHE.get(cache_key)
+        if hit is not None:
+            _TRANSLATE_CACHE.move_to_end(cache_key)
+            return hit, True
+
+    protected, tokens = _protect_code_tokens_for_translate(txt)
+    chunks = _split_translate_chunks(protected, _TRANSLATE_CHUNK_CHARS)
+    if len(chunks) <= 1:
+        out_parts = [_google_translate_chunk_sync(chunks[0], target_lang)] if chunks else [""]
+    else:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=min(4, len(chunks))) as pool:
+            out_parts = list(pool.map(lambda c: _google_translate_chunk_sync(c, target_lang), chunks))
+    joined = "\n\n".join(out_parts) if len(out_parts) > 1 and "\n\n" in protected else "".join(out_parts)
+    restored = _restore_code_tokens_after_translate(joined, tokens)
+    with _TRANSLATE_CACHE_LOCK:
+        _TRANSLATE_CACHE[cache_key] = restored
+        _TRANSLATE_CACHE.move_to_end(cache_key)
+        while len(_TRANSLATE_CACHE) > _TRANSLATE_CACHE_MAX:
+            _TRANSLATE_CACHE.popitem(last=False)
+    return restored, False
+
+
+async def handle_translate(request: web.Request) -> web.Response:
+    try:
+        body = await request.json()
+    except Exception:
+        return web.json_response({"ok": False, "error": "invalid json"}, status=400)
+    if not isinstance(body, dict):
+        return web.json_response({"ok": False, "error": "invalid payload"}, status=400)
+
+    raw_texts = body.get("texts")
+    is_batch = isinstance(raw_texts, list)
+    items: list[str] = []
+    if is_batch:
+        if len(raw_texts) > 40:
+            return web.json_response({"ok": False, "error": "单次最多翻译 40 段思考内容"}, status=400)
+        items = [str(x or "") for x in raw_texts]
+    else:
+        single = str(body.get("text") or "")
+        if not single.strip():
+            return web.json_response({"ok": False, "error": "缺少待翻译文本"}, status=400)
+        items = [single]
+
+    total_chars = sum(len(s) for s in items)
+    if total_chars > 45000:
+        return web.json_response({"ok": False, "error": "待翻译内容超过 45000 字符上限"}, status=400)
+
+    sample = "\n".join(s[:1200] for s in items if s.strip())[:4000]
+    target_lang = _resolve_translate_target(sample, str(body.get("target") or "auto"))
+
+    def _run_batch() -> tuple[list[str], bool]:
+        if len(items) <= 1:
+            results = []
+            all_cached = True
+            for item in items:
+                tr, was_cached = _translate_single_text_sync(item, target_lang)
+                results.append(tr)
+                if not was_cached:
+                    all_cached = False
+            return results, all_cached
+        max_w = min(3, len(items))
+        with concurrent.futures.ThreadPoolExecutor(max_workers=max_w) as pool:
+            paired = list(pool.map(lambda s: _translate_single_text_sync(s, target_lang), items))
+        results = [p[0] for p in paired]
+        all_cached = all(p[1] for p in paired)
+        return results, all_cached
+
+    try:
+        translations, all_cached = await asyncio.to_thread(_run_batch)
+    except Exception as exc:
+        # Return HTTP 200 with ok:false so Cloudflare/Tailscale proxies never strip CORS headers on 502
+        return web.json_response({"ok": False, "error": f"翻译服务暂时不可用: {exc}"}, status=200)
+
+    return web.json_response({
+        "ok": True,
+        "target": target_lang,
+        "cached": all_cached,
+        "translated": translations[0] if translations else "",
+        "translations": translations,
+    })
 
 
 def _sanitize_qqbot_config_patch(body: dict[str, Any]) -> tuple[dict[str, Any], str]:
@@ -15060,6 +16836,22 @@ def _parse_offload_int(val: Any, lo: int, hi: int, field_name: str) -> tuple[int
     return iv, ""
 
 
+def _normalize_offload_policy_preset(raw: Any, default: str = "auto_smart") -> str:
+    s = str(raw or "").strip().lower()
+    s = _OFFLOAD_POLICY_PRESET_ALIASES.get(s, s)
+    if s in _OFFLOAD_POLICY_CANONICAL_PRESETS:
+        return s
+    return default
+
+
+def _clean_offload_custom_prompt(raw: str) -> str:
+    txt = raw.replace("\r\n", "\n").replace("\r", "\n")
+    txt = "".join(ch for ch in txt if ch == "\n" or (ord(ch) >= 32 and ord(ch) != 127)).strip()
+    if len(txt) > _OFFLOAD_POLICY_CUSTOM_PROMPT_MAX_CHARS:
+        txt = txt[:_OFFLOAD_POLICY_CUSTOM_PROMPT_MAX_CHARS].rstrip()
+    return txt
+
+
 def _sanitize_offload_config_patch(body: dict[str, Any]) -> tuple[dict[str, Any], str]:
     """Strictly allowlist and type/range-validate POST /api/offload/config payloads (rejects unknown/forbidden keys)."""
     if not isinstance(body, dict):
@@ -15166,15 +16958,15 @@ def _sanitize_offload_config_patch(body: dict[str, Any]) -> tuple[dict[str, Any]
             pr_val = raw_pr.strip().lower()
             if pr_val not in _OFFLOAD_POLICY_PRESETS:
                 return {}, "invalid policy.preset"
-            clean_pol["preset"] = pr_val
+            clean_pol["preset"] = _OFFLOAD_POLICY_PRESET_ALIASES.get(pr_val, pr_val)
         if "commander_model" in raw_pol:
             raw_cm = raw_pol.get("commander_model")
             if not isinstance(raw_cm, str) or "\r" in raw_cm or "\n" in raw_cm:
                 return {}, "invalid policy.commander_model"
             cm_val = raw_cm.strip()
-            if not cm_val or len(cm_val) > 64 or not _OFFLOAD_MODEL_NAME_RE.match(cm_val):
+            if cm_val and (len(cm_val) > 64 or not _OFFLOAD_MODEL_NAME_RE.match(cm_val)):
                 return {}, "invalid policy.commander_model"
-            clean_pol["commander_model"] = cm_val
+            clean_pol["commander_model"] = cm_val or "auto"
         if "executor_mode" in raw_pol:
             raw_em = raw_pol.get("executor_mode")
             if not isinstance(raw_em, str):
@@ -15220,6 +17012,20 @@ def _sanitize_offload_config_patch(body: dict[str, Any]) -> tuple[dict[str, Any]
             if not isinstance(raw_pol["direct_to_disk_default"], bool):
                 return {}, "invalid policy.direct_to_disk_default"
             clean_pol["direct_to_disk_default"] = raw_pol["direct_to_disk_default"]
+        if "custom_prompt" in raw_pol:
+            raw_cp = raw_pol.get("custom_prompt")
+            if not isinstance(raw_cp, str):
+                return {}, "invalid policy.custom_prompt"
+            clean_pol["custom_prompt"] = _clean_offload_custom_prompt(raw_cp)
+        if "task_cooldown_s" in raw_pol:
+            iv, err = _parse_offload_int(raw_pol.get("task_cooldown_s"), 0, 60, "policy.task_cooldown_s")
+            if err:
+                return {}, err
+            clean_pol["task_cooldown_s"] = iv
+        if "visible_browser" in raw_pol:
+            if not isinstance(raw_pol["visible_browser"], bool):
+                return {}, "invalid policy.visible_browser"
+            clean_pol["visible_browser"] = raw_pol["visible_browser"]
         if not clean_pol:
             return {}, "invalid policy"
         clean["policy"] = clean_pol
@@ -15245,6 +17051,17 @@ def _project_offload_policy(raw: Any) -> dict[str, Any]:
     if not isinstance(raw, dict):
         return {}
     out = {k: raw[k] for k in _OFFLOAD_POLICY_STATUS_KEYS if k in raw}
+    if out:
+        out["preset"] = _normalize_offload_policy_preset(out.get("preset"), default="auto_smart")
+        raw_cp = out.get("custom_prompt")
+        out["custom_prompt"] = _clean_offload_custom_prompt(raw_cp) if isinstance(raw_cp, str) else ""
+        raw_cd = out.get("task_cooldown_s", _OFFLOAD_POLICY_DEFAULT_COOLDOWN_S)
+        try:
+            cd_val = int(raw_cd) if not isinstance(raw_cd, bool) else _OFFLOAD_POLICY_DEFAULT_COOLDOWN_S
+        except (TypeError, ValueError):
+            cd_val = _OFFLOAD_POLICY_DEFAULT_COOLDOWN_S
+        out["task_cooldown_s"] = max(0, min(60, cd_val))
+        out["visible_browser"] = bool(out.get("visible_browser", False))
     if "executor_model" in out:
         out["executor_model"] = _normalize_offload_model_name(
             out.get("executor_model"),
@@ -16155,17 +17972,298 @@ def _calc_deepseek_cost_cny(model_id: str, in_t: int, ca_t: int, out_t: int, ts:
     return (max(0, in_t) * miss_p + max(0, ca_t) * hit_p + max(0, out_t) * out_p) / 1_000_000.0
 
 
-def _calc_step_cost_and_quota(model_id: str, in_t: int, ca_t: int, out_t: int, ts: float = 0.0) -> tuple[float, float]:
+_STV_QUOTA_DB_PATH = pathlib.Path.home() / ".gemini" / "antigravity" / "scratch" / "simple-token-view" / "quota.db"
+_STV_RATES_CACHE_LOCK = threading.Lock()
+_STV_RATES_CACHE: dict[str, Any] = {"ts": 0.0, "mtime": 0.0, "data": None}
+_STV_DEFAULT_RATES = {
+    "tier_key": "ultra",
+    "tier_short": "Ultra",
+    "gemini": {"pw_per_usd": 0.63, "p5_per_usd": 0.63 * 2.84, "ratio": 2.84},
+    "3p": {"pw_per_usd": 3.45, "p5_per_usd": 3.45 * 2.0, "ratio": 2.0},
+}
+_SUMMARY_TITLES_CACHE_LOCK = threading.Lock()
+_SUMMARY_TITLES_CACHE: dict[str, Any] = {"d_mt": 0.0, "c_mt": 0.0, "map": {}}
+_USAGE_SUBAGENT_SENDER_RE = re.compile(
+    r"sender=([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})",
+    re.I,
+)
+_USAGE_NOISE_MARKERS = (
+    "纯云端只读联网检索子引擎",
+    "会话运行环境约束",
+    "Security audit test:",
+    "Use search_web ONCE",
+    "Run `echo hi`",
+)
+
+
+def _get_stv_quota_rates() -> dict[str, Any]:
+    """Read-only 5s-cached calibrated Ultra/Pro/Starter quota multipliers from local AI Usage (quota.db)."""
+    now = time.time()
+    with _STV_RATES_CACHE_LOCK:
+        cached = _STV_RATES_CACHE.get("data")
+        if isinstance(cached, dict) and (now - float(_STV_RATES_CACHE.get("ts") or 0.0)) < 5.0:
+            return cached
+    out = {
+        "tier_key": _STV_DEFAULT_RATES["tier_key"],
+        "tier_short": _STV_DEFAULT_RATES["tier_short"],
+        "gemini": dict(_STV_DEFAULT_RATES["gemini"]),
+        "3p": dict(_STV_DEFAULT_RATES["3p"]),
+        "calibrated": False,
+    }
+    try:
+        if _STV_QUOTA_DB_PATH.is_file():
+            con = sqlite3.connect(f"file:{_STV_QUOTA_DB_PATH.as_posix()}?mode=ro", uri=True, timeout=1.5)
+            rows = dict(
+                con.execute(
+                    "select k, v from meta where k in ('current_account', 'rates_by_tier', 'rates_by_account')"
+                ).fetchall()
+            )
+            con.close()
+            cur_acc = json.loads(rows.get("current_account") or "{}") if rows.get("current_account") else {}
+            r_tier = json.loads(rows.get("rates_by_tier") or "{}") if rows.get("rates_by_tier") else {}
+            r_acc = json.loads(rows.get("rates_by_account") or "{}") if rows.get("rates_by_account") else {}
+            tk = str(cur_acc.get("tier_key") or "ultra").strip().lower() or "ultra"
+            ts_lbl = str(cur_acc.get("tier_short") or ("Ultra" if tk == "ultra" else "Pro" if tk == "pro" else "Starter")).strip()
+            em = str(cur_acc.get("email") or "").strip()
+            out["tier_key"] = tk
+            out["tier_short"] = ts_lbl
+            for grp in ("gemini", "3p"):
+                src = (r_acc.get(em) or {}).get(grp) if (em and isinstance(r_acc, dict)) else None
+                if not isinstance(src, dict) or not src.get("pw_per_usd"):
+                    src = (r_tier.get(tk) or {}).get(grp) if isinstance(r_tier, dict) else None
+                if isinstance(src, dict) and src.get("pw_per_usd"):
+                    pw = float(src["pw_per_usd"])
+                    rat = float(src.get("ratio") or (2.84 if grp == "gemini" else 2.0))
+                    p5 = float(src.get("p5_per_usd") or (pw * rat))
+                    out[grp] = {"pw_per_usd": pw, "p5_per_usd": p5, "ratio": rat}
+                    out["calibrated"] = True
+    except Exception:
+        pass
+    with _STV_RATES_CACHE_LOCK:
+        _STV_RATES_CACHE["ts"] = now
+        _STV_RATES_CACHE["data"] = out
+    return out
+
+
+def _estimate_aligned_agy_usd(model_id: str, in_t: int, ca_t: int, out_t: int) -> float:
+    """Official-parity USD cost basis matching AI Usage (simple-token-view/quota.py `_estimate_cost`)."""
+    m = str(model_id or "").strip().lower()
+    if "claude-sonnet" in m:
+        return (in_t * 3.0 + out_t * 15.0 + ca_t * 0.30) / 1_000_000.0
+    if "claude" in m or "opus" in m:
+        return (in_t * 5.0 + out_t * 25.0 + ca_t * 0.50) / 1_000_000.0
+    if "gemini-4" in m or "orchestrator" in m:
+        return (in_t * 1.25 + out_t * 10.0 + ca_t * 0.3125) / 1_000_000.0
+    if "gemini" in m:
+        return (in_t * 0.15 + out_t * 0.60 + ca_t * 0.0375) / 1_000_000.0
+    return (in_t * 0.50 + out_t * 1.50 + ca_t * 0.05) / 1_000_000.0
+
+
+def _agy_quota_group_for_model(model_id: str) -> str:
+    m = str(model_id or "").strip().lower()
+    if "claude" in m or "opus" in m or "sonnet" in m or "gpt" in m:
+        return "3p"
+    return "gemini"
+
+
+def _calc_aligned_step_metrics(
+    model_id: str, in_t: int, ca_t: int, out_t: int, ts: float = 0.0
+) -> tuple[float, float, float, float]:
+    """Return `(cost_usd, quota_5h_pct, quota_week_pct, cost_cny)` aligned 1:1 with AI Usage."""
     if _is_deepseek_model(model_id):
         cost_cny = _calc_deepseek_cost_cny(model_id, in_t, ca_t, out_t, ts=ts)
-        return (cost_cny / _USD_TO_CNY), 0.0
-    in_p, out_p, q_per_10k = _lookup_agy_pricing(model_id)
-    # Prompt cache reads billed at 10% of base input token rate
-    cost_usd = (in_t * in_p + ca_t * (in_p * 0.10) + out_t * out_p) / 1_000_000.0
-    # Quota weight uses net (uncached input + output) + 5% weight for cached context
-    eff_toks = in_t + out_t + (ca_t * 0.05)
-    quota_pct = (eff_toks / 10_000.0) * q_per_10k
-    return cost_usd, quota_pct
+        return (cost_cny / _USD_TO_CNY), 0.0, 0.0, cost_cny
+    cost_usd = _estimate_aligned_agy_usd(model_id, in_t, ca_t, out_t)
+    rates = _get_stv_quota_rates()
+    grp = _agy_quota_group_for_model(model_id)
+    r_obj = rates.get(grp) or _STV_DEFAULT_RATES[grp]
+    qw = cost_usd * float(r_obj.get("pw_per_usd") or 0.63)
+    q5 = cost_usd * float(r_obj.get("p5_per_usd") or (qw * float(r_obj.get("ratio") or 2.84)))
+    return cost_usd, q5, qw, (cost_usd * _USD_TO_CNY)
+
+
+def _calc_step_cost_and_quota(model_id: str, in_t: int, ca_t: int, out_t: int, ts: float = 0.0) -> tuple[float, float]:
+    cost_usd, q5, _, _ = _calc_aligned_step_metrics(model_id, in_t, ca_t, out_t, ts=ts)
+    return cost_usd, q5
+
+
+def _load_all_summary_titles() -> dict[str, str]:
+    """Read-only mtime-cached official conversation titles from both Desktop and CLI `conversation_summaries.db`."""
+    d_db = DESKTOP_BRAIN.parent / "conversation_summaries.db"
+    c_db = CLI_BRAIN.parent / "conversation_summaries.db"
+
+    def _mt(p: pathlib.Path) -> float:
+        if not p.is_file():
+            return 0.0
+        try:
+            wal = p.with_name(p.name + "-wal")
+            return max(p.stat().st_mtime, wal.stat().st_mtime if wal.is_file() else 0.0)
+        except OSError:
+            return 0.0
+
+    d_mt = _mt(d_db)
+    c_mt = _mt(c_db)
+    with _SUMMARY_TITLES_CACHE_LOCK:
+        if d_mt == _SUMMARY_TITLES_CACHE["d_mt"] and c_mt == _SUMMARY_TITLES_CACHE["c_mt"] and _SUMMARY_TITLES_CACHE["map"]:
+            return _SUMMARY_TITLES_CACHE["map"]
+
+    tmap: dict[str, str] = {}
+    for db_p, overwrite in ((d_db, True), (c_db, False)):
+        if not db_p.is_file():
+            continue
+        try:
+            con = sqlite3.connect(f"file:{db_p.as_posix()}?mode=ro", uri=True, timeout=1.5)
+            rows = con.execute("SELECT conversation_id, title, preview FROM conversation_summaries").fetchall()
+            con.close()
+            for r_cid, r_title, r_prev in rows:
+                cs = str(r_cid or "").strip()
+                if not cs or (not overwrite and cs in tmap):
+                    continue
+                ct = str(r_title or "").strip()
+                if not ct and r_prev:
+                    cleaned = _clean_user_text(str(r_prev), strip_att_note=True)
+                    cleaned = re.sub(r"^/swarm\s+", "", cleaned.strip(), flags=re.I).strip()
+                    for ln in cleaned.splitlines():
+                        ln = re.sub(r"^[#*\->\s`]+", "", ln.strip()).strip()
+                        if ln and not ln.startswith(("<", "【")):
+                            ct = ln[:48]
+                            break
+                if ct:
+                    tmap[cs] = ct[:64]
+        except Exception:
+            pass
+    with _SUMMARY_TITLES_CACHE_LOCK:
+        _SUMMARY_TITLES_CACHE["d_mt"] = d_mt
+        _SUMMARY_TITLES_CACHE["c_mt"] = c_mt
+        _SUMMARY_TITLES_CACHE["map"] = tmap
+    return tmap
+
+
+def _lookup_stv_session_turns(cand_cids: list[str]) -> list[dict[str, Any]]:
+    """Read-only lookup of calibrated per-turn quota rows from AI Usage `quota.db` (zero personal emails)."""
+    clean_cids = [str(x).strip() for x in cand_cids if str(x or "").strip()]
+    if not clean_cids or not _STV_QUOTA_DB_PATH.is_file():
+        return []
+    try:
+        con = sqlite3.connect(f"file:{_STV_QUOTA_DB_PATH.as_posix()}?mode=ro", uri=True, timeout=1.5)
+        cols = {r[1] for r in con.execute("pragma table_info(turns)").fetchall()}
+        has_sub = "subagent_tokens" in cols and "subagent_steps" in cols
+        sub_sql = "subagent_tokens, subagent_steps" if has_sub else "0, 0"
+        out: list[dict[str, Any]] = []
+        for sid in clean_cids:
+            rows = con.execute(
+                f"select turn, tokens, p5, pw, first_ts, last_ts, steps, input, output, cache, cost, tier, {sub_sql} "
+                "from turns where client='antigravity' and sid=? order by turn asc",
+                (sid,),
+            ).fetchall()
+            if rows:
+                for r in rows:
+                    raw_tier = str(r[11] or "")
+                    tl = "Ultra" if "ultra" in raw_tier.lower() else ("Pro" if "pro" in raw_tier.lower() else ("Starter" if "starter" in raw_tier.lower() else "Ultra"))
+                    out.append({
+                        "turn": int(r[0] or 0),
+                        "tokens": int(r[1] or 0),
+                        "p5": float(r[2] or 0.0),
+                        "pw": float(r[3] or 0.0),
+                        "first_ts": float(r[4] or 0.0),
+                        "last_ts": float(r[5] or 0.0),
+                        "steps": int(r[6] or 0),
+                        "input": int(r[7] or 0),
+                        "output": int(r[8] or 0),
+                        "cache": int(r[9] or 0),
+                        "cost": float(r[10] or 0.0),
+                        "tier": tl,
+                        "subagent_tokens": int(r[12] or 0),
+                        "subagent_steps": int(r[13] or 0),
+                    })
+                break
+        con.close()
+        return out
+    except Exception:
+        return []
+
+
+def _enrich_messages_with_calibrated_turn_usage(
+    messages: list[dict[str, Any]],
+    cand_cids: list[str],
+) -> list[dict[str, Any]]:
+    """Align each assistant turn's `usage` with AI Usage's calibrated `quota.db` rows without mutating cached dicts."""
+    if not messages:
+        return messages
+    stv_turns = _lookup_stv_session_turns(cand_cids)
+    if not stv_turns:
+        return messages
+
+    # Group assistant message indices belonging to each user turn
+    out_msgs = [dict(m) for m in messages]
+    turn_groups: list[tuple[float, float, list[int]]] = []
+    cur_u_ts = 0.0
+    cur_asst_idxs: list[int] = []
+    for idx, m in enumerate(out_msgs):
+        role = m.get("role")
+        m_ts = _parse_iso_ts(str(m.get("time") or m.get("started_at") or ""))
+        if role == "user":
+            if cur_asst_idxs:
+                turn_groups.append((cur_u_ts, m_ts, cur_asst_idxs))
+                cur_asst_idxs = []
+            cur_u_ts = m_ts
+        elif role == "assistant":
+            cur_asst_idxs.append(idx)
+    if cur_asst_idxs:
+        turn_groups.append((cur_u_ts, float("inf"), cur_asst_idxs))
+
+    if not turn_groups:
+        return out_msgs
+
+    used_stv: set[int] = set()
+    for u_ts, next_u_ts, a_idxs in turn_groups:
+        asst_with_usage = [i for i in a_idxs if isinstance(out_msgs[i].get("usage"), dict) and not out_msgs[i]["usage"].get("is_deepseek")]
+        if not asst_with_usage:
+            continue
+        # Match closest unused stv_turn within [u_ts - 20s, next_u_ts + 5s]
+        first_a_ts = _parse_iso_ts(str(out_msgs[asst_with_usage[0]].get("started_at") or out_msgs[asst_with_usage[0]].get("time") or ""))
+        ref_ts = u_ts if u_ts > 0.0 else first_a_ts
+        best_j = -1
+        best_diff = 1e18
+        for j, st in enumerate(stv_turns):
+            if j in used_stv:
+                continue
+            st_ft = float(st.get("first_ts") or st.get("last_ts") or 0.0)
+            if ref_ts > 0.0 and st_ft > 0.0:
+                if st_ft < ref_ts - 30.0 or (next_u_ts < 1e15 and st_ft > next_u_ts + 15.0):
+                    continue
+                diff = abs(st_ft - ref_ts)
+                if diff < best_diff:
+                    best_diff = diff
+                    best_j = j
+        if best_j < 0:
+            continue
+        used_stv.add(best_j)
+        st = stv_turns[best_j]
+        st_p5 = float(st.get("p5") or 0.0)
+        st_pw = float(st.get("pw") or 0.0)
+        st_tier = str(st.get("tier") or "Ultra")
+        st_sub_tok = int(st.get("subagent_tokens") or 0)
+        st_sub_stp = int(st.get("subagent_steps") or 0)
+
+        seg_toks = [max(1, int(out_msgs[i]["usage"].get("total_tokens") or 0)) for i in asst_with_usage]
+        sum_seg_tok = sum(seg_toks) or 1
+        # Place subagent rollup on the final (or largest) assistant segment of the turn
+        sub_owner_pos = len(asst_with_usage) - 1
+        for k_pos, msg_i in enumerate(asst_with_usage):
+            u_copy = dict(out_msgs[msg_i]["usage"])
+            frac = seg_toks[k_pos] / sum_seg_tok
+            u_copy["quota_5h_pct"] = round(st_p5 * frac, 3)
+            u_copy["quota_week_pct"] = round(st_pw * frac, 3)
+            u_copy["tier"] = st_tier
+            u_copy["calibrated"] = True
+            if k_pos == sub_owner_pos and st_sub_tok > 0:
+                u_copy["subagent_tokens"] = st_sub_tok
+                u_copy["subagent_steps"] = st_sub_stp
+                u_copy["total_with_subagents"] = int(u_copy.get("total_tokens") or 0) + st_sub_tok
+            out_msgs[msg_i]["usage"] = u_copy
+
+    return out_msgs
 
 
 def _classify_usage_pool(model_id: str) -> tuple[str, str]:
@@ -17495,23 +19593,30 @@ def _build_cached_swarm_http_response(
     return 200, body_bytes, out_headers
 
 
-def _parse_transcript_usage_file(tf: pathlib.Path) -> tuple[list[tuple[float, str, int, int, int]], int]:
-    """Read-only mtime-cached extraction of (ts, model, input_tok, cache_tok, output_tok) + explicit user turns."""
+def _parse_transcript_usage_file_with_meta(
+    tf: pathlib.Path,
+) -> tuple[list[tuple[float, str, int, int, int]], int, dict[str, Any]]:
+    """Read-only mtime-cached extraction of (ts, model, in, cache, out), turns, and lightweight origin/subagent meta."""
+    empty_meta: dict[str, Any] = {"parent_sid": "", "is_subagent": False, "first_user": "", "is_noise": False}
     try:
         st = tf.stat()
     except OSError:
-        return ([], 0)
+        return ([], 0, empty_meta)
     if st.st_size <= 0:
-        return ([], 0)
+        return ([], 0, empty_meta)
     key = tf.as_posix()
     with _USAGE_CACHE_LOCK:
         cached = _USAGE_FILE_CACHE.get(key)
         if cached is not None and cached[0] == st.st_mtime_ns and cached[1] == st.st_size:
             _USAGE_FILE_CACHE.move_to_end(key)
-            return (cached[2], cached[3])
+            return (cached[2], cached[3], cached[4])
 
     records: list[tuple[float, str, int, int, int]] = []
     turns = 0
+    parent_sid = ""
+    first_user = ""
+    is_noise = False
+    self_cid = tf.parent.parent.parent.name if tf.parent and tf.parent.parent and tf.parent.parent.parent else ""
     try:
         with tf.open("r", encoding="utf-8", errors="ignore") as fh:
             for ln in fh:
@@ -17534,15 +19639,47 @@ def _parse_transcript_usage_file(tf: pathlib.Path) -> tuple[list[tuple[float, st
                     records.append((ts, mod, max(0, in_t), max(0, ca_t), max(0, out_t)))
                 elif '"USER_INPUT"' in ln and '"USER_EXPLICIT"' in ln:
                     turns += 1
+                    if not first_user and not is_noise:
+                        try:
+                            uobj = json.loads(ln)
+                            u_raw = str(uobj.get("content") or "")
+                            if any(mk in u_raw for mk in _USAGE_NOISE_MARKERS):
+                                is_noise = True
+                            else:
+                                u_cln = _clean_user_text(u_raw, strip_att_note=True)
+                                u_cln = re.sub(r"^/swarm\s+", "", u_cln.strip(), flags=re.I).strip()
+                                for ul in u_cln.splitlines():
+                                    ul = re.sub(r"^[#*\->\s`]+", "", ul.strip()).strip()
+                                    if ul and not ul.startswith(("【", "<")):
+                                        first_user = ul[:48]
+                                        break
+                        except Exception:
+                            pass
+                elif turns == 0 and not parent_sid and '"SYSTEM_MESSAGE"' in ln and "sender=" in ln:
+                    ms = _USAGE_SUBAGENT_SENDER_RE.search(ln)
+                    if ms and ms.group(1).lower() != self_cid.lower():
+                        parent_sid = ms.group(1)
     except OSError:
-        return ([], 0)
+        return ([], 0, empty_meta)
 
+    meta: dict[str, Any] = {
+        "parent_sid": parent_sid,
+        "is_subagent": bool(turns == 0 and parent_sid),
+        "first_user": first_user,
+        "is_noise": is_noise,
+    }
     with _USAGE_CACHE_LOCK:
-        _USAGE_FILE_CACHE[key] = (st.st_mtime_ns, st.st_size, records, turns)
+        _USAGE_FILE_CACHE[key] = (st.st_mtime_ns, st.st_size, records, turns, meta)
         _USAGE_FILE_CACHE.move_to_end(key)
         while len(_USAGE_FILE_CACHE) > _USAGE_CACHE_MAX:
             _USAGE_FILE_CACHE.popitem(last=False)
-    return (records, turns)
+    return (records, turns, meta)
+
+
+def _parse_transcript_usage_file(tf: pathlib.Path) -> tuple[list[tuple[float, str, int, int, int]], int]:
+    """Read-only mtime-cached extraction of (ts, model, input_tok, cache_tok, output_tok) + explicit user turns."""
+    recs, turns, _ = _parse_transcript_usage_file_with_meta(tf)
+    return (recs, turns)
 
 
 def _aggregate_usage_bucket(
@@ -17557,12 +19694,15 @@ def _aggregate_usage_bucket(
     total_cache = 0
     total_out = 0
     total_cost_usd = 0.0
-    total_quota_pct = 0.0
+    total_cost_cny = 0.0
+    total_quota_5h = 0.0
+    total_quota_wk = 0.0
     steps = 0
     oldest_ts = 0.0
     pools_acc: dict[str, dict[str, Any]] = {}
     models_acc: dict[str, dict[str, Any]] = {}
     daily_acc: dict[str, dict[str, Any]] = {}
+    rates_info = _get_stv_quota_rates()
 
     for ts, mod, in_t, ca_t, out_t in records:
         if not _is_antigravity_usage_model(mod):
@@ -17573,9 +19713,11 @@ def _aggregate_usage_bucket(
         total_cache += ca_t
         total_out += out_t
         tot = in_t + ca_t + out_t
-        step_usd, step_qpct = _calc_step_cost_and_quota(mod, in_t, ca_t, out_t, ts=ts)
+        step_usd, step_q5, step_qw, step_cny = _calc_aligned_step_metrics(mod, in_t, ca_t, out_t, ts=ts)
         total_cost_usd += step_usd
-        total_quota_pct += step_qpct
+        total_cost_cny += step_cny
+        total_quota_5h += step_q5
+        total_quota_wk += step_qw
         if ts > 0.0 and (oldest_ts == 0.0 or ts < oldest_ts):
             oldest_ts = ts
 
@@ -17585,7 +19727,7 @@ def _aggregate_usage_bucket(
             pa = {
                 "id": pid, "label": plabel, "steps": 0,
                 "input_tokens": 0, "cache_read_tokens": 0, "output_tokens": 0, "total_tokens": 0,
-                "cost_usd": 0.0, "quota_used_est_pct": 0.0,
+                "cost_usd": 0.0, "cost_cny": 0.0, "quota_used_est_pct": 0.0, "quota_week_pct": 0.0,
             }
             pools_acc[pid] = pa
         pa["steps"] += 1
@@ -17594,14 +19736,16 @@ def _aggregate_usage_bucket(
         pa["output_tokens"] += out_t
         pa["total_tokens"] += tot
         pa["cost_usd"] += step_usd
-        pa["quota_used_est_pct"] += step_qpct
+        pa["cost_cny"] += step_cny
+        pa["quota_used_est_pct"] += step_q5
+        pa["quota_week_pct"] += step_qw
 
         ma = models_acc.get(mod)
         if ma is None:
             ma = {
                 "model": mod, "steps": 0,
                 "input_tokens": 0, "cache_read_tokens": 0, "output_tokens": 0, "total_tokens": 0,
-                "cost_usd": 0.0, "quota_used_est_pct": 0.0,
+                "cost_usd": 0.0, "cost_cny": 0.0, "quota_used_est_pct": 0.0, "quota_week_pct": 0.0,
             }
             models_acc[mod] = ma
         ma["steps"] += 1
@@ -17610,7 +19754,9 @@ def _aggregate_usage_bucket(
         ma["output_tokens"] += out_t
         ma["total_tokens"] += tot
         ma["cost_usd"] += step_usd
-        ma["quota_used_est_pct"] += step_qpct
+        ma["cost_cny"] += step_cny
+        ma["quota_used_est_pct"] += step_q5
+        ma["quota_week_pct"] += step_qw
 
         if daily_days > 0 and ts > 0.0:
             day_key = datetime.fromtimestamp(ts).strftime("%m-%d")
@@ -17622,7 +19768,7 @@ def _aggregate_usage_bucket(
             da["total_tokens"] += tot
             da["input_tokens"] += in_t
             da["output_tokens"] += out_t
-            da["cost_cny"] += step_usd * _USD_TO_CNY
+            da["cost_cny"] += step_cny
 
     total_all = total_in + total_cache + total_out
     prompt_total = total_in + total_cache
@@ -17634,14 +19780,18 @@ def _aggregate_usage_bucket(
         p_item["cache_hit_pct"] = round((p_item["cache_read_tokens"] * 100.0 / p_in_ca), 1) if p_in_ca > 0 else 0.0
         p_item["share_pct"] = round((p_item["total_tokens"] * 100.0 / total_all), 1) if total_all > 0 else 0.0
         p_item["cost_usd"] = round(p_item["cost_usd"], 4)
-        p_item["cost_cny"] = round(p_item["cost_usd"] * _USD_TO_CNY, 2)
+        p_item["cost_cny"] = round(p_item["cost_cny"], 2)
         p_item["quota_used_est_pct"] = round(p_item["quota_used_est_pct"], 2)
+        p_item["quota_5h_pct"] = p_item["quota_used_est_pct"]
+        p_item["quota_week_pct"] = round(p_item["quota_week_pct"], 2)
 
     models_list = sorted(models_acc.values(), key=lambda x: x["total_tokens"], reverse=True)[:12]
     for m_item in models_list:
         m_item["cost_usd"] = round(m_item["cost_usd"], 4)
-        m_item["cost_cny"] = round(m_item["cost_usd"] * _USD_TO_CNY, 2)
+        m_item["cost_cny"] = round(m_item["cost_cny"], 2)
         m_item["quota_used_est_pct"] = round(m_item["quota_used_est_pct"], 2)
+        m_item["quota_5h_pct"] = m_item["quota_used_est_pct"]
+        m_item["quota_week_pct"] = round(m_item["quota_week_pct"], 2)
 
     out_dict: dict[str, Any] = {
         "steps": steps,
@@ -17652,8 +19802,11 @@ def _aggregate_usage_bucket(
         "total_tokens": total_all,
         "cache_hit_pct": cache_hit_pct,
         "cost_usd": round(total_cost_usd, 4),
-        "cost_cny": round(total_cost_usd * _USD_TO_CNY, 2),
-        "quota_used_est_pct": round(total_quota_pct, 2),
+        "cost_cny": round(total_cost_cny, 2),
+        "quota_used_est_pct": round(total_quota_5h, 2),
+        "quota_5h_pct": round(total_quota_5h, 2),
+        "quota_week_pct": round(total_quota_wk, 2),
+        "quota_tier": str(rates_info.get("tier_short") or "Ultra"),
         "pools": pools_list,
         "models": models_list,
     }
@@ -17853,6 +20006,36 @@ def _fetch_optional_external_quota() -> dict[str, Any] | None:
     }
 
 
+def _load_stv_window_session_quotas(cutoffs: dict[str, float]) -> dict[str, dict[str, tuple[float, float, int]]]:
+    """Read-only per-window `(p5, pw, turns)` lookup from AI Usage `quota.db` so per-window conversation quota aligns 1:1."""
+    out: dict[str, dict[str, tuple[float, float, int]]] = {wk: {} for wk in cutoffs}
+    if not _STV_QUOTA_DB_PATH.is_file():
+        return out
+    try:
+        con = sqlite3.connect(f"file:{_STV_QUOTA_DB_PATH.as_posix()}?mode=ro", uri=True, timeout=1.5)
+        rows = con.execute(
+            "select sid, p5, pw, coalesce(last_ts, first_ts, 0) from turns where client='antigravity'"
+        ).fetchall()
+        con.close()
+        for sid, p5, pw, ts_val in rows:
+            s_id = str(sid or "").strip()
+            if not s_id:
+                continue
+            ts_f = float(ts_val or 0.0)
+            p5_f = float(p5 or 0.0)
+            pw_f = float(pw or 0.0)
+            for wk, c_ts in cutoffs.items():
+                if c_ts <= 0.0 or ts_f >= c_ts:
+                    prev = out[wk].get(s_id)
+                    if prev is None:
+                        out[wk][s_id] = (p5_f, pw_f, 1)
+                    else:
+                        out[wk][s_id] = (prev[0] + p5_f, prev[1] + pw_f, prev[2] + 1)
+    except Exception:
+        pass
+    return out
+
+
 def _compute_global_usage_buckets(now: float) -> dict[str, Any]:
     local_now = datetime.now()
     today_midnight = local_now.replace(hour=0, minute=0, second=0, microsecond=0).timestamp()
@@ -17861,18 +20044,28 @@ def _compute_global_usage_buckets(now: float) -> dict[str, Any]:
     cut_24h = now - 86400.0
     cut_5h = now - 5.0 * 3600.0
 
-    rec_5h: list[tuple[float, str, int, int, int]] = []
-    rec_today: list[tuple[float, str, int, int, int]] = []
-    rec_24h: list[tuple[float, str, int, int, int]] = []
-    rec_3d: list[tuple[float, str, int, int, int]] = []
-    rec_7d: list[tuple[float, str, int, int, int]] = []
-    rec_all: list[tuple[float, str, int, int, int]] = []
-    daily_map: dict[str, dict[str, Any]] = {}
-    daily_conv_sets: dict[str, set[str]] = {}
-    scanned_convs = 0
+    cfg = load_or_create_config()
+    aliases_raw = cfg.get("desktop_to_cli_alias") or {}
+    cli_to_desk: dict[str, str] = {}
+    desk_to_cli: dict[str, str] = {}
+    for dk, cv in aliases_raw.items():
+        ds = str(dk or "").strip()
+        cs = str(cv or "").strip()
+        if ds and cs:
+            desk_to_cli[ds] = cs
+            cli_to_desk[cs] = ds
+    mobile_own = get_mobile_own_cids()
+    qq_dm = get_qq_dm_cids()
+    known_cli_user = mobile_own | set(cli_to_desk.keys()) | qq_dm
+    summary_titles = _load_all_summary_titles()
+
+    # Pass 1: collect all Desktop & CLI transcripts (using fast mtime cache)
+    # raw_entries[cid_key] = (cid, root_tag, recs, turns, meta)
+    user_convs: dict[str, dict[str, Any]] = {}
+    subagent_entries: dict[str, tuple[str, list[tuple[float, str, int, int, int]]]] = {}
     seen_paths: set[str] = set()
 
-    for root in (DESKTOP_BRAIN, CLI_BRAIN):
+    for root, root_tag in ((DESKTOP_BRAIN, "desktop"), (CLI_BRAIN, "cli")):
         if not root.is_dir():
             continue
         try:
@@ -17891,56 +20084,254 @@ def _compute_global_usage_buckets(now: float) -> dict[str, Any]:
                     if norm_p in seen_paths:
                         continue
                     seen_paths.add(norm_p)
-                    recs, _ = _parse_transcript_usage_file(tf)
+                    recs, turns_cnt, meta = _parse_transcript_usage_file_with_meta(tf)
                     if not recs:
                         continue
-                    conv_has_agy = False
-                    for r in recs:
-                        ts, mod, in_t, ca_t, out_t = r
-                        if not _is_antigravity_usage_model(mod):
+                    cid = e.name
+                    if meta.get("is_subagent") and meta.get("parent_sid"):
+                        subagent_entries[cid] = (str(meta["parent_sid"]), recs)
+                        continue
+                    if root_tag == "cli":
+                        # Exclude tiny background Hermes/QQ one-shot search/bridge calls from conversation list
+                        if cid not in known_cli_user and meta.get("is_noise"):
                             continue
-                        conv_has_agy = True
-                        rec_all.append(r)
-                        if ts >= cut_7d:
-                            rec_7d.append(r)
-                            if ts >= cut_3d:
-                                rec_3d.append(r)
-                            if ts >= cut_24h:
-                                rec_24h.append(r)
-                            if ts >= today_midnight:
-                                rec_today.append(r)
-                            if ts >= cut_5h:
-                                rec_5h.append(r)
-                        if ts > 0.0:
-                            day_iso = datetime.fromtimestamp(ts).strftime("%Y-%m-%d")
-                            d_rec = daily_map.get(day_iso)
-                            if d_rec is None:
-                                d_rec = {
-                                    "date": day_iso,
-                                    "steps": 0,
-                                    "input_tokens": 0,
-                                    "cache_read_tokens": 0,
-                                    "output_tokens": 0,
-                                    "total_tokens": 0,
-                                    "cost_usd": 0.0,
-                                    "cost_cny": 0.0,
-                                    "quota_used_est_pct": 0.0,
-                                }
-                                daily_map[day_iso] = d_rec
-                            step_usd, step_qpct = _calc_step_cost_and_quota(mod, in_t, ca_t, out_t)
-                            d_rec["steps"] += 1
-                            d_rec["input_tokens"] += in_t
-                            d_rec["cache_read_tokens"] += ca_t
-                            d_rec["output_tokens"] += out_t
-                            d_rec["total_tokens"] += in_t + ca_t + out_t
-                            d_rec["cost_usd"] += step_usd
-                            d_rec["cost_cny"] += step_usd * _USD_TO_CNY
-                            d_rec["quota_used_est_pct"] += step_qpct
-                            daily_conv_sets.setdefault(day_iso, set()).add(norm_p)
-                    if conv_has_agy:
-                        scanned_convs += 1
+                        if cid not in known_cli_user and turns_cnt <= 1 and not summary_titles.get(cid):
+                            # Check if tiny non-mobile one-shot CLI utility call
+                            tot_rec_tok = sum(r[2] + r[3] + r[4] for r in recs)
+                            if tot_rec_tok < 80_000:
+                                continue
+                    canon_cid = cli_to_desk.get(cid, cid) if root_tag == "cli" else cid
+                    ent = user_convs.get(canon_cid)
+                    if ent is None:
+                        src_label = "desktop"
+                        if root_tag == "cli":
+                            if cid in cli_to_desk:
+                                src_label = "synced"
+                            elif cid in qq_dm and cid not in mobile_own:
+                                src_label = "qq_dm"
+                            else:
+                                src_label = "mobile"
+                        ent = {
+                            "id": canon_cid,
+                            "cli_sid": cid if (root_tag == "cli" and cid != canon_cid) else desk_to_cli.get(canon_cid, ""),
+                            "source": src_label,
+                            "turns": 0,
+                            "recs": [],
+                            "sub_recs": [],
+                            "first_user": "",
+                        }
+                        user_convs[canon_cid] = ent
+                    else:
+                        if root_tag == "cli" and ent["source"] == "desktop":
+                            ent["source"] = "synced"
+                            ent["cli_sid"] = cid
+                        elif root_tag == "desktop" and ent["source"] in ("mobile", "synced"):
+                            ent["source"] = "synced"
+                    ent["turns"] += turns_cnt
+                    ent["recs"].extend(recs)
+                    if not ent["first_user"] and meta.get("first_user"):
+                        ent["first_user"] = str(meta["first_user"])
         except OSError:
             continue
+
+    # Pass 2: resolve subagent / swarm worker transcripts up to root conversation
+    def _resolve_usage_root(start_parent: str) -> str:
+        cur = str(start_parent or "").strip()
+        visited: set[str] = set()
+        for _ in range(8):
+            if not cur or cur in visited:
+                return ""
+            visited.add(cur)
+            mapped = cli_to_desk.get(cur, cur)
+            if mapped in user_convs:
+                return mapped
+            if cur in user_convs:
+                return cur
+            sub_info = subagent_entries.get(cur) or subagent_entries.get(mapped)
+            if sub_info and sub_info[0]:
+                cur = sub_info[0]
+            else:
+                return ""
+        return ""
+
+    for _sub_cid, (p_sid, s_recs) in subagent_entries.items():
+        root_cid = _resolve_usage_root(p_sid)
+        if root_cid and root_cid in user_convs:
+            user_convs[root_cid]["sub_recs"].extend(s_recs)
+
+    # Pass 3: aggregate windows, daily calendar, and per-window conversation breakdown
+    win_cutoffs: dict[str, float] = {
+        "5h": cut_5h,
+        "today": today_midnight,
+        "24h": cut_24h,
+        "3d": cut_3d,
+        "7d": cut_7d,
+        "all": 0.0,
+    }
+    stv_win_quotas = _load_stv_window_session_quotas(win_cutoffs)
+    rates_info = _get_stv_quota_rates()
+    active_tier = str(rates_info.get("tier_short") or "Ultra")
+
+    win_recs: dict[str, list[tuple[float, str, int, int, int]]] = {wk: [] for wk in win_cutoffs}
+    win_conv_maps: dict[str, dict[str, dict[str, Any]]] = {wk: {} for wk in win_cutoffs}
+    daily_map: dict[str, dict[str, Any]] = {}
+    daily_conv_sets: dict[str, set[str]] = {}
+    scanned_convs = 0
+
+    def _resolve_conv_display_title(cid_val: str, cli_sid_val: str, fallback_u: str) -> str:
+        t_val = summary_titles.get(cid_val) or (summary_titles.get(cli_sid_val) if cli_sid_val else "")
+        if not t_val:
+            t_val = _read_pbtxt_title(cid_val) or (cli_sid_val and _read_pbtxt_title(cli_sid_val)) or ""
+        if not t_val:
+            t_val = fallback_u
+        return (str(t_val or "").strip() or f"对话 {cid_val[:8]}")[:64]
+
+    for canon_cid, ent in user_convs.items():
+        all_conv_recs: list[tuple[tuple[float, str, int, int, int], bool]] = (
+            [(r, False) for r in ent["recs"]] + [(r, True) for r in ent["sub_recs"]]
+        )
+        conv_has_agy = False
+        conv_title = ""
+        for r, is_sub in all_conv_recs:
+            ts, mod, in_t, ca_t, out_t = r
+            if not _is_antigravity_usage_model(mod):
+                continue
+            conv_has_agy = True
+            tot = in_t + ca_t + out_t
+            step_usd, step_q5, step_qw, step_cny = _calc_aligned_step_metrics(mod, in_t, ca_t, out_t, ts=ts)
+            if not conv_title:
+                conv_title = _resolve_conv_display_title(canon_cid, ent.get("cli_sid") or "", ent.get("first_user") or "")
+
+            for wk, c_ts in win_cutoffs.items():
+                if c_ts <= 0.0 or ts >= c_ts:
+                    win_recs[wk].append(r)
+                    cmap = win_conv_maps[wk]
+                    c_acc = cmap.get(canon_cid)
+                    if c_acc is None:
+                        c_acc = {
+                            "id": canon_cid,
+                            "title": conv_title,
+                            "source": ent["source"],
+                            "turns": max(1, int(ent["turns"] or 1)) if wk == "all" else 0,
+                            "steps": 0,
+                            "input_tokens": 0,
+                            "cache_read_tokens": 0,
+                            "output_tokens": 0,
+                            "total_tokens": 0,
+                            "subagent_tokens": 0,
+                            "cost_usd": 0.0,
+                            "cost_cny": 0.0,
+                            "quota_5h_pct": 0.0,
+                            "quota_week_pct": 0.0,
+                            "models_tok": {},
+                            "last_ts": 0.0,
+                            "is_deepseek": False,
+                        }
+                        cmap[canon_cid] = c_acc
+                    c_acc["steps"] += 1
+                    c_acc["input_tokens"] += in_t
+                    c_acc["cache_read_tokens"] += ca_t
+                    c_acc["output_tokens"] += out_t
+                    c_acc["total_tokens"] += tot
+                    if is_sub:
+                        c_acc["subagent_tokens"] += tot
+                    c_acc["cost_usd"] += step_usd
+                    c_acc["cost_cny"] += step_cny
+                    c_acc["quota_5h_pct"] += step_q5
+                    c_acc["quota_week_pct"] += step_qw
+                    c_acc["models_tok"][mod] = c_acc["models_tok"].get(mod, 0) + tot
+                    if ts > c_acc["last_ts"]:
+                        c_acc["last_ts"] = ts
+
+            if ts > 0.0:
+                day_iso = datetime.fromtimestamp(ts).strftime("%Y-%m-%d")
+                d_rec = daily_map.get(day_iso)
+                if d_rec is None:
+                    d_rec = {
+                        "date": day_iso,
+                        "steps": 0,
+                        "input_tokens": 0,
+                        "cache_read_tokens": 0,
+                        "output_tokens": 0,
+                        "total_tokens": 0,
+                        "cost_usd": 0.0,
+                        "cost_cny": 0.0,
+                        "quota_used_est_pct": 0.0,
+                        "quota_week_pct": 0.0,
+                    }
+                    daily_map[day_iso] = d_rec
+                d_rec["steps"] += 1
+                d_rec["input_tokens"] += in_t
+                d_rec["cache_read_tokens"] += ca_t
+                d_rec["output_tokens"] += out_t
+                d_rec["total_tokens"] += tot
+                d_rec["cost_usd"] += step_usd
+                d_rec["cost_cny"] += step_cny
+                d_rec["quota_used_est_pct"] += step_q5
+                d_rec["quota_week_pct"] += step_qw
+                daily_conv_sets.setdefault(day_iso, set()).add(canon_cid)
+        if conv_has_agy:
+            scanned_convs += 1
+
+    def _finalize_window_convs(wk: str) -> list[dict[str, Any]]:
+        cmap = win_conv_maps[wk]
+        stv_map = stv_win_quotas.get(wk) or {}
+        items: list[dict[str, Any]] = []
+        tot_q5_sum = 0.0
+        tot_tok_sum = 0
+        for cid_k, c_acc in cmap.items():
+            stv_hit = stv_map.get(cid_k)
+            if stv_hit is not None and (stv_hit[0] > 0.0 or stv_hit[1] > 0.0):
+                q5_val, qw_val, stv_turns = stv_hit
+                c_acc["quota_5h_pct"] = q5_val
+                c_acc["quota_week_pct"] = qw_val
+                if stv_turns > 0:
+                    c_acc["turns"] = stv_turns
+            elif c_acc["turns"] <= 0:
+                c_acc["turns"] = max(1, int(user_convs.get(cid_k, {}).get("turns") or 1)) if wk == "all" else 1
+            tot_q5_sum += float(c_acc["quota_5h_pct"])
+            tot_tok_sum += int(c_acc["total_tokens"])
+            mtok = c_acc.pop("models_tok", {})
+            top_m = max(mtok, key=mtok.get) if mtok else "unknown"
+            pid, _ = _classify_usage_pool(top_m)
+            p_tot = c_acc["input_tokens"] + c_acc["cache_read_tokens"]
+            c_acc["model"] = top_m
+            c_acc["pool"] = pid
+            c_acc["cache_hit_pct"] = round((c_acc["cache_read_tokens"] * 100.0 / p_tot), 1) if p_tot > 0 else 0.0
+            c_acc["cost_usd"] = round(float(c_acc["cost_usd"]), 4)
+            c_acc["cost_cny"] = round(float(c_acc["cost_cny"]), 2)
+            c_acc["quota_5h_pct"] = round(float(c_acc["quota_5h_pct"]), 2)
+            c_acc["quota_week_pct"] = round(float(c_acc["quota_week_pct"]), 2)
+            c_acc["quota_tier"] = active_tier
+            c_acc["last_at"] = (
+                datetime.fromtimestamp(c_acc["last_ts"], tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+                if c_acc["last_ts"] > 0.0
+                else ""
+            )
+            items.append(c_acc)
+        items.sort(key=lambda x: (x["quota_5h_pct"], x["total_tokens"], x["last_ts"]), reverse=True)
+        for it_c in items:
+            if tot_q5_sum > 0.0:
+                it_c["share_pct"] = round(it_c["quota_5h_pct"] * 100.0 / tot_q5_sum, 1)
+            elif tot_tok_sum > 0:
+                it_c["share_pct"] = round(it_c["total_tokens"] * 100.0 / tot_tok_sum, 1)
+            else:
+                it_c["share_pct"] = 0.0
+        return items[:80]
+
+    def _build_win_bucket(wk: str, *, window_sec: float | None = None, daily_days: int = 0) -> dict[str, Any]:
+        b = _aggregate_usage_bucket(win_recs[wk], window_sec=window_sec, daily_days=daily_days)
+        convs_list = _finalize_window_convs(wk)
+        b["conversations"] = convs_list
+        b["conversations_count"] = len(win_conv_maps[wk])
+        # Align top-level window quota total with calibrated per-conversation sum when present
+        if convs_list:
+            q5_tot = round(sum(float(c.get("quota_5h_pct") or 0.0) for c in convs_list), 2)
+            qw_tot = round(sum(float(c.get("quota_week_pct") or 0.0) for c in convs_list), 2)
+            b["quota_5h_pct"] = q5_tot
+            b["quota_used_est_pct"] = q5_tot
+            b["quota_week_pct"] = qw_tot
+        return b
 
     daily_calendar: list[dict[str, Any]] = []
     for day_iso in sorted(daily_map.keys()):
@@ -17950,10 +20341,11 @@ def _compute_global_usage_buckets(now: float) -> dict[str, Any]:
         d_item["cost_usd"] = round(float(d_item["cost_usd"]), 4)
         d_item["cost_cny"] = round(float(d_item["cost_cny"]), 2)
         d_item["quota_used_est_pct"] = round(float(d_item["quota_used_est_pct"]), 2)
+        d_item["quota_week_pct"] = round(float(d_item["quota_week_pct"]), 2)
         d_item["conversations"] = len(daily_conv_sets.get(day_iso) or ())
         daily_calendar.append(d_item)
 
-    window_all = _aggregate_usage_bucket(rec_all)
+    window_all = _build_win_bucket("all")
     window_all["first_date"] = daily_calendar[0]["date"] if daily_calendar else ""
     window_all["last_date"] = daily_calendar[-1]["date"] if daily_calendar else ""
     window_all["active_days"] = len(daily_calendar)
@@ -17962,11 +20354,11 @@ def _compute_global_usage_buckets(now: float) -> dict[str, Any]:
     return {
         "scanned_conversations": scanned_convs,
         "total_conversations": scanned_convs,
-        "window_5h": _aggregate_usage_bucket(rec_5h, window_sec=5.0 * 3600.0),
-        "window_today": _aggregate_usage_bucket(rec_today, window_sec=86400.0),
-        "window_24h": _aggregate_usage_bucket(rec_24h, window_sec=86400.0),
-        "window_3d": _aggregate_usage_bucket(rec_3d, window_sec=3.0 * 86400.0, daily_days=3),
-        "window_7d": _aggregate_usage_bucket(rec_7d, window_sec=7.0 * 86400.0, daily_days=7),
+        "window_5h": _build_win_bucket("5h", window_sec=5.0 * 3600.0),
+        "window_today": _build_win_bucket("today", window_sec=86400.0),
+        "window_24h": _build_win_bucket("24h", window_sec=86400.0),
+        "window_3d": _build_win_bucket("3d", window_sec=3.0 * 86400.0, daily_days=3),
+        "window_7d": _build_win_bucket("7d", window_sec=7.0 * 86400.0, daily_days=7),
         "window_all": window_all,
         "daily_calendar": daily_calendar,
     }
@@ -18200,6 +20592,23 @@ def compute_usage_summary(current_cid: str = "", force: bool = False) -> dict[st
             conv_turns += t_cnt
         conv_usage = _aggregate_usage_bucket(conv_recs, turns=conv_turns, include_deepseek=True)
         conv_usage["conversation_id"] = current_cid
+        # Reconcile current conversation with calibrated AI Usage totals (includes subagents & exact 5h/weekly %)
+        stv_cands = [current_cid]
+        if src_main == "mobile":
+            pd_c = get_desktop_parent_for_cli(current_cid)
+            if pd_c and pd_c not in stv_cands:
+                stv_cands.insert(0, pd_c)
+        stv_rows = _lookup_stv_session_turns(stv_cands)
+        if stv_rows:
+            conv_usage["quota_5h_pct"] = round(sum(float(r["p5"]) for r in stv_rows), 2)
+            conv_usage["quota_used_est_pct"] = conv_usage["quota_5h_pct"]
+            conv_usage["quota_week_pct"] = round(sum(float(r["pw"]) for r in stv_rows), 2)
+            conv_usage["quota_tier"] = str(stv_rows[-1].get("tier") or conv_usage.get("quota_tier") or "Ultra")
+            sub_tok_sum = sum(int(r.get("subagent_tokens") or 0) for r in stv_rows)
+            if sub_tok_sum > 0:
+                conv_usage["subagent_tokens"] = sub_tok_sum
+                conv_usage["total_tokens"] = max(int(conv_usage.get("total_tokens") or 0), sum(int(r.get("tokens") or 0) for r in stv_rows))
+                conv_usage["steps"] = max(int(conv_usage.get("steps") or 0), sum(int(r.get("steps") or 0) for r in stv_rows))
 
     return {
         "ok": True,
@@ -19614,6 +22023,8 @@ def create_app() -> web.Application:
     app.router.add_get("/api/files/preview", handle_file_preview)
     app.router.add_get("/api/files/download", handle_file_download)
     app.router.add_post("/api/files/reveal", handle_file_reveal)
+    app.router.add_post("/api/files/open", handle_file_open)
+    app.router.add_post("/api/translate", handle_translate)
     app.router.add_get("/api/usage", handle_usage)
     app.router.add_get("/api/qqbot/status", handle_qqbot_status)
     app.router.add_post("/api/qqbot/switch-model", handle_qqbot_switch)
