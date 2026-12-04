@@ -1,14 +1,14 @@
 {
-  "apk_name": "Antigravity-Mobile-Universal-v2.8.apk",
-  "version_code": 39,
-  "version_name": "1.9.10",
+  "apk_name": "Antigravity-Mobile-Universal-v2.9.apk",
+  "version_code": 40,
+  "version_name": "1.9.11",
   "size_bytes": 883767,
-  "sha256": "9241debedf78a700d5084516d7e5c3333c39d42957db7444757058e66c4c5d69",
-  "built_at": "2026-12-04T12:42:55Z",
+  "sha256": "0573e25e9c8516e81da46e4781938dea69858c84d706e3d8ec577a3bc12f3b2b",
+  "built_at": "2026-12-04T14:03:52Z",
   "changelog": [
-    "对话内多条外包任务自动折叠为单条汇总胶囊，点击可展开逐条查看",
-    "算力外包「策略」页三板块支持折叠收纳，一屏清晰直达保存按钮",
-    "修复实时执行过程折叠栏偶现 [object Object] 标签显示异常",
-    "内置外包 5 套清晰策略预设、温和节流间隔与对话每轮/各窗口额度消耗统计"
+    "修复额度计量四大偏差：按模型档位精确区分 Hydrogen/Argon/Carbon/Neon 权重",
+    "Gemini 池与 Claude/3P 池严格分池核算并新增「含 3P 池」标记，不再跨池混加",
+    "修复多气泡轮次子代理额度与费用分摊偏差，单气泡仅核算自身消耗",
+    "修复跨 5h 重置边界导致新轮次额度倍率被压扁的异常"
   ]
 }

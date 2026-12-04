@@ -54,11 +54,12 @@ from typing import Any
 from aiohttp import WSMsgType, web
 
 APP_NAME = "Antigravity Link Server"
-APP_VERSION = "1.9.10"
-APK_FILENAME = "Antigravity-Mobile-Universal-v2.8.apk"
-_DEFAULT_APK_VERSION_CODE = 39
+APP_VERSION = "1.9.11"
+APK_FILENAME = "Antigravity-Mobile-Universal-v2.9.apk"
+_DEFAULT_APK_VERSION_CODE = 40
 DEFAULT_GITHUB_REPO = "jij793053-prog/antigravity-mobile-workbench"
 _APK_FALLBACK_FILENAMES: tuple[str, ...] = (
+    "Antigravity-Mobile-Universal-v2.8.apk",
     "Antigravity-Mobile-Universal-v2.7.apk",
     "Antigravity-Mobile-Universal-v2.6.apk",
     "Antigravity-Mobile-Universal-v2.5.apk",
@@ -18052,7 +18053,15 @@ def _estimate_aligned_agy_usd(model_id: str, in_t: int, ca_t: int, out_t: int) -
         return (in_t * 3.0 + out_t * 15.0 + ca_t * 0.30) / 1_000_000.0
     if "claude" in m or "opus" in m:
         return (in_t * 5.0 + out_t * 25.0 + ca_t * 0.50) / 1_000_000.0
-    if "gemini-4" in m or "orchestrator" in m:
+    if "gemini-4-neon" in m or "orchestrator-neon" in m:
+        return (in_t * 2.0 + out_t * 12.0 + ca_t * 0.50) / 1_000_000.0
+    if "gemini-4-carbon" in m or "orchestrator" in m:
+        return (in_t * 1.25 + out_t * 10.0 + ca_t * 0.3125) / 1_000_000.0
+    if "gemini-4-argon" in m:
+        return (in_t * 0.75 + out_t * 4.5 + ca_t * 0.1875) / 1_000_000.0
+    if "gemini-4-hydrogen" in m:
+        return (in_t * 0.30 + out_t * 1.80 + ca_t * 0.075) / 1_000_000.0
+    if "gemini-4" in m:
         return (in_t * 1.25 + out_t * 10.0 + ca_t * 0.3125) / 1_000_000.0
     if "gemini" in m:
         return (in_t * 0.15 + out_t * 0.60 + ca_t * 0.0375) / 1_000_000.0
@@ -18148,11 +18157,13 @@ def _lookup_stv_session_turns(cand_cids: list[str]) -> list[dict[str, Any]]:
         con = sqlite3.connect(f"file:{_STV_QUOTA_DB_PATH.as_posix()}?mode=ro", uri=True, timeout=1.5)
         cols = {r[1] for r in con.execute("pragma table_info(turns)").fetchall()}
         has_sub = "subagent_tokens" in cols and "subagent_steps" in cols
+        has_xgrp = "xgrp_p5" in cols and "xgrp_pw" in cols
         sub_sql = "subagent_tokens, subagent_steps" if has_sub else "0, 0"
+        xgrp_sql = "xgrp_p5, xgrp_pw" if has_xgrp else "0.0, 0.0"
         out: list[dict[str, Any]] = []
         for sid in clean_cids:
             rows = con.execute(
-                f"select turn, tokens, p5, pw, first_ts, last_ts, steps, input, output, cache, cost, tier, {sub_sql} "
+                f"select turn, tokens, p5, pw, first_ts, last_ts, steps, input, output, cache, cost, tier, {sub_sql}, g5, gw, {xgrp_sql} "
                 "from turns where client='antigravity' and sid=? order by turn asc",
                 (sid,),
             ).fetchall()
@@ -18160,6 +18171,7 @@ def _lookup_stv_session_turns(cand_cids: list[str]) -> list[dict[str, Any]]:
                 for r in rows:
                     raw_tier = str(r[11] or "")
                     tl = "Ultra" if "ultra" in raw_tier.lower() else ("Pro" if "pro" in raw_tier.lower() else ("Starter" if "starter" in raw_tier.lower() else "Ultra"))
+                    is_3p_turn = float(r[15] or 0.0) > 0.0 and float(r[14] or 0.0) <= 0.0
                     out.append({
                         "turn": int(r[0] or 0),
                         "tokens": int(r[1] or 0),
@@ -18175,6 +18187,9 @@ def _lookup_stv_session_turns(cand_cids: list[str]) -> list[dict[str, Any]]:
                         "tier": tl,
                         "subagent_tokens": int(r[12] or 0),
                         "subagent_steps": int(r[13] or 0),
+                        "pool": "3p" if is_3p_turn else "gemini",
+                        "xgrp_p5": float(r[16] or 0.0),
+                        "xgrp_pw": float(r[17] or 0.0),
                     })
                 break
         con.close()
@@ -18245,22 +18260,39 @@ def _enrich_messages_with_calibrated_turn_usage(
         st_tier = str(st.get("tier") or "Ultra")
         st_sub_tok = int(st.get("subagent_tokens") or 0)
         st_sub_stp = int(st.get("subagent_steps") or 0)
+        st_cost_total = float(st.get("cost") or 0.0)
+        st_pool = str(st.get("pool") or "gemini")
+        st_xgrp_p5 = float(st.get("xgrp_p5") or 0.0)
+        st_xgrp_pw = float(st.get("xgrp_pw") or 0.0)
 
-        seg_toks = [max(1, int(out_msgs[i]["usage"].get("total_tokens") or 0)) for i in asst_with_usage]
-        sum_seg_tok = sum(seg_toks) or 1
-        # Place subagent rollup on the final (or largest) assistant segment of the turn
+        # Separate each bubble's OWN main-agent cost from subagent cost so small earlier bubbles
+        # NEVER absorb subagent quota, and the subagent-owning bubble reflects the true total cost & quota.
+        seg_costs = [max(1e-6, float(out_msgs[i]["usage"].get("cost_usd") or 0.0)) for i in asst_with_usage]
+        sum_main_cost = sum(seg_costs) or 1e-6
+        sub_cost_extra = max(0.0, st_cost_total - sum_main_cost) if st_sub_tok > 0 else 0.0
+        denom_cost = (sum_main_cost + sub_cost_extra) if sub_cost_extra > 0.0 else sum_main_cost
         sub_owner_pos = len(asst_with_usage) - 1
         for k_pos, msg_i in enumerate(asst_with_usage):
             u_copy = dict(out_msgs[msg_i]["usage"])
-            frac = seg_toks[k_pos] / sum_seg_tok
+            own_cost = seg_costs[k_pos]
+            eff_cost = own_cost + (sub_cost_extra if k_pos == sub_owner_pos else 0.0)
+            frac = eff_cost / denom_cost
             u_copy["quota_5h_pct"] = round(st_p5 * frac, 3)
             u_copy["quota_week_pct"] = round(st_pw * frac, 3)
             u_copy["tier"] = st_tier
+            u_copy["quota_pool"] = st_pool
             u_copy["calibrated"] = True
-            if k_pos == sub_owner_pos and st_sub_tok > 0:
-                u_copy["subagent_tokens"] = st_sub_tok
-                u_copy["subagent_steps"] = st_sub_stp
-                u_copy["total_with_subagents"] = int(u_copy.get("total_tokens") or 0) + st_sub_tok
+            if k_pos == sub_owner_pos:
+                if sub_cost_extra > 0.0:
+                    u_copy["cost_usd"] = round(eff_cost, 4)
+                    u_copy["cost_cny"] = round(eff_cost * _USD_TO_CNY, 3)
+                if st_sub_tok > 0:
+                    u_copy["subagent_tokens"] = st_sub_tok
+                    u_copy["subagent_steps"] = st_sub_stp
+                    u_copy["total_with_subagents"] = int(u_copy.get("total_tokens") or 0) + st_sub_tok
+                if st_xgrp_p5 >= 0.01:
+                    u_copy["xgrp_5h_pct"] = round(st_xgrp_p5, 2)
+                    u_copy["xgrp_week_pct"] = round(st_xgrp_pw, 2)
             out_msgs[msg_i]["usage"] = u_copy
 
     return out_msgs
@@ -20006,31 +20038,54 @@ def _fetch_optional_external_quota() -> dict[str, Any] | None:
     }
 
 
-def _load_stv_window_session_quotas(cutoffs: dict[str, float]) -> dict[str, dict[str, tuple[float, float, int]]]:
-    """Read-only per-window `(p5, pw, turns)` lookup from AI Usage `quota.db` so per-window conversation quota aligns 1:1."""
-    out: dict[str, dict[str, tuple[float, float, int]]] = {wk: {} for wk in cutoffs}
+def _load_stv_window_session_quotas(cutoffs: dict[str, float]) -> dict[str, dict[str, dict[str, Any]]]:
+    """Read-only per-window pool-separated `(gem_p5, gem_pw, tp_p5, tp_pw, turns)` lookup from AI Usage `quota.db`."""
+    out: dict[str, dict[str, dict[str, Any]]] = {wk: {} for wk in cutoffs}
     if not _STV_QUOTA_DB_PATH.is_file():
         return out
     try:
         con = sqlite3.connect(f"file:{_STV_QUOTA_DB_PATH.as_posix()}?mode=ro", uri=True, timeout=1.5)
+        cols = {r[1] for r in con.execute("pragma table_info(turns)").fetchall()}
+        has_xgrp = "xgrp_p5" in cols and "xgrp_pw" in cols
+        x_sql = "xgrp_p5, xgrp_pw" if has_xgrp else "0.0, 0.0"
         rows = con.execute(
-            "select sid, p5, pw, coalesce(last_ts, first_ts, 0) from turns where client='antigravity'"
+            f"select sid, g5, gw, p5, pw, {x_sql}, coalesce(last_ts, first_ts, 0) from turns where client='antigravity'"
         ).fetchall()
         con.close()
-        for sid, p5, pw, ts_val in rows:
+        for sid, g5, gw, p5, pw, xp5, xpw, ts_val in rows:
             s_id = str(sid or "").strip()
             if not s_id:
                 continue
             ts_f = float(ts_val or 0.0)
+            is_3p = float(gw or 0.0) > 0.0 and float(g5 or 0.0) <= 0.0
             p5_f = float(p5 or 0.0)
             pw_f = float(pw or 0.0)
+            xp5_f = float(xp5 or 0.0)
+            xpw_f = float(xpw or 0.0)
+            add_g5 = 0.0 if is_3p else p5_f
+            add_gw = 0.0 if is_3p else pw_f
+            add_tp5 = p5_f if is_3p else xp5_f
+            add_tpw = pw_f if is_3p else xpw_f
+            if is_3p and xp5_f > 0.0:
+                add_g5 += xp5_f
+                add_gw += xpw_f
             for wk, c_ts in cutoffs.items():
                 if c_ts <= 0.0 or ts_f >= c_ts:
                     prev = out[wk].get(s_id)
                     if prev is None:
-                        out[wk][s_id] = (p5_f, pw_f, 1)
+                        out[wk][s_id] = {
+                            "gem_p5": add_g5,
+                            "gem_pw": add_gw,
+                            "tp_p5": add_tp5,
+                            "tp_pw": add_tpw,
+                            "turns": 1,
+                        }
                     else:
-                        out[wk][s_id] = (prev[0] + p5_f, prev[1] + pw_f, prev[2] + 1)
+                        prev["gem_p5"] += add_g5
+                        prev["gem_pw"] += add_gw
+                        prev["tp_p5"] += add_tp5
+                        prev["tp_pw"] += add_tpw
+                        prev["turns"] += 1
     except Exception:
         pass
     return out
@@ -20280,20 +20335,32 @@ def _compute_global_usage_buckets(now: float) -> dict[str, Any]:
         tot_q5_sum = 0.0
         tot_tok_sum = 0
         for cid_k, c_acc in cmap.items():
+            mtok = c_acc.pop("models_tok", {})
+            top_m = max(mtok, key=mtok.get) if mtok else "unknown"
+            pid, _ = _classify_usage_pool(top_m)
+            top_is_3p = _agy_quota_group_for_model(top_m) == "3p"
             stv_hit = stv_map.get(cid_k)
-            if stv_hit is not None and (stv_hit[0] > 0.0 or stv_hit[1] > 0.0):
-                q5_val, qw_val, stv_turns = stv_hit
-                c_acc["quota_5h_pct"] = q5_val
-                c_acc["quota_week_pct"] = qw_val
-                if stv_turns > 0:
-                    c_acc["turns"] = stv_turns
+            c_acc["quota_pool"] = "3p" if top_is_3p else "gemini"
+            c_acc["tp_quota_5h_pct"] = 0.0
+            c_acc["tp_quota_week_pct"] = 0.0
+            if isinstance(stv_hit, dict) and (stv_hit["gem_p5"] > 0.0 or stv_hit["tp_p5"] > 0.0):
+                if top_is_3p or (stv_hit["gem_p5"] <= 0.0 and stv_hit["tp_p5"] > 0.0):
+                    c_acc["quota_pool"] = "3p"
+                    c_acc["quota_5h_pct"] = stv_hit["tp_p5"]
+                    c_acc["quota_week_pct"] = stv_hit["tp_pw"]
+                else:
+                    c_acc["quota_pool"] = "gemini"
+                    c_acc["quota_5h_pct"] = stv_hit["gem_p5"]
+                    c_acc["quota_week_pct"] = stv_hit["gem_pw"]
+                    if stv_hit["tp_p5"] >= 0.01:
+                        c_acc["tp_quota_5h_pct"] = round(stv_hit["tp_p5"], 2)
+                        c_acc["tp_quota_week_pct"] = round(stv_hit["tp_pw"], 2)
+                if stv_hit["turns"] > 0:
+                    c_acc["turns"] = stv_hit["turns"]
             elif c_acc["turns"] <= 0:
                 c_acc["turns"] = max(1, int(user_convs.get(cid_k, {}).get("turns") or 1)) if wk == "all" else 1
             tot_q5_sum += float(c_acc["quota_5h_pct"])
             tot_tok_sum += int(c_acc["total_tokens"])
-            mtok = c_acc.pop("models_tok", {})
-            top_m = max(mtok, key=mtok.get) if mtok else "unknown"
-            pid, _ = _classify_usage_pool(top_m)
             p_tot = c_acc["input_tokens"] + c_acc["cache_read_tokens"]
             c_acc["model"] = top_m
             c_acc["pool"] = pid

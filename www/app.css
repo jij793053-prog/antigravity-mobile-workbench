@@ -14458,6 +14458,20 @@ body.agy-sidecar-auxpane .exec-summary-pills {
   font-size: 10px;
   font-weight: 500;
 }
+.usage-conv-tptag,
+.exec-usage-chip.is-xgrp {
+  padding: 1px 6px;
+  border-radius: 6px;
+  background: rgba(245, 158, 11, 0.14);
+  color: #b45309;
+  font-size: 10px;
+  font-weight: 600;
+}
+[data-theme="dark"] .usage-conv-tptag,
+[data-theme="dark"] .exec-usage-chip.is-xgrp {
+  background: rgba(251, 191, 36, 0.16);
+  color: #fcd34d;
+}
 .usage-conv-stats {
   white-space: nowrap;
   margin-left: auto;

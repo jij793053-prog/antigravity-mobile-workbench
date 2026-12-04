@@ -10380,6 +10380,11 @@
     if (subTok > 0) {
       chips.push(`<span class="exec-usage-chip is-sub">${escHtml(t("trace.usageSubagent", { tok: fmtTokens(subTok) }))}</span>`);
     }
+    const poolTag = !isDs && u.quota_pool === "3p" ? "3P 池" : "";
+    const xgrpQ5 = Number(u.xgrp_5h_pct || 0);
+    if (!isDs && xgrpQ5 >= 0.05) {
+      chips.push(`<span class="exec-usage-chip is-xgrp">${escHtml(I18N.isEn() ? `+3P 5h ${formatQuotaPctShort(xgrpQ5)}` : `含 3P 池 5h ${formatQuotaPctShort(xgrpQ5)}`)}</span>`);
+    }
     if (!isDs && (usd > 0 || cny > 0)) {
       const estStr = I18N.isEn() ? `≈ $${usd.toFixed(2)}` : `≈ ¥${cny.toFixed(2)} ($${usd.toFixed(2)})`;
       chips.push(`<span class="exec-usage-chip">${escHtml(estStr)}</span>`);
@@ -10398,6 +10403,7 @@
             `${TRACE_QUOTA_SVG}` +
             `<span>${escHtml(t("trace.usageHeading"))}</span>` +
             `<span class="exec-usage-tier${isDs ? " is-ds" : ""}">${escHtml(tierTxt)}</span>` +
+            `${poolTag ? `<span class="exec-usage-chip is-xgrp">${escHtml(poolTag)}</span>` : ""}` +
           `</span>` +
           `<span class="exec-usage-primary">${primaryHtml}</span>` +
         `</div>` +
@@ -16830,6 +16836,12 @@
           const subBadge = subTok > 0
             ? `<span class="usage-conv-subtag">${escHtml(t("usage.subagentTag", { tok: fmtTokens(subTok) }))}</span>`
             : "";
+          const tpQ5 = Number(c.tp_quota_5h_pct || 0);
+          const tpBadge = c.quota_pool === "3p"
+            ? `<span class="usage-conv-tptag">${escHtml(I18N.isEn() ? "3P Pool" : "3P 池")}</span>`
+            : (tpQ5 >= 0.05
+              ? `<span class="usage-conv-tptag">${escHtml(I18N.isEn() ? `+3P 5h ${formatQuotaPctShort(tpQ5)}` : `含 3P 池 5h ${formatQuotaPctShort(tpQ5)}`)}</span>`
+              : "");
           return (
             `<button type="button" class="usage-conv-item" data-usage-open-cid="${escHtml(c.id)}" data-usage-conv-title="${escHtml(cTitle)}" aria-label="${escHtml(t("usage.convOpenAria", { title: cTitle }))}">` +
               `<div class="usage-conv-r1">` +
@@ -16845,7 +16857,7 @@
                 `<span class="usage-conv-badges">` +
                   `<span class="usage-conv-src src-${escHtml(srcKey)}">${escHtml(srcLabelOf(srcKey))}</span>` +
                   (mLbl ? `<span class="usage-conv-model">${escHtml(mLbl)}</span>` : "") +
-                  `${subBadge}` +
+                  `${subBadge}${tpBadge}` +
                 `</span>` +
                 `<span class="usage-conv-stats">${escHtml(turnsSteps)} · ${escHtml(hitTxt)}${timeStr ? ` · ${escHtml(timeStr)}` : ""}</span>` +
               `</div>` +
