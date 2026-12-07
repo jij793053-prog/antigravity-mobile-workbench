@@ -101,6 +101,7 @@ public class MainActivity extends Activity {
     private static final String PREFS_NAME = "antigravity_mobile_prefs";
     private static final String KEY_CONFIG_JSON = "config_json";
     private static final String KEY_LAST_APK_UPDATE_SIG = "last_apk_update_sig";
+    private static final String KEY_PREFERRED_REFRESH_HZ = "preferred_refresh_hz";
     private static final String VIRTUAL_APP_SCHEME = "http";
     private static final String VIRTUAL_APP_HOST = "appassets.local";
     private static final String VIRTUAL_APP_ORIGIN = VIRTUAL_APP_SCHEME + "://" + VIRTUAL_APP_HOST;
@@ -108,7 +109,7 @@ public class MainActivity extends Activity {
     private static final String MEDIA_THUMB_PATH = "/media-thumb";
     private static final String MEDIA_FULL_PATH = "/media-full";
     private static final String OFFICIAL_WEB_URL = "https://antigravity.google";
-    private static final String APP_VERSION_NAME = "1.9.12";
+    private static final String APP_VERSION_NAME = "1.9.13";
     private static final int FILE_CHOOSER_REQUEST_CODE = 1001;
     private static final int QR_SCAN_REQUEST_CODE = 1002;
     private static final int SAVE_FILE_REQUEST_CODE = 1003;
@@ -153,6 +154,14 @@ public class MainActivity extends Activity {
     private volatile boolean localPageLoaded = false;
     private boolean currentIsDark = false;
     private boolean themeSetByWeb = false;
+    private Integer currentCustomBgColor = null;
+    private boolean webViewTimersPaused = false;
+    private boolean activityStopped = false;
+    private final Runnable deferredResumeNotify = () -> {
+        if (!inOfficialWebMode && webView != null && localPageLoaded && !isFinishing() && !isDestroyed()) {
+            webView.evaluateJavascript("window.__onAndroidResume && window.__onAndroidResume()", null);
+        }
+    };
 
     private static final int MEDIA_THUMB_CACHE_MAX_BYTES = 4 * 1024 * 1024;
     private final MediaThumbCache mediaThumbCache = new MediaThumbCache(MEDIA_THUMB_CACHE_MAX_BYTES);
@@ -265,25 +274,45 @@ public class MainActivity extends Activity {
     }
 
     @Override
+    protected void onStart() {
+        super.onStart();
+        if (webViewTimersPaused) {
+            webViewTimersPaused = false;
+            if (webView != null) {
+                webView.resumeTimers();
+            }
+        }
+    }
+
+    @Override
     protected void onResume() {
         super.onResume();
+        if (webViewTimersPaused && webView != null) {
+            webViewTimersPaused = false;
+            webView.resumeTimers();
+        }
+        boolean returningFromStop = activityStopped;
+        activityStopped = false;
         if (inOfficialWebMode) {
             if (officialWebView != null) {
                 officialWebView.onResume();
             }
         } else if (webView != null) {
             webView.onResume();
-            if (localPageLoaded) {
-                webView.evaluateJavascript("window.__onAndroidResume && window.__onAndroidResume()", null);
+            if (localPageLoaded && returningFromStop) {
+                mainHandler.removeCallbacks(deferredResumeNotify);
+                mainHandler.postDelayed(deferredResumeNotify, 120L);
             }
         }
         if (rootLayout != null) {
             rootLayout.requestApplyInsets();
         }
+        applyPreferredRefreshRate(getWindow(), getSavedPreferredRefreshHz());
     }
 
     @Override
     protected void onPause() {
+        mainHandler.removeCallbacks(deferredResumeNotify);
         if (webView != null) {
             webView.onPause();
         }
@@ -291,6 +320,17 @@ public class MainActivity extends Activity {
             officialWebView.onPause();
         }
         super.onPause();
+    }
+
+    @Override
+    protected void onStop() {
+        mainHandler.removeCallbacks(deferredResumeNotify);
+        activityStopped = true;
+        if (!isChangingConfigurations() && webView != null && !webViewTimersPaused) {
+            webView.pauseTimers();
+            webViewTimersPaused = true;
+        }
+        super.onStop();
     }
 
     @Override
@@ -304,12 +344,13 @@ public class MainActivity extends Activity {
         if (rootLayout != null) {
             rootLayout.requestApplyInsets();
         }
+        applyPreferredRefreshRate(getWindow(), getSavedPreferredRefreshHz());
     }
 
     @Override
     public void onTrimMemory(int level) {
         super.onTrimMemory(level);
-        if (level >= TRIM_MEMORY_RUNNING_LOW) {
+        if (level >= TRIM_MEMORY_UI_HIDDEN) {
             mediaThumbCache.evictAll();
         }
     }
@@ -322,6 +363,11 @@ public class MainActivity extends Activity {
 
     @Override
     protected void onDestroy() {
+        mainHandler.removeCallbacks(deferredResumeNotify);
+        if (webViewTimersPaused && webView != null) {
+            webView.resumeTimers();
+            webViewTimersPaused = false;
+        }
         updateCancelRequested = true;
         disconnectActiveUpdateConnAsync();
         updateExecutor.shutdownNow();
@@ -390,42 +436,179 @@ public class MainActivity extends Activity {
                             | View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN
                             | View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION);
         }
-        requestHighRefreshRate(window);
+        applyPreferredRefreshRate(window, getSavedPreferredRefreshHz());
+    }
+
+    private int getSavedPreferredRefreshHz() {
+        try {
+            SharedPreferences prefs = getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE);
+            int saved = prefs.getInt(KEY_PREFERRED_REFRESH_HZ, 0);
+            return saved <= 0 ? 0 : Math.min(saved, 360);
+        } catch (Throwable ignored) {
+            return 0;
+        }
+    }
+
+    private void savePreferredRefreshHz(int targetHz) {
+        int normalized = targetHz <= 0 ? 0 : Math.min(targetHz, 360);
+        try {
+            SharedPreferences prefs = getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE);
+            prefs.edit().putInt(KEY_PREFERRED_REFRESH_HZ, normalized).apply();
+        } catch (Throwable ignored) {
+        }
     }
 
     @SuppressWarnings("deprecation")
-    private void requestHighRefreshRate(Window window) {
+    private Display resolveActiveDisplay() {
+        Display display = null;
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            try {
+                display = getDisplay();
+            } catch (Throwable ignored) {
+                display = null;
+            }
+        }
+        if (display == null) {
+            WindowManager wm = getWindowManager();
+            if (wm != null) {
+                display = wm.getDefaultDisplay();
+            }
+        }
+        return display;
+    }
+
+    @SuppressWarnings("deprecation")
+    private void applyPreferredRefreshRate(Window window, int targetHz) {
         if (window == null) {
             return;
         }
+        int normalized = targetHz <= 0 ? 0 : Math.min(targetHz, 360);
         try {
-            Display display = Build.VERSION.SDK_INT >= Build.VERSION_CODES.R
-                    ? getDisplay()
-                    : getWindowManager().getDefaultDisplay();
+            WindowManager.LayoutParams lp = window.getAttributes();
+            if (lp == null) {
+                return;
+            }
+            if (normalized == 0) {
+                if (lp.preferredDisplayModeId != 0 || lp.preferredRefreshRate != 0f) {
+                    lp.preferredDisplayModeId = 0;
+                    lp.preferredRefreshRate = 0f;
+                    window.setAttributes(lp);
+                }
+                return;
+            }
+
+            Display display = resolveActiveDisplay();
             if (display == null) {
+                lp.preferredDisplayModeId = 0;
+                lp.preferredRefreshRate = (float) normalized;
+                window.setAttributes(lp);
                 return;
             }
             Display.Mode cur = display.getMode();
             Display.Mode[] modes = display.getSupportedModes();
-            if (cur == null || modes == null || modes.length <= 1) {
+            if (cur == null || modes == null || modes.length == 0) {
+                lp.preferredDisplayModeId = 0;
+                lp.preferredRefreshRate = (float) normalized;
+                window.setAttributes(lp);
                 return;
             }
-            Display.Mode best = cur;
+
+            Display.Mode best = null;
+            float bestDiff = Float.MAX_VALUE;
             for (Display.Mode m : modes) {
-                if (m != null
-                        && m.getPhysicalWidth() == cur.getPhysicalWidth()
-                        && m.getPhysicalHeight() == cur.getPhysicalHeight()
-                        && m.getRefreshRate() > best.getRefreshRate() + 0.5f) {
+                if (m == null
+                        || m.getPhysicalWidth() != cur.getPhysicalWidth()
+                        || m.getPhysicalHeight() != cur.getPhysicalHeight()) {
+                    continue;
+                }
+                float rate = m.getRefreshRate();
+                float diff = Math.abs(rate - normalized);
+                if (best == null
+                        || diff < bestDiff - 0.1f
+                        || (Math.abs(diff - bestDiff) <= 0.1f && rate > best.getRefreshRate())) {
                     best = m;
+                    bestDiff = diff;
                 }
             }
-            if (best.getModeId() != cur.getModeId()) {
-                WindowManager.LayoutParams lp = window.getAttributes();
-                lp.preferredDisplayModeId = best.getModeId();
+
+            if (best != null) {
+                if (lp.preferredDisplayModeId != best.getModeId()
+                        || Math.abs(lp.preferredRefreshRate - best.getRefreshRate()) > 0.1f) {
+                    lp.preferredDisplayModeId = best.getModeId();
+                    lp.preferredRefreshRate = best.getRefreshRate();
+                    window.setAttributes(lp);
+                }
+            } else {
+                lp.preferredDisplayModeId = 0;
+                lp.preferredRefreshRate = (float) normalized;
                 window.setAttributes(lp);
             }
         } catch (Throwable ignored) {
             // Keep system default display mode on OEMs that restrict mode switching.
+        }
+    }
+
+    private String getDisplayRefreshInfoJson() {
+        int maxHz = 60;
+        int currentHz = 60;
+        int preferredHz = getSavedPreferredRefreshHz();
+        List<Integer> supportedList = new ArrayList<>();
+        try {
+            Display display = resolveActiveDisplay();
+            if (display != null) {
+                Display.Mode cur = display.getMode();
+                if (cur != null && cur.getRefreshRate() > 0f) {
+                    currentHz = Math.max(1, Math.round(cur.getRefreshRate()));
+                    maxHz = currentHz;
+                } else if (display.getRefreshRate() > 0f) {
+                    currentHz = Math.max(1, Math.round(display.getRefreshRate()));
+                    maxHz = currentHz;
+                }
+
+                Display.Mode[] modes = display.getSupportedModes();
+                Set<Integer> uniqueHz = new HashSet<>();
+                if (cur != null && modes != null && modes.length > 0) {
+                    for (Display.Mode m : modes) {
+                        if (m == null
+                                || m.getPhysicalWidth() != cur.getPhysicalWidth()
+                                || m.getPhysicalHeight() != cur.getPhysicalHeight()) {
+                            continue;
+                        }
+                        int hz = Math.round(m.getRefreshRate());
+                        if (hz >= 24) {
+                            uniqueHz.add(hz);
+                            if (hz > maxHz) {
+                                maxHz = hz;
+                            }
+                        }
+                    }
+                }
+                if (uniqueHz.isEmpty()) {
+                    uniqueHz.add(currentHz);
+                }
+                supportedList.addAll(uniqueHz);
+                Collections.sort(supportedList, Collections.reverseOrder());
+            }
+        } catch (Throwable ignored) {
+            // Fallback to safe 60Hz defaults.
+        }
+        if (supportedList.isEmpty()) {
+            supportedList.add(currentHz);
+        }
+
+        try {
+            JSONObject obj = new JSONObject();
+            obj.put("maxHz", maxHz);
+            obj.put("currentHz", currentHz);
+            obj.put("preferredHz", preferredHz);
+            JSONArray arr = new JSONArray();
+            for (Integer hz : supportedList) {
+                arr.put(hz.intValue());
+            }
+            obj.put("supportedHz", arr);
+            return obj.toString();
+        } catch (Throwable ignored) {
+            return "{\"maxHz\":60,\"currentHz\":60,\"preferredHz\":0,\"supportedHz\":[60]}";
         }
     }
 
@@ -471,8 +654,18 @@ public class MainActivity extends Activity {
 
     @SuppressWarnings("deprecation")
     private void applySystemBarTheme(boolean isDark) {
+        applySystemBarTheme(isDark, null);
+    }
+
+    @SuppressWarnings("deprecation")
+    private void applySystemBarTheme(boolean isDark, Integer customBgColor) {
         currentIsDark = isDark;
-        int bgColor = isDark ? COLOR_DARK_BG : COLOR_LIGHT_BG;
+        if (customBgColor != null) {
+            currentCustomBgColor = customBgColor;
+        } else {
+            currentCustomBgColor = null;
+        }
+        int bgColor = (customBgColor != null) ? customBgColor : (isDark ? COLOR_DARK_BG : COLOR_LIGHT_BG);
 
         if (rootLayout != null) {
             rootLayout.setBackgroundColor(bgColor);
@@ -693,7 +886,7 @@ public class MainActivity extends Activity {
         settings.setTextZoom(100);
         settings.setCacheMode(WebSettings.LOAD_DEFAULT);
         settings.setNeedInitialFocus(false);
-        settings.setOffscreenPreRaster(true);
+        settings.setOffscreenPreRaster(false);
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             wv.setRendererPriorityPolicy(WebView.RENDERER_PRIORITY_IMPORTANT, true);
         }
@@ -751,7 +944,7 @@ public class MainActivity extends Activity {
         settings.setTextZoom(100);
         settings.setCacheMode(WebSettings.LOAD_DEFAULT);
         settings.setNeedInitialFocus(false);
-        settings.setOffscreenPreRaster(true);
+        settings.setOffscreenPreRaster(false);
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             wv.setRendererPriorityPolicy(WebView.RENDERER_PRIORITY_IMPORTANT, true);
         }
@@ -859,7 +1052,7 @@ public class MainActivity extends Activity {
                 || !relPath.startsWith("www/")) {
             return makeStatusResponse(403, "Forbidden");
         }
-        String[] parts = relPath.split("/");
+        String[] parts = relPath.split("/", -1);
         for (String part : parts) {
             if (part.isEmpty() || ".".equals(part) || "..".equals(part)) {
                 return makeStatusResponse(403, "Forbidden");
@@ -925,6 +1118,9 @@ public class MainActivity extends Activity {
         }
         if (lower.endsWith(".ttf")) {
             return "font/ttf";
+        }
+        if (lower.endsWith(".otf")) {
+            return "font/otf";
         }
         return guessMimeType(path);
     }
@@ -1039,21 +1235,31 @@ public class MainActivity extends Activity {
 
             boolean allowMultiple = true;
             boolean imageOnly = false;
+            boolean fontPickerRequested = false;
             List<String> validTypes = new ArrayList<>();
             if (params != null) {
-                allowMultiple = params.getMode() == FileChooserParams.MODE_OPEN_MULTIPLE
-                        || params.getMode() == FileChooserParams.MODE_OPEN;
+                allowMultiple = params.getMode() == FileChooserParams.MODE_OPEN_MULTIPLE;
                 String[] acceptTypes = params.getAcceptTypes();
                 if (acceptTypes != null && acceptTypes.length > 0) {
                     for (String raw : acceptTypes) {
                         if (raw != null) {
                             String t = raw.trim().toLowerCase();
+                            if (t.startsWith("font/")
+                                    || t.endsWith(".ttf")
+                                    || t.endsWith(".otf")
+                                    || t.endsWith(".woff2")
+                                    || t.endsWith(".woff")
+                                    || t.contains("font-sfnt")
+                                    || t.contains("font-ttf")
+                                    || t.contains("font-otf")) {
+                                fontPickerRequested = true;
+                            }
                             if (!t.isEmpty() && t.contains("/")) {
                                 validTypes.add(t);
                             }
                         }
                     }
-                    if (!validTypes.isEmpty()) {
+                    if (!validTypes.isEmpty() && !fontPickerRequested) {
                         imageOnly = true;
                         for (String t : validTypes) {
                             if (!t.startsWith("image/")) {
@@ -1062,6 +1268,20 @@ public class MainActivity extends Activity {
                             }
                         }
                     }
+                }
+            }
+
+            // Font file picker: use ACTION_OPEN_DOCUMENT with */* so Android OEM pickers never grey out .ttf/.otf/.woff2
+            if (fontPickerRequested) {
+                try {
+                    Intent fontIntent = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+                    fontIntent.addCategory(Intent.CATEGORY_OPENABLE);
+                    fontIntent.setType("*/*");
+                    fontIntent.putExtra(Intent.EXTRA_ALLOW_MULTIPLE, false);
+                    activity.startActivityForResult(fontIntent, FILE_CHOOSER_REQUEST_CODE);
+                    return true;
+                } catch (Exception ignored) {
+                    validTypes.clear();
                 }
             }
 
@@ -3038,11 +3258,45 @@ public class MainActivity extends Activity {
                 return;
             }
             activity.mainHandler.post(() -> {
-                if (activity.themeSetByWeb && activity.currentIsDark == isDark) {
+                if (activity.themeSetByWeb && activity.currentIsDark == isDark && activity.currentCustomBgColor == null) {
                     return;
                 }
                 activity.themeSetByWeb = true;
                 activity.applySystemBarTheme(isDark);
+            });
+        }
+
+        @JavascriptInterface
+        public void setSystemBarColor(final boolean isDark, final String hexBg) {
+            if (!activity.isBridgeCallAllowed()) {
+                return;
+            }
+            Integer parsed = null;
+            if (hexBg != null) {
+                String cleaned = hexBg.trim();
+                if (cleaned.length() == 4 && cleaned.charAt(0) == '#') {
+                    cleaned = "#" + cleaned.charAt(1) + cleaned.charAt(1)
+                            + cleaned.charAt(2) + cleaned.charAt(2)
+                            + cleaned.charAt(3) + cleaned.charAt(3);
+                }
+                if (cleaned.startsWith("#") && (cleaned.length() == 7 || cleaned.length() == 9)) {
+                    try {
+                        parsed = Color.parseColor(cleaned);
+                    } catch (IllegalArgumentException ignored) {
+                        parsed = null;
+                    }
+                }
+            }
+            final Integer finalBg = parsed;
+            activity.mainHandler.post(() -> {
+                if (activity.themeSetByWeb
+                        && activity.currentIsDark == isDark
+                        && ((finalBg == null && activity.currentCustomBgColor == null)
+                        || (finalBg != null && finalBg.equals(activity.currentCustomBgColor)))) {
+                    return;
+                }
+                activity.themeSetByWeb = true;
+                activity.applySystemBarTheme(isDark, finalBg);
             });
         }
 
@@ -3188,6 +3442,25 @@ public class MainActivity extends Activity {
                 return;
             }
             activity.cancelApkUpdateDownloadInternal();
+        }
+
+        @JavascriptInterface
+        public String getDisplayRefreshInfo() {
+            if (!activity.isBridgeCallAllowed()) {
+                return "{\"maxHz\":60,\"currentHz\":60,\"preferredHz\":0,\"supportedHz\":[60]}";
+            }
+            return activity.getDisplayRefreshInfoJson();
+        }
+
+        @JavascriptInterface
+        public boolean setPreferredRefreshRate(int targetHz) {
+            if (!activity.isBridgeCallAllowed() || activity.isFinishing() || activity.isDestroyed()) {
+                return false;
+            }
+            final int normalized = targetHz <= 0 ? 0 : Math.min(targetHz, 360);
+            activity.savePreferredRefreshHz(normalized);
+            activity.mainHandler.post(() -> activity.applyPreferredRefreshRate(activity.getWindow(), normalized));
+            return true;
         }
 
         @JavascriptInterface

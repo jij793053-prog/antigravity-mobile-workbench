@@ -1,14 +1,15 @@
 {
-  "apk_name": "Antigravity-Mobile-Universal-v2.10.apk",
-  "version_code": 41,
-  "version_name": "1.9.12",
-  "size_bytes": 883767,
-  "sha256": "582d327cfa498777778911565959ce067d00f48f7a62d5d73bcc89ec848c40df",
-  "built_at": "2026-12-07T04:30:13Z",
+  "apk_name": "Antigravity-Mobile-Universal-v2.11.apk",
+  "version_code": 42,
+  "version_name": "1.9.13",
+  "size_bytes": 961904,
+  "sha256": "d25f6ecf78d0f582404ef95f1cf6e4e11ba4f5b1635945fefcfade280afeeb1e",
+  "built_at": "2026-12-07T17:02:12Z",
   "changelog": [
-    "修复对话列表已有新回复但当前聊天界面停在「正在思考与规划...」的实时同步问题",
-    "修复 /swarm 蜂群协同运行期间中间回复未即时推送到聊天页与弱网/切后台 WS 断线丢事件问题",
-    "支持 WebSocket 重连自动对账（hello active_runs / run_sync）与流式看门狗兜底刷新",
-    "修复运行中实时思考折叠区与计时器时间戳解析异常，未变更轮询复用稳定 ETag/304 省流量"
+    "Antigravity Mobile v1.9.13 (build 42)",
+    "新增流光半透（11.5s GPU 加速流光与动效开关）与瑞士报刊 10 套纯中性底字配色、自选字体",
+    "新增 Android 0-165Hz LTPO 刷新率适配与 6 项后台/缓存/列表卡顿根治",
+    "全面升级官方四色 Gemini 图标、可折叠外包/上下文托盘、PC 桌面与 IDE 侧栏同步体验",
+    "算力外包随服务自启与离线一键启动，修复长耗时蜂群任务 30 分钟硬超时中断问题"
   ]
 }

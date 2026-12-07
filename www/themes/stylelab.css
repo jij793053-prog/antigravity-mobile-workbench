@@ -1,0 +1,1236 @@
+/* ==========================================================================
+   Antigravity Theme Base — Motion, Logos, Palette, Refresh & Font Selector
+   Order-independent base layer paired with style-glass.css & style-editorial.css.
+   - Base motion / logo-native thinking animations use low-specificity selectors
+     so themes cleanly complement them without outer box/frame rings.
+   - html[data-style][data-font="..."] uses higher specificity so user custom
+     font choices cleanly take over when data-font != "auto".
+   ========================================================================== */
+
+:root {
+  --stylelab-font-sans: "Roboto", "HarmonyOS Sans SC", "MiSans", "OPPO Sans", "PingFang SC", "Noto Sans CJK SC", "Microsoft YaHei", -apple-system, BlinkMacSystemFont, sans-serif;
+  --stylelab-font-serif: "New York", Georgia, "Noto Serif CJK SC", "Songti SC", "STSong", "Times New Roman", serif;
+  --stylelab-font-rounded: "SF Pro Rounded", "HarmonyOS Sans SC", "YouYuan", "PingFang SC", ui-rounded, "Nunito", sans-serif;
+  --stylelab-font-mono: "JetBrains Mono", "Roboto Mono", "Droid Sans Mono", "SFMono-Regular", Consolas, ui-monospace, monospace;
+  --stylelab-font-custom: "StyleLabCustomFont", var(--stylelab-font-sans);
+  --stylelab-spring: cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+/* ==========================================================================
+   1. Global Spring Motion & Tactile Micro-Interactions (GPU-only, 120Hz safe)
+   ========================================================================== */
+@media (prefers-reduced-motion: no-preference) {
+  .m3-bottom-sheet {
+    transition: transform 360ms var(--stylelab-spring), opacity 240ms ease;
+  }
+
+  .m3-drawer,
+  .swarm-drawer {
+    transition: transform 340ms var(--stylelab-spring), visibility 0s linear 340ms;
+  }
+
+  .m3-drawer.open,
+  .m3-drawer.is-dragging,
+  .swarm-drawer.open,
+  .swarm-drawer.is-dragging {
+    transition: transform 340ms var(--stylelab-spring), visibility 0s linear 0s;
+  }
+
+  .m3-full-view {
+    animation: stylelabFullViewIn 300ms var(--stylelab-spring) both;
+  }
+
+  .m3-dialog-card {
+    animation: stylelabDialogPop 260ms var(--stylelab-spring) both;
+  }
+
+  .msg-row {
+    animation: stylelabMsgReveal 280ms var(--stylelab-spring) both;
+  }
+
+  .composer-pill,
+  .composer-box {
+    transition: background-color 180ms ease;
+  }
+
+  .m3-btn,
+  .m3-tonal-chip,
+  .m3-icon-btn,
+  .composer-circle-btn,
+  .composer-model-pill,
+  .composer-more-btn,
+  .swarm-pill,
+  .send-btn,
+  .drawer-util-item,
+  .stylelab-mini-card,
+  .stylelab-palette-chip,
+  .stylelab-glass-palette-chip,
+  .stylelab-font-chip,
+  .stylelab-hz-chip,
+  .stylelab-font-import-btn {
+    transition:
+      transform 140ms var(--stylelab-spring),
+      background-color 180ms ease,
+      border-color 180ms ease,
+      color 180ms ease;
+  }
+
+  .conv-item {
+    transition:
+      transform 140ms var(--stylelab-spring),
+      background-color 160ms ease;
+  }
+
+  .m3-btn:active,
+  .m3-tonal-chip:active,
+  .m3-icon-btn:active,
+  .composer-circle-btn:active,
+  .composer-model-pill:active,
+  .composer-more-btn:active,
+  .swarm-pill:active,
+  .send-btn:active,
+  .drawer-util-item:active,
+  .conv-item:active,
+  .stylelab-mini-card:active,
+  .stylelab-palette-chip:active,
+  .stylelab-glass-palette-chip:active,
+  .stylelab-font-chip:active,
+  .stylelab-hz-chip:active,
+  .stylelab-font-import-btn:active {
+    transform: scale(0.96);
+  }
+
+  html.stylelab-switching,
+  html.stylelab-switching body,
+  html.stylelab-switching #app,
+  html.stylelab-switching #topbar,
+  html.stylelab-switching #welcome-view,
+  html.stylelab-switching .composer-pill,
+  html.stylelab-switching .m3-bottom-sheet,
+  html.stylelab-switching .m3-drawer,
+  html.stylelab-switching .m3-card,
+  html.stylelab-switching .user-bubble {
+    transition:
+      background-color 220ms ease,
+      color 220ms ease,
+      border-color 220ms ease,
+      box-shadow 220ms ease;
+  }
+}
+
+/* Keep desktop persistent sidebar free of overlay transitions unless animating collapse/expand */
+@media (min-width: 960px) {
+  body:not(.agy-sidecar-auxpane) .m3-drawer,
+  body:not(.agy-sidecar-auxpane) .m3-drawer.open {
+    transition: none;
+  }
+  body.desktop-sidebar-animating:not(.agy-sidecar-auxpane) .m3-drawer {
+    transition: transform 240ms var(--stylelab-spring), visibility 0s linear 0s;
+  }
+  body.desktop-sidebar-animating.desktop-sidebar-collapsed:not(.agy-sidecar-auxpane) .m3-drawer {
+    transition: transform 220ms var(--stylelab-spring), visibility 0s linear 220ms;
+  }
+}
+
+@media (min-width: 780px) and (max-width: 959px) {
+  body.agy-sidecar-sidebar .m3-drawer,
+  body.agy-sidecar-sidebar .m3-drawer.open {
+    transition: none;
+  }
+  body.agy-sidecar-sidebar.desktop-sidebar-animating .m3-drawer {
+    transition: transform 240ms var(--stylelab-spring), visibility 0s linear 0s;
+  }
+  body.agy-sidecar-sidebar.desktop-sidebar-animating.desktop-sidebar-collapsed .m3-drawer {
+    transition: transform 220ms var(--stylelab-spring), visibility 0s linear 220ms;
+  }
+}
+
+/* Ensure composer GPU perimeter-beam ring is never clipped by any theme */
+html[data-style] .composer-pill.composer-box {
+  overflow: visible;
+}
+
+/* Guarantee model selector pill (Neon XH, Claude Opus, Hydrogen) never truncates across themes */
+html[data-style] #btn-model.composer-model-pill {
+  flex: 0 0 auto;
+  min-width: 0;
+  max-width: 220px;
+}
+
+@media (max-width: 430px) {
+  html[data-style] #btn-model.composer-model-pill {
+    flex: 0 0 auto;
+    min-width: 0;
+    max-width: 210px;
+    padding: 0 8px 0 7px;
+    gap: 4px;
+    font-size: 12px;
+  }
+}
+
+@media (max-width: 375px) {
+  html[data-style] #btn-model.composer-model-pill {
+    max-width: 186px;
+    padding: 0 7px 0 6px;
+    font-size: 11.5px;
+  }
+}
+
+/* Theme-harmonized collapsible extra-tools fold button & tray */
+html[data-style="glass"] .composer-more-btn {
+  border-radius: 9px;
+  background: var(--tr-surface-3, var(--md-surface-high));
+  border: none;
+  color: var(--md-text-secondary);
+}
+
+html[data-style="glass"] .composer-more-btn.is-open {
+  background: var(--tr-surface-active, var(--md-primary-container));
+  color: var(--md-text);
+}
+
+html[data-style="editorial"] .composer-more-btn {
+  border-radius: 8px;
+  background: var(--md-bg);
+  border: 1px solid var(--ed-hairline, var(--md-outline-variant));
+  color: var(--md-text-secondary);
+}
+
+html[data-style="editorial"] .composer-more-btn.is-open {
+  background: var(--md-surface-high);
+  border-color: var(--ed-hairline-strong, var(--md-outline));
+  color: var(--md-text);
+}
+
+html[data-style="editorial"] .composer-extra-tray.is-open .composer-extra-tray-inner {
+  border-bottom: 1px solid var(--ed-hairline, var(--md-outline-variant));
+  padding-bottom: 7px;
+  margin-bottom: 2px;
+}
+
+@keyframes stylelabFullViewIn {
+  from {
+    opacity: 0;
+    transform: translate3d(0, 12px, 0) scale(0.988);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+}
+
+@keyframes stylelabDialogPop {
+  from {
+    opacity: 0;
+    transform: translate3d(0, 8px, 0) scale(0.95);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+}
+
+@keyframes stylelabMsgReveal {
+  from {
+    opacity: 0;
+    transform: translate3d(0, 6px, 0);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0);
+  }
+}
+
+/* ==========================================================================
+   2. Style-Specific Brand Logos & Empty-State Rebalance
+   ========================================================================== */
+.stylelab-brand-logo {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  position: relative;
+}
+
+.stylelab-brand-logo .sbl-mark {
+  display: none;
+  flex-shrink: 0;
+}
+
+html[data-style="editorial"] .stylelab-brand-logo .sbl-editorial,
+html[data-style="glass"] .stylelab-brand-logo .sbl-glass,
+html[data-style="original"] .stylelab-brand-logo .sbl-original {
+  display: block;
+}
+
+/* Remove awkward centered logo box in #empty-state and rebalance typography */
+#empty-state .brand-emblem {
+  display: none !important;
+}
+
+#empty-state {
+  gap: 14px;
+  padding-top: 24px;
+}
+
+#empty-state .hero-title {
+  margin-top: 0;
+}
+
+/* ==========================================================================
+   3. Per-Model Frameless Avatar & Logo-Native Thinking Animation
+   ========================================================================== */
+.assistant-head {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.assistant-head.is-thinking {
+  overflow: visible;
+}
+
+.assistant-avatar {
+  position: relative;
+  width: 22px;
+  height: 22px;
+  border-radius: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  overflow: visible;
+  background: transparent;
+  border: none;
+  box-shadow: none;
+}
+
+.assistant-avatar::before,
+.assistant-avatar::after {
+  content: none;
+  display: none;
+}
+
+.assistant-avatar svg {
+  display: block;
+  width: 20px;
+  height: 20px;
+  position: relative;
+  z-index: 1;
+  transform-origin: center;
+}
+
+.assistant-model-label {
+  display: inline-block;
+}
+
+.assistant-think-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 1.3;
+  letter-spacing: 0.01em;
+  background: var(--md-primary-container);
+  color: var(--md-on-primary-container);
+  white-space: nowrap;
+}
+
+.assistant-think-badge::before {
+  content: "";
+  width: 6px;
+  height: 6px;
+  border-radius: 999px;
+  background: var(--md-primary);
+  flex-shrink: 0;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  /* Frameless logo-native thinking animations per model family (100% pure GPU transform/opacity — zero filter repaint) */
+  .assistant-avatar.is-thinking svg {
+    will-change: transform, opacity;
+    animation: logoThinkAntigravity 2.1s ease-in-out infinite;
+  }
+
+  .assistant-avatar.is-thinking[data-model-family="gemini"] svg,
+  .assistant-avatar.is-thinking[data-model-family="gemini-neon"] svg,
+  .assistant-avatar.is-thinking[data-model-family="gemini-carbon"] svg,
+  .assistant-avatar.is-thinking[data-model-family="gemini-hydrogen"] svg {
+    animation: logoThinkGemini 2.8s cubic-bezier(0.45, 0.05, 0.55, 0.95) infinite;
+  }
+
+  .assistant-avatar.is-thinking[data-model-family="claude"] svg {
+    animation: logoThinkClaude 3.4s cubic-bezier(0.4, 0, 0.2, 1) infinite;
+  }
+
+  .assistant-avatar.is-thinking[data-model-family="openai"] svg {
+    animation: logoThinkOpenAI 3.6s linear infinite;
+  }
+
+  .assistant-avatar.is-thinking[data-model-family="deepseek"] svg {
+    animation: logoThinkDeepSeek 2.2s ease-in-out infinite;
+  }
+
+  .assistant-avatar.is-thinking[data-model-family="antigravity"] svg {
+    animation: logoThinkAntigravity 2.1s ease-in-out infinite;
+  }
+
+  .assistant-head.is-thinking .assistant-think-badge::before {
+    animation: stylelabDotPulse 1.3s ease-in-out infinite;
+  }
+
+  body.is-page-hidden .assistant-avatar.is-thinking svg,
+  body.is-page-hidden .assistant-head.is-thinking .assistant-think-badge::before {
+    animation-play-state: paused !important;
+    will-change: auto;
+  }
+
+  html:not([data-style]) .assistant-head.is-thinking .assistant-model-label,
+  html[data-style="original"] .assistant-head.is-thinking .assistant-model-label {
+    background: linear-gradient(
+      90deg,
+      var(--md-text) 0%,
+      var(--md-primary) 50%,
+      var(--md-text) 100%
+    );
+    background-size: 220% 100%;
+    -webkit-background-clip: text;
+    background-clip: text;
+    color: transparent;
+    animation: stylelabLabelShimmer 2.4s ease-in-out infinite;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .assistant-avatar.is-thinking svg {
+    animation: logoThinkReduced 2.8s ease-in-out infinite;
+  }
+}
+
+/* Gemini 4-point star: fluid spin-twinkle (compositor-only transform/opacity) */
+@keyframes logoThinkGemini {
+  0% {
+    transform: rotate(0deg) scale(1);
+    opacity: 0.94;
+  }
+  25% {
+    transform: rotate(90deg) scale(1.13);
+    opacity: 1;
+  }
+  50% {
+    transform: rotate(180deg) scale(0.92);
+    opacity: 0.86;
+  }
+  75% {
+    transform: rotate(270deg) scale(1.11);
+    opacity: 1;
+  }
+  100% {
+    transform: rotate(360deg) scale(1);
+    opacity: 0.94;
+  }
+}
+
+/* Claude starburst: contemplative spin-breathe */
+@keyframes logoThinkClaude {
+  0% {
+    transform: rotate(0deg) scale(0.95);
+    opacity: 0.88;
+  }
+  50% {
+    transform: rotate(180deg) scale(1.11);
+    opacity: 1;
+  }
+  100% {
+    transform: rotate(360deg) scale(0.95);
+    opacity: 0.88;
+  }
+}
+
+/* OpenAI hexagonal knot: crisp smooth continuous rotation */
+@keyframes logoThinkOpenAI {
+  0% {
+    transform: rotate(0deg) scale(1);
+    opacity: 0.92;
+  }
+  50% {
+    transform: rotate(180deg) scale(1.06);
+    opacity: 1;
+  }
+  100% {
+    transform: rotate(360deg) scale(1);
+    opacity: 0.92;
+  }
+}
+
+/* DeepSeek whale: gentle buoyant swim bob & pitch — never upside-down */
+@keyframes logoThinkDeepSeek {
+  0%, 100% {
+    transform: translate3d(0, 0, 0) rotate(0deg) scale(1);
+    opacity: 0.94;
+  }
+  28% {
+    transform: translate3d(0.7px, -2.1px, 0) rotate(-6deg) scale(1.05);
+    opacity: 1;
+  }
+  64% {
+    transform: translate3d(-0.6px, 1px, 0) rotate(5deg) scale(0.98);
+    opacity: 0.92;
+  }
+}
+
+/* Antigravity A-mark: gentle levitation + pulse */
+@keyframes logoThinkAntigravity {
+  0%, 100% {
+    transform: translate3d(0, 0.4px, 0) scale(0.98);
+    opacity: 0.9;
+  }
+  50% {
+    transform: translate3d(0, -2.4px, 0) scale(1.08);
+    opacity: 1;
+  }
+}
+
+@keyframes logoThinkReduced {
+  0%, 100% { opacity: 0.72; }
+  50% { opacity: 1; }
+}
+
+@keyframes stylelabDotPulse {
+  0%, 100% { transform: scale(0.85); opacity: 0.55; }
+  50% { transform: scale(1.22); opacity: 1; }
+}
+
+@keyframes stylelabLabelShimmer {
+  0% { background-position: 100% 0; }
+  100% { background-position: -100% 0; }
+}
+
+/* ==========================================================================
+   4. Welcome Topbar Layout
+   ========================================================================== */
+#welcome-view .welcome-topbar {
+  flex-wrap: nowrap;
+  gap: 6px;
+}
+
+#welcome-view .welcome-topbar-brand {
+  white-space: nowrap;
+  flex-shrink: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+#welcome-view .welcome-topbar-brand > span {
+  white-space: nowrap;
+}
+
+#welcome-view .welcome-topbar-actions {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: nowrap;
+  flex-shrink: 0;
+  gap: 6px;
+}
+
+#welcome-view .welcome-topbar-actions .m3-tonal-chip {
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+#welcome-view .welcome-topbar-actions .m3-tonal-chip > span {
+  white-space: nowrap;
+}
+
+@media (max-width: 430px) {
+  #welcome-view .welcome-topbar {
+    padding-left: 10px;
+    padding-right: 10px;
+    gap: 6px;
+  }
+
+  #welcome-view .welcome-topbar-brand {
+    font-size: 13px;
+    gap: 6px;
+    letter-spacing: -0.01em;
+  }
+
+  #welcome-view .welcome-topbar-actions {
+    gap: 5px;
+  }
+
+  #welcome-view .welcome-topbar-actions .m3-tonal-chip.sm {
+    height: 30px;
+    min-height: 30px;
+    padding: 0 8px;
+    font-size: 11.5px;
+    gap: 4px;
+    letter-spacing: 0;
+  }
+
+  #welcome-view .welcome-topbar-actions .m3-tonal-chip.sm svg {
+    width: 13px;
+    height: 13px;
+    flex-shrink: 0;
+  }
+}
+
+/* ==========================================================================
+   5. Settings Appearance Card: Style, Palettes & Font Picker UI
+   ========================================================================== */
+.stylelab-font-grid {
+  display: grid;
+  grid-template-columns: repeat(5, minmax(0, 1fr));
+  gap: 6px;
+  margin-top: 4px;
+}
+
+@media (max-width: 370px) {
+  .stylelab-font-grid {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
+}
+
+.stylelab-font-chip {
+  appearance: none;
+  border: 1.5px solid var(--md-outline-variant);
+  background: var(--md-surface-low);
+  color: var(--md-text);
+  border-radius: 12px;
+  padding: 7px 4px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 3px;
+  cursor: pointer;
+  min-width: 0;
+}
+
+.stylelab-font-chip.active {
+  border-color: var(--md-primary);
+  background: var(--md-primary-container);
+  color: var(--md-on-primary-container);
+}
+
+.stylelab-font-chip .sfg-sample {
+  font-size: 14px;
+  font-weight: 700;
+  line-height: 1.15;
+}
+
+.stylelab-font-chip .sfg-label {
+  font-size: 10px;
+  line-height: 1.15;
+  opacity: 0.85;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  max-width: 100%;
+}
+
+/* Live typography previews on each font chip */
+.font-prev-sans .sfg-sample { font-family: var(--stylelab-font-sans); }
+.font-prev-serif .sfg-sample { font-family: var(--stylelab-font-serif); }
+.font-prev-rounded .sfg-sample { font-family: var(--stylelab-font-rounded); }
+.font-prev-mono .sfg-sample { font-family: var(--stylelab-font-mono); }
+
+.stylelab-font-import-row {
+  margin-top: 6px;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.stylelab-font-import-btn {
+  appearance: none;
+  width: 100%;
+  min-height: 36px;
+  padding: 6px 12px;
+  border-radius: 12px;
+  border: 1px dashed var(--md-outline);
+  background: var(--md-surface-low);
+  color: var(--md-text-secondary);
+  font-size: 12px;
+  font-weight: 600;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  cursor: pointer;
+}
+
+.stylelab-custom-font-bar {
+  margin-top: 6px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 10px;
+  border-radius: 12px;
+  border: 1.5px solid var(--md-outline-variant);
+  background: var(--md-surface);
+}
+
+.stylelab-custom-font-bar.hidden {
+  display: none !important;
+}
+
+.stylelab-custom-font-bar.active {
+  border-color: var(--md-primary);
+  background: var(--md-primary-container);
+}
+
+.stylelab-custom-font-use {
+  appearance: none;
+  border: none;
+  background: transparent;
+  color: var(--md-text);
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+  flex: 1 1 auto;
+  text-align: left;
+  cursor: pointer;
+  padding: 0;
+  font-size: 12.5px;
+  font-weight: 600;
+  font-family: var(--stylelab-font-custom);
+}
+
+.stylelab-custom-font-bar.active .stylelab-custom-font-use {
+  color: var(--md-on-primary-container);
+}
+
+.scf-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 999px;
+  background: var(--md-primary);
+  flex-shrink: 0;
+}
+
+.scf-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.stylelab-custom-font-clear {
+  appearance: none;
+  border: 1px solid var(--md-outline-variant);
+  background: var(--md-surface-low);
+  color: var(--md-text-secondary);
+  border-radius: 999px;
+  padding: 3px 10px;
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+  flex-shrink: 0;
+}
+
+/* Settings Appearance Style Card */
+.stylelab-settings-card {
+  margin-bottom: 14px;
+}
+
+.stylelab-settings-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 8px;
+  margin-top: 10px;
+}
+
+@media (max-width: 350px) {
+  .stylelab-settings-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+.stylelab-mini-card {
+  appearance: none;
+  border: 1.5px solid var(--md-outline-variant);
+  background: var(--md-surface-low);
+  color: var(--md-text);
+  border-radius: 14px;
+  padding: 8px 6px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 4px;
+  cursor: pointer;
+}
+
+.stylelab-mini-card.active {
+  border-color: var(--md-primary);
+  background: var(--md-primary-container);
+  color: var(--md-on-primary-container);
+}
+
+.stylelab-mini-swatch {
+  width: 100%;
+  height: 22px;
+  border-radius: 8px;
+  display: block;
+  border: 1px solid rgba(128, 128, 128, 0.22);
+}
+
+.stylelab-mini-swatch.swatch-editorial {
+  background: linear-gradient(135deg, #F6F3EC 0%, #ECE7DC 62%, var(--md-primary, #C2412D) 64%, #191815 100%);
+}
+.stylelab-mini-swatch.swatch-glass {
+  border-color: transparent;
+  background:
+    radial-gradient(circle at 22% 28%, rgba(125, 178, 255, 0.62) 0%, transparent 62%),
+    radial-gradient(circle at 82% 72%, rgba(182, 148, 255, 0.52) 0%, transparent 64%),
+    linear-gradient(125deg, rgba(220, 234, 255, 0.92) 0%, rgba(236, 232, 252, 0.86) 52%, rgba(206, 224, 250, 0.92) 100%);
+  box-shadow: inset 0 -6px 10px rgba(96, 128, 214, 0.14);
+}
+[data-theme="dark"] .stylelab-mini-swatch.swatch-glass {
+  background:
+    radial-gradient(circle at 22% 28%, rgba(96, 165, 250, 0.52) 0%, transparent 60%),
+    radial-gradient(circle at 82% 74%, rgba(167, 139, 250, 0.44) 0%, transparent 62%),
+    linear-gradient(125deg, rgba(16, 28, 54, 0.95) 0%, rgba(26, 36, 68, 0.92) 55%, rgba(22, 42, 74, 0.95) 100%);
+  box-shadow: none;
+}
+.stylelab-mini-swatch.swatch-original {
+  background: linear-gradient(135deg, #FFFFFF 0%, #F0F4F9 55%, #D3E3FD 75%, #0B57D0 100%);
+}
+
+/* Swiss Editorial 5-Palette Row (smoothly visible when editorial is selected) */
+.stylelab-palette-row {
+  display: grid;
+  grid-template-rows: 1fr;
+  margin-top: 12px;
+  opacity: 1;
+  visibility: visible;
+  transition:
+    grid-template-rows 240ms var(--stylelab-spring),
+    margin-top 240ms var(--stylelab-spring),
+    opacity 190ms ease,
+    visibility 0s linear 0s;
+}
+
+.stylelab-palette-row.is-collapsed {
+  grid-template-rows: 0fr;
+  margin-top: 0;
+  opacity: 0;
+  visibility: hidden;
+  pointer-events: none;
+  transition:
+    grid-template-rows 220ms var(--stylelab-spring),
+    margin-top 220ms var(--stylelab-spring),
+    opacity 160ms ease,
+    visibility 0s linear 220ms;
+}
+
+.stylelab-palette-inner {
+  overflow: hidden;
+  min-height: 0;
+  padding-top: 10px;
+}
+
+.stylelab-palette-row.is-collapsed .stylelab-palette-inner {
+  padding-top: 0;
+}
+
+.stylelab-palette-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 8px;
+}
+
+.stylelab-palette-title {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--md-text-secondary);
+}
+
+.stylelab-palette-grid {
+  display: grid;
+  grid-template-columns: repeat(5, minmax(0, 1fr));
+  gap: 6px;
+}
+
+@media (max-width: 390px) {
+  .stylelab-palette-grid {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
+}
+
+.stylelab-palette-chip {
+  appearance: none;
+  border: 1.5px solid var(--md-outline-variant);
+  background: var(--md-surface-low);
+  color: var(--md-text);
+  border-radius: 12px;
+  padding: 7px 5px 6px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  cursor: pointer;
+  min-width: 0;
+}
+
+.stylelab-palette-chip.active {
+  border-color: var(--md-primary);
+  background: var(--md-primary-container);
+  color: var(--md-on-primary-container);
+  box-shadow: 0 0 0 1px var(--md-primary);
+}
+
+.spc-swatch {
+  width: 24px;
+  height: 24px;
+  border-radius: 999px;
+  display: inline-block;
+  flex-shrink: 0;
+  border: 1.5px solid rgba(128, 128, 128, 0.28);
+  box-shadow: inset 0 1px 1px rgba(255, 255, 255, 0.45);
+}
+
+.spc-swatch.spc-vermilion {
+  background: linear-gradient(135deg, #F6F3EC 0%, #F6F3EC 48%, #C2412D 50%, #9E301F 100%);
+}
+.spc-swatch.spc-cobalt {
+  background: linear-gradient(135deg, #F3F6FA 0%, #F3F6FA 48%, #1E4F91 50%, #163A6B 100%);
+}
+.spc-swatch.spc-forest {
+  background: linear-gradient(135deg, #F3F5F0 0%, #F3F5F0 48%, #1E6049 50%, #144332 100%);
+}
+.spc-swatch.spc-amber {
+  background: linear-gradient(135deg, #F7F1E6 0%, #F7F1E6 48%, #A65B1A 50%, #7C4211 100%);
+}
+.spc-swatch.spc-graphite {
+  background: linear-gradient(135deg, #F4F4F2 0%, #F4F4F2 48%, #1E232A 50%, #0E1115 100%);
+}
+
+/* Tonal Translucent 5-Palette Soft Borderless Orbs */
+.stylelab-glass-palette-chip .spc-swatch {
+  border-color: transparent;
+  box-shadow: none;
+}
+.spc-swatch.spc-glass-nebula {
+  background:
+    radial-gradient(circle at 30% 25%, rgba(186, 220, 255, 0.85) 0%, transparent 58%),
+    linear-gradient(135deg, #274690 0%, #5274DB 54%, #CBDFFF 100%);
+}
+.spc-swatch.spc-glass-sakura {
+  background:
+    radial-gradient(circle at 30% 25%, rgba(253, 213, 236, 0.88) 0%, transparent 58%),
+    linear-gradient(135deg, #98396A 0%, #D972A8 54%, #F6DFEE 100%);
+}
+.spc-swatch.spc-glass-aurora {
+  background:
+    radial-gradient(circle at 30% 25%, rgba(167, 243, 224, 0.86) 0%, transparent 58%),
+    linear-gradient(135deg, #0E6B6B 0%, #2AA89B 54%, #CCF2EA 100%);
+}
+.spc-swatch.spc-glass-sunset {
+  background:
+    radial-gradient(circle at 30% 25%, rgba(254, 232, 180, 0.88) 0%, transparent 58%),
+    linear-gradient(135deg, #B5542B 0%, #E08A4E 54%, #FAE7D4 100%);
+}
+.spc-swatch.spc-glass-mist {
+  background:
+    radial-gradient(circle at 30% 25%, rgba(248, 250, 252, 0.9) 0%, transparent 58%),
+    linear-gradient(135deg, #334155 0%, #7C8CA1 54%, #E6ECF2 100%);
+}
+
+.spc-label {
+  font-size: 10.5px;
+  font-weight: 600;
+  line-height: 1.15;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  max-width: 100%;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .stylelab-palette-row,
+  .stylelab-palette-row.is-collapsed {
+    transition: none;
+  }
+}
+
+.stylelab-mini-name {
+  font-size: 12px;
+  font-weight: 700;
+  line-height: 1.2;
+}
+
+.stylelab-mini-en {
+  font-size: 10px;
+  opacity: 0.72;
+  line-height: 1.1;
+}
+
+.stylelab-settings-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 12px;
+}
+
+.stylelab-settings-actions .m3-btn {
+  flex: 1 1 120px;
+}
+
+/* Settings: Ambient Background Motion Toggle & 0-165Hz Refresh Rate Selector */
+.stylelab-switch-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.stylelab-switch-text {
+  flex: 1 1 auto;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.stylelab-switch-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.stylelab-switch-desc {
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.45;
+  color: var(--md-text-secondary);
+}
+
+.stylelab-switch {
+  flex-shrink: 0;
+}
+
+.stylelab-hz-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(84px, 1fr));
+  gap: 6px;
+  margin-top: 8px;
+}
+
+.stylelab-hz-chip {
+  appearance: none;
+  border: 1.5px solid var(--md-outline-variant);
+  background: var(--md-surface-low);
+  color: var(--md-text);
+  border-radius: 12px;
+  padding: 7px 6px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 2px;
+  cursor: pointer;
+  min-width: 0;
+}
+
+.stylelab-hz-chip.active {
+  border-color: var(--md-primary);
+  background: var(--md-primary-container);
+  color: var(--md-on-primary-container);
+}
+
+.stylelab-hz-chip .shz-val {
+  font-size: 12.5px;
+  font-weight: 700;
+  line-height: 1.2;
+  white-space: nowrap;
+}
+
+.stylelab-hz-chip .shz-sub {
+  font-size: 10px;
+  line-height: 1.15;
+  opacity: 0.78;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  max-width: 100%;
+}
+
+/* PC Desktop / Browser / IDE Sidecar Read-Only Refresh-Rate Row */
+#settings-refresh-rate-row .section-heading-row {
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+#settings-refresh-rate-row.is-desktop-readonly .stylelab-hz-grid {
+  display: none;
+}
+
+#settings-refresh-rate-row.is-desktop-readonly #settings-refresh-rate-hint {
+  margin-top: 4px;
+}
+
+/* Desktop Pointer Hover Polish for Appearance Pickers (zero specificity so themes win cleanly) */
+@media (hover: hover) {
+  :where(.stylelab-mini-card, .stylelab-palette-chip, .stylelab-font-chip, .stylelab-hz-chip):hover:not(.active) {
+    background: var(--md-surface);
+    border-color: var(--md-outline);
+  }
+  :where(.stylelab-font-import-btn):hover {
+    background: var(--md-surface);
+    color: var(--md-text);
+  }
+}
+
+/* Conversation Rename Dialog */
+.conv-rename-dialog-card {
+  gap: 10px;
+}
+
+.conv-rename-field {
+  margin: 4px 0 6px;
+}
+
+.conv-rename-actions {
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+}
+
+.conv-rename-actions-right {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  margin-left: auto;
+}
+
+/* Active Style Dot Accent Tokens */
+html[data-style="editorial"] {
+  --stylelab-dot-bg: var(--md-primary, #C2412D);
+}
+html[data-style="glass"] {
+  --stylelab-dot-bg: var(--md-primary, #5274DB);
+}
+html[data-style="original"] {
+  --stylelab-dot-bg: #0B57D0;
+}
+
+/* ==========================================================================
+   6. Custom Font Overrides (html[data-font != "auto"])
+   Higher specificity than style-*.css so user-selected font always takes
+   effect cleanly while preserving monospace on code/pre (unless mono/custom).
+   ========================================================================== */
+html[data-font="sans"],
+html[data-style][data-font="sans"] body,
+html[data-style][data-font="sans"] button,
+html[data-style][data-font="sans"] input,
+html[data-style][data-font="sans"] textarea,
+html[data-style][data-font="sans"] .welcome-title,
+html[data-style][data-font="sans"] .hero-title,
+html[data-style][data-font="sans"] .conv-title,
+html[data-style][data-font="sans"] .sheet-title,
+html[data-style][data-font="sans"] .m3-dialog-title,
+html[data-style][data-font="sans"] .drawer-brand-title,
+html[data-style][data-font="sans"] .md-body,
+html[data-style][data-font="sans"] .md-body h1,
+html[data-style][data-font="sans"] .md-body h2,
+html[data-style][data-font="sans"] .md-body h3,
+html[data-style][data-font="sans"] .user-bubble {
+  font-family: var(--stylelab-font-sans);
+}
+
+html[data-font="serif"],
+html[data-style][data-font="serif"] body,
+html[data-style][data-font="serif"] button,
+html[data-style][data-font="serif"] input,
+html[data-style][data-font="serif"] textarea,
+html[data-style][data-font="serif"] .welcome-title,
+html[data-style][data-font="serif"] .hero-title,
+html[data-style][data-font="serif"] .conv-title,
+html[data-style][data-font="serif"] .sheet-title,
+html[data-style][data-font="serif"] .m3-dialog-title,
+html[data-style][data-font="serif"] .drawer-brand-title,
+html[data-style][data-font="serif"] .md-body,
+html[data-style][data-font="serif"] .md-body h1,
+html[data-style][data-font="serif"] .md-body h2,
+html[data-style][data-font="serif"] .md-body h3,
+html[data-style][data-font="serif"] .user-bubble {
+  font-family: var(--stylelab-font-serif);
+}
+
+html[data-font="rounded"],
+html[data-style][data-font="rounded"] body,
+html[data-style][data-font="rounded"] button,
+html[data-style][data-font="rounded"] input,
+html[data-style][data-font="rounded"] textarea,
+html[data-style][data-font="rounded"] .welcome-title,
+html[data-style][data-font="rounded"] .hero-title,
+html[data-style][data-font="rounded"] .conv-title,
+html[data-style][data-font="rounded"] .sheet-title,
+html[data-style][data-font="rounded"] .m3-dialog-title,
+html[data-style][data-font="rounded"] .drawer-brand-title,
+html[data-style][data-font="rounded"] .md-body,
+html[data-style][data-font="rounded"] .md-body h1,
+html[data-style][data-font="rounded"] .md-body h2,
+html[data-style][data-font="rounded"] .md-body h3,
+html[data-style][data-font="rounded"] .user-bubble {
+  font-family: var(--stylelab-font-rounded);
+}
+
+html[data-font="mono"],
+html[data-style][data-font="mono"] body,
+html[data-style][data-font="mono"] button,
+html[data-style][data-font="mono"] input,
+html[data-style][data-font="mono"] textarea,
+html[data-style][data-font="mono"] .welcome-title,
+html[data-style][data-font="mono"] .hero-title,
+html[data-style][data-font="mono"] .conv-title,
+html[data-style][data-font="mono"] .sheet-title,
+html[data-style][data-font="mono"] .m3-dialog-title,
+html[data-style][data-font="mono"] .drawer-brand-title,
+html[data-style][data-font="mono"] .md-body,
+html[data-style][data-font="mono"] .md-body h1,
+html[data-style][data-font="mono"] .md-body h2,
+html[data-style][data-font="mono"] .md-body h3,
+html[data-style][data-font="mono"] .user-bubble,
+html[data-style][data-font="mono"] pre,
+html[data-style][data-font="mono"] code {
+  font-family: var(--stylelab-font-mono);
+}
+
+html[data-font="custom"],
+html[data-style][data-font="custom"] body,
+html[data-style][data-font="custom"] button,
+html[data-style][data-font="custom"] input,
+html[data-style][data-font="custom"] textarea,
+html[data-style][data-font="custom"] .welcome-title,
+html[data-style][data-font="custom"] .hero-title,
+html[data-style][data-font="custom"] .conv-title,
+html[data-style][data-font="custom"] .sheet-title,
+html[data-style][data-font="custom"] .m3-dialog-title,
+html[data-style][data-font="custom"] .drawer-brand-title,
+html[data-style][data-font="custom"] .md-body,
+html[data-style][data-font="custom"] .md-body h1,
+html[data-style][data-font="custom"] .md-body h2,
+html[data-style][data-font="custom"] .md-body h3,
+html[data-style][data-font="custom"] .user-bubble {
+  font-family: var(--stylelab-font-custom);
+}
+
+/* Keep code blocks cleanly monospace under sans/serif/rounded overrides */
+html[data-style][data-font="sans"] pre,
+html[data-style][data-font="sans"] code,
+html[data-style][data-font="serif"] pre,
+html[data-style][data-font="serif"] code,
+html[data-style][data-font="rounded"] pre,
+html[data-style][data-font="rounded"] code {
+  font-family: var(--stylelab-font-mono);
+}

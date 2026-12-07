@@ -54,11 +54,12 @@ from typing import Any
 from aiohttp import WSMsgType, web
 
 APP_NAME = "Antigravity Link Server"
-APP_VERSION = "1.9.12"
-APK_FILENAME = "Antigravity-Mobile-Universal-v2.10.apk"
-_DEFAULT_APK_VERSION_CODE = 41
+APP_VERSION = "1.9.13"
+APK_FILENAME = "Antigravity-Mobile-Universal-v2.11.apk"
+_DEFAULT_APK_VERSION_CODE = 42
 DEFAULT_GITHUB_REPO = "jij793053-prog/antigravity-mobile-workbench"
 _APK_FALLBACK_FILENAMES: tuple[str, ...] = (
+    "Antigravity-Mobile-Universal-v2.10.apk",
     "Antigravity-Mobile-Universal-v2.9.apk",
     "Antigravity-Mobile-Universal-v2.8.apk",
     "Antigravity-Mobile-Universal-v2.7.apk",
@@ -972,6 +973,34 @@ _RECENT_CLIENT_MSG_IDS: collections.OrderedDict[str, dict[str, Any]] = collectio
 _RECENT_CLIENT_MSG_IDS_MAX = 128
 _PENDING_SPAWNS: int = 0
 _MAX_CONCURRENT_RUNS = 4
+
+
+def _parse_env_timeout_sec(env_key: str, default_val: float, *, min_val: float = 10.0) -> float:
+    raw = str(os.environ.get(env_key) or "").strip()
+    if not raw:
+        return default_val
+    try:
+        val = float(raw)
+        if math.isfinite(val) and val >= min_val:
+            return val
+    except ValueError:
+        pass
+    return default_val
+
+
+# Activity-aware run timeout ceilings (replaces legacy fixed 1800s kill):
+# - Standard turns: 2h max (`AGY_RUN_MAX_TIMEOUT_SEC`)
+# - /swarm multi-agent runs: 4h max (`AGY_RUN_SWARM_MAX_TIMEOUT_SEC`)
+# - True hung-run detection: 45m of zero stdout/stderr/transcript/swarm-board activity (`AGY_RUN_IDLE_TIMEOUT_SEC`)
+AGY_RUN_MAX_TIMEOUT_SEC = _parse_env_timeout_sec("AGY_RUN_MAX_TIMEOUT_SEC", 7200.0, min_val=60.0)
+AGY_RUN_SWARM_MAX_TIMEOUT_SEC = _parse_env_timeout_sec(
+    "AGY_RUN_SWARM_MAX_TIMEOUT_SEC",
+    max(14400.0, AGY_RUN_MAX_TIMEOUT_SEC),
+    min_val=60.0,
+)
+AGY_RUN_IDLE_TIMEOUT_SEC = _parse_env_timeout_sec("AGY_RUN_IDLE_TIMEOUT_SEC", 2700.0, min_val=30.0)
+AGY_RUN_WATCHDOG_POLL_SEC = _parse_env_timeout_sec("AGY_RUN_WATCHDOG_POLL_SEC", 5.0, min_val=0.05)
+
 _WS_CLIENTS: set[web.WebSocketResponse] = set()
 _MAX_WS_CLIENTS = 32
 _LOOP: asyncio.AbstractEventLoop | None = None
@@ -4702,6 +4731,272 @@ def check_offload_available(
             return stale_ret
 
     return _probe_offload_health_once(max(0.3, float(timeout_sec or 1.2)))
+
+
+_OFFLOAD_START_LOCK = threading.Lock()
+_OFFLOAD_PLUGIN_HOST_PATH = pathlib.Path.home() / ".gemini" / "gemini-offload" / "plugin_host.json"
+
+
+def _read_offload_plugin_host_config() -> dict[str, Any]:
+    """Read optional `~/.gemini/gemini-offload/plugin_host.json` safely."""
+    try:
+        cfg_path = _OFFLOAD_PLUGIN_HOST_PATH
+        if not cfg_path.is_file():
+            return {}
+        raw = cfg_path.read_text(encoding="utf-8-sig")
+        parsed = json.loads(raw)
+        return parsed if isinstance(parsed, dict) else {}
+    except Exception:
+        return {}
+
+
+def _parse_offload_port(raw: Any, fallback: int = 18796) -> int:
+    try:
+        n = int(str(raw).strip())
+        if 1 <= n <= 65535:
+            return n
+    except (TypeError, ValueError):
+        pass
+    return fallback
+
+
+def _resolve_offload_daemon_info() -> dict[str, Any]:
+    """Locate local `agent-app-offload/offload_daemon.py`, target port, and Python interpreter."""
+    host_cfg = _read_offload_plugin_host_config()
+
+    port = 18796
+    base = _normalized_offload_base_url()
+    if base:
+        try:
+            parsed_base = urllib.parse.urlparse(base)
+            if parsed_base.port:
+                port = _parse_offload_port(parsed_base.port, 18796)
+        except Exception:
+            pass
+    elif host_cfg.get("port") is not None:
+        port = _parse_offload_port(host_cfg.get("port"), 18796)
+
+    env_py = str(os.environ.get("GEMINI_OFFLOAD_PYTHON") or "").strip()
+    cfg_py = str(host_cfg.get("pythonBin") or "").strip() if isinstance(host_cfg.get("pythonBin"), str) else ""
+    preferred_py = env_py or cfg_py
+
+    candidates: list[tuple[pathlib.Path, str]] = []
+    env_dir = str(os.environ.get("GEMINI_OFFLOAD_DIR") or "").strip()
+    if env_dir:
+        candidates.append((pathlib.Path(env_dir).expanduser(), preferred_py))
+
+    host_dir_raw = host_cfg.get("daemonDir") or host_cfg.get("serverDir")
+    if isinstance(host_dir_raw, str) and host_dir_raw.strip():
+        candidates.append((pathlib.Path(host_dir_raw.strip()).expanduser(), preferred_py))
+
+    candidates.append((PROJECT_DIR.parent / "agent-app-offload", preferred_py))
+    if WORKSPACE_ROOT:
+        candidates.append((WORKSPACE_ROOT / "projects" / "agent-app-offload", preferred_py))
+
+    seen_dirs: set[str] = set()
+    daemon_dir: pathlib.Path | None = None
+    daemon_py: pathlib.Path | None = None
+    configured_py = ""
+    for cand_dir, cand_py in candidates:
+        try:
+            resolved_dir = cand_dir.resolve()
+        except OSError:
+            resolved_dir = cand_dir
+        key = str(resolved_dir).lower()
+        if key in seen_dirs:
+            continue
+        seen_dirs.add(key)
+        try:
+            py_file = resolved_dir / "offload_daemon.py"
+            if py_file.is_file():
+                daemon_dir = resolved_dir
+                daemon_py = py_file
+                configured_py = cand_py
+                break
+        except OSError:
+            continue
+
+    if daemon_dir is None or daemon_py is None:
+        return {
+            "installed": False,
+            "daemon_dir": "",
+            "daemon_py": "",
+            "python_bin": "",
+            "port": port,
+        }
+
+    venv_sub = ("Scripts", "python.exe") if os.name == "nt" else ("bin", "python")
+    py_candidates: list[str] = []
+    for raw_py in (
+        env_py,
+        configured_py,
+        str(daemon_dir / ".venv" / venv_sub[0] / venv_sub[1]),
+        str(daemon_dir / "venv" / venv_sub[0] / venv_sub[1]),
+        sys.executable,
+    ):
+        s = str(raw_py or "").strip()
+        if s and s not in py_candidates:
+            py_candidates.append(s)
+
+    python_bin = ""
+    for cand_py in py_candidates:
+        try:
+            p = pathlib.Path(cand_py).expanduser()
+            if p.is_file():
+                python_bin = str(p)
+                break
+        except OSError:
+            continue
+    if not python_bin:
+        python_bin = shutil.which("python") or shutil.which("python3") or ""
+
+    return {
+        "installed": True,
+        "daemon_dir": str(daemon_dir),
+        "daemon_py": str(daemon_py),
+        "python_bin": python_bin,
+        "port": port,
+    }
+
+
+def _detect_offload_installed() -> bool:
+    """Return True if local Offload daemon (`agent-app-offload/offload_daemon.py` or plugin_host.json target) exists."""
+    return bool(_resolve_offload_daemon_info().get("installed"))
+
+
+def _start_offload_daemon_sync(wait_timeout_sec: float = 8.0) -> tuple[int, dict[str, Any]]:
+    """Start local Offload daemon (`offload_daemon.py`) if installed and offline, then poll `/health` briefly."""
+    if _probe_offload_health_once(timeout_sec=1.2):
+        return 200, {
+            "ok": True,
+            "offload_available": True,
+            "offload_installed": True,
+            "started": False,
+            "detail": "算力外包服务已在运行",
+        }
+
+    with _OFFLOAD_START_LOCK:
+        if _probe_offload_health_once(timeout_sec=1.0):
+            return 200, {
+                "ok": True,
+                "offload_available": True,
+                "offload_installed": True,
+                "started": False,
+                "detail": "算力外包服务已在运行",
+            }
+
+        info = _resolve_offload_daemon_info()
+        if not info.get("installed") or not info.get("daemon_py"):
+            detail = "未检测到本机算力外包服务（未找到 agent-app-offload/offload_daemon.py）"
+            return 404, {
+                "ok": False,
+                "offload_available": False,
+                "offload_installed": False,
+                "started": False,
+                "detail": detail,
+                "error": detail,
+            }
+
+        python_bin = str(info.get("python_bin") or "").strip()
+        daemon_dir = str(info.get("daemon_dir") or "").strip()
+        daemon_py = str(info.get("daemon_py") or "").strip()
+        port = _parse_offload_port(info.get("port"), 18796)
+        if not python_bin:
+            detail = "未找到可用的 Python 解释器，无法启动算力外包服务"
+            return 500, {
+                "ok": False,
+                "offload_available": False,
+                "offload_installed": True,
+                "started": False,
+                "detail": detail,
+                "error": detail,
+            }
+
+        cmd = [python_bin, daemon_py, "--port", str(port)]
+        env = os.environ.copy()
+        env["OFFLOAD_DAEMON_PORT"] = str(port)
+        env["GEMINI_OFFLOAD_PORT"] = str(port)
+
+        popen_kwargs: dict[str, Any] = {
+            "cwd": daemon_dir,
+            "stdin": subprocess.DEVNULL,
+            "stdout": subprocess.DEVNULL,
+            "stderr": subprocess.DEVNULL,
+            "shell": False,
+            "env": env,
+            "close_fds": True,
+        }
+        if os.name == "nt":
+            creation_flags = (
+                getattr(subprocess, "CREATE_NO_WINDOW", _NO_WINDOW)
+                | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200)
+                | getattr(subprocess, "DETACHED_PROCESS", 0x00000008)
+            )
+            popen_kwargs["creationflags"] = creation_flags
+        else:
+            popen_kwargs["start_new_session"] = True
+
+        try:
+            proc = subprocess.Popen(cmd, **popen_kwargs)
+        except Exception as exc:
+            detail = f"启动算力外包服务进程失败: {exc}"
+            return 500, {
+                "ok": False,
+                "offload_available": False,
+                "offload_installed": True,
+                "started": False,
+                "detail": detail,
+                "error": detail,
+            }
+
+        deadline = time.monotonic() + max(2.0, min(15.0, float(wait_timeout_sec or 8.0)))
+        while time.monotonic() < deadline:
+            time.sleep(0.4)
+            if _probe_offload_health_once(timeout_sec=1.0):
+                return 200, {
+                    "ok": True,
+                    "offload_available": True,
+                    "offload_installed": True,
+                    "started": True,
+                    "detail": "算力外包服务已启动并就绪",
+                }
+            rc = proc.poll()
+            if rc is not None:
+                if _probe_offload_health_once(timeout_sec=0.8):
+                    return 200, {
+                        "ok": True,
+                        "offload_available": True,
+                        "offload_installed": True,
+                        "started": False,
+                        "detail": "算力外包服务已在运行",
+                    }
+                detail = f"算力外包服务启动后提前退出（退出码 {rc}）"
+                return 500, {
+                    "ok": False,
+                    "offload_available": False,
+                    "offload_installed": True,
+                    "started": False,
+                    "detail": detail,
+                    "error": detail,
+                }
+
+        if _probe_offload_health_once(timeout_sec=1.0):
+            return 200, {
+                "ok": True,
+                "offload_available": True,
+                "offload_installed": True,
+                "started": True,
+                "detail": "算力外包服务已启动并就绪",
+            }
+        detail = "算力外包服务已拉起但等待就绪超时，请稍后重试"
+        return 503, {
+            "ok": False,
+            "offload_available": False,
+            "offload_installed": True,
+            "started": True,
+            "detail": detail,
+            "error": detail,
+        }
 
 
 def get_qq_dm_cids() -> set[str]:
@@ -9385,6 +9680,187 @@ def _cancel_pending_interactions_for_run(run_id: str, reason: str = "cancelled")
         _broadcast_ws(pl)
 
 
+def _has_pending_interaction_for_run(run_id: str) -> bool:
+    if not run_id:
+        return False
+    with _PENDING_INTERACTIONS_LOCK:
+        return any(
+            isinstance(v, dict) and v.get("run_id") == run_id and v.get("status") == "pending"
+            for v in _PENDING_INTERACTIONS.values()
+        )
+
+
+def _is_run_swarm_active(run_rec: dict[str, Any], swarm_dir_found: bool = False) -> bool:
+    if swarm_dir_found or bool(run_rec.get("swarm_mode")):
+        return True
+    p_txt = str(run_rec.get("prompt") or "").strip()
+    if p_txt == "/swarm" or p_txt.startswith("/swarm "):
+        return True
+    tools = run_rec.get("tools")
+    if isinstance(tools, list):
+        for t in tools[-20:]:
+            if isinstance(t, dict) and str(t.get("name") or "").strip().lower() in (
+                "swarm",
+                "swarm_wait",
+                "post_message",
+                "read_board",
+            ):
+                return True
+    return False
+
+
+def _probe_run_disk_activity_sig(run_rec: dict[str, Any]) -> tuple[tuple[Any, ...], bool]:
+    """Stat-only signature of transcript(s) and swarm board/worker transcripts to prove liveness."""
+    cids: list[str] = []
+    for k in ("cid", "display_cid"):
+        c_val = str(run_rec.get(k) or "").strip()
+        if c_val and _is_valid_cid(c_val) and c_val not in cids:
+            cids.append(c_val)
+
+    tf_sigs: list[tuple[str, int, int]] = []
+    for c_val in cids:
+        for tag, root in (("cli", CLI_BRAIN), ("desk", DESKTOP_BRAIN), ("ds", DEEPSEEK_BRAIN)):
+            st_pair = _stat_pair_fast(root / c_val / ".system_generated" / "logs" / "transcript.jsonl")
+            if st_pair != (0, 0):
+                tf_sigs.append((f"{tag}:{c_val}", st_pair[0], st_pair[1]))
+
+    swarm_sig: tuple[Any, ...] = ()
+    swarm_found = False
+    for c_val in cids:
+        sdir, brain_root = _locate_swarm_dir(c_val)
+        if sdir is None:
+            continue
+        swarm_found = True
+        b_sig = _stat_pair_fast(sdir / "board.jsonl")
+        m_sig = _stat_pair_fast(sdir / "members.json")
+        p_sig = _stat_pair_fast(sdir / "plan.json")
+        s_sig = _stat_pair_fast(sdir / "swarm.json")
+        worker_sigs: list[tuple[str, int, int]] = []
+        m_doc = _read_json_file_safe(sdir / "members.json")
+        raw_members = m_doc.get("members") if isinstance(m_doc.get("members"), dict) else {}
+        alt_root = CLI_BRAIN if brain_root == DESKTOP_BRAIN else DESKTOP_BRAIN
+        for nm in sorted(raw_members.keys()):
+            m_raw = raw_members.get(nm)
+            if not isinstance(m_raw, dict):
+                continue
+            _, killed = _classify_swarm_member_state(m_raw)
+            if killed:
+                continue
+            mcid = str(m_raw.get("conversation_id") or "").strip()
+            if not _is_valid_cid(mcid):
+                continue
+            w_st = _stat_pair_fast(brain_root / mcid / ".system_generated" / "logs" / "transcript.jsonl")
+            if w_st == (0, 0):
+                w_st = _stat_pair_fast(alt_root / mcid / ".system_generated" / "logs" / "transcript.jsonl")
+            worker_sigs.append((nm, w_st[0], w_st[1]))
+        swarm_sig = (sdir.as_posix(), b_sig, m_sig, p_sig, s_sig, tuple(worker_sigs))
+        break
+
+    return (tuple(tf_sigs), swarm_sig), swarm_found
+
+
+class _RunActivityMonitor:
+    """Activity-aware timeout monitor for CLI, ACP, and DSH chat & /swarm runs.
+
+    Keeps active runs alive whenever stdout/stderr/transcript/swarm-board/worker-transcript
+    activity or a pending user permission prompt is observed, up to the max ceiling
+    (`AGY_RUN_SWARM_MAX_TIMEOUT_SEC` for swarm runs, `AGY_RUN_MAX_TIMEOUT_SEC` for standard runs),
+    and terminates only when genuinely idle past `AGY_RUN_IDLE_TIMEOUT_SEC` or exceeding max ceiling.
+    """
+
+    def __init__(
+        self,
+        *,
+        run_rec: dict[str, Any] | None = None,
+        run_id: str = "",
+        is_swarm: bool = False,
+        max_timeout_sec: float | None = None,
+        idle_timeout_sec: float | None = None,
+        disk_probe_fn: Any = None,
+        pending_interaction_fn: Any = None,
+        clock_fn: Any = time.monotonic,
+    ) -> None:
+        self._run_rec = run_rec if isinstance(run_rec, dict) else {}
+        self._run_id = str(run_id or self._run_rec.get("run_id") or "")
+        self._is_swarm = bool(is_swarm)
+        self._explicit_max = float(max_timeout_sec) if max_timeout_sec is not None else None
+        self._explicit_idle = float(idle_timeout_sec) if idle_timeout_sec is not None else None
+        self._disk_probe_fn = disk_probe_fn
+        self._pending_interaction_fn = pending_interaction_fn
+        self._clock = clock_fn
+        now = float(self._clock())
+        self.started_mono: float = now
+        self.last_activity_mono: float = now
+        self._last_disk_sig: tuple[Any, ...] | None = None
+        self._lock = threading.Lock()
+        self.timeout_kind: str = ""
+        self.timeout_reason: str = ""
+
+    def touch(self, now: float | None = None) -> None:
+        ts = float(self._clock()) if now is None else float(now)
+        with self._lock:
+            if ts > self.last_activity_mono:
+                self.last_activity_mono = ts
+
+    def effective_limits(self, swarm_hint: bool = False) -> tuple[float, float]:
+        is_sw = self._is_swarm or _is_run_swarm_active(self._run_rec, swarm_dir_found=swarm_hint)
+        if is_sw:
+            self._is_swarm = True
+        if self._explicit_max is not None:
+            max_sec = self._explicit_max
+        else:
+            max_sec = float(AGY_RUN_SWARM_MAX_TIMEOUT_SEC if is_sw else AGY_RUN_MAX_TIMEOUT_SEC)
+        idle_sec = self._explicit_idle if self._explicit_idle is not None else float(AGY_RUN_IDLE_TIMEOUT_SEC)
+        return max_sec, idle_sec
+
+    def check(self, now: float | None = None) -> tuple[str, str]:
+        cur = float(self._clock()) if now is None else float(now)
+        swarm_hint = False
+        if callable(self._disk_probe_fn):
+            try:
+                sig, swarm_hint = self._disk_probe_fn()
+                with self._lock:
+                    if self._last_disk_sig is None:
+                        self._last_disk_sig = sig
+                    elif sig != self._last_disk_sig:
+                        self._last_disk_sig = sig
+                        if cur > self.last_activity_mono:
+                            self.last_activity_mono = cur
+            except Exception:
+                pass
+        if callable(self._pending_interaction_fn):
+            try:
+                if self._pending_interaction_fn():
+                    self.touch(cur)
+            except Exception:
+                pass
+
+        max_sec, idle_sec = self.effective_limits(swarm_hint=swarm_hint)
+        with self._lock:
+            elapsed = max(0.0, cur - self.started_mono)
+            idle_elapsed = max(0.0, cur - self.last_activity_mono)
+            if max_sec > 0 and elapsed >= max_sec:
+                self.timeout_kind = "max"
+                mode_lbl = "/swarm 多智能体" if self._is_swarm else "对话"
+                max_s_lbl = f"{int(round(max_sec))}s" if max_sec >= 10.0 else f"{max_sec:.1f}s"
+                el_s_lbl = f"{int(elapsed)}s" if elapsed >= 10.0 else f"{elapsed:.1f}s"
+                self.timeout_reason = (
+                    f"{mode_lbl}任务运行已达最大时长上限（{max_s_lbl} / {max_sec / 3600.0:.1f}h，"
+                    f"已运行 {el_s_lbl}），已自动终止 (timeout: max_duration)"
+                )
+                return self.timeout_kind, self.timeout_reason
+            if idle_sec > 0 and idle_elapsed >= idle_sec:
+                self.timeout_kind = "idle"
+                idle_el_lbl = f"{int(idle_elapsed)}s" if idle_elapsed >= 10.0 else f"{idle_elapsed:.1f}s"
+                idle_cap_lbl = f"{int(round(idle_sec))}s" if idle_sec >= 10.0 else f"{idle_sec:.1f}s"
+                self.timeout_reason = (
+                    f"任务已连续 {idle_el_lbl} 无输出、日志或蜂群看板活动"
+                    f"（空闲超时上限 {idle_cap_lbl}），判定为卡死并已自动终止 (timeout: idle)"
+                )
+                return self.timeout_kind, self.timeout_reason
+        return "", ""
+
+
 def _terminate_proc_safely(proc: subprocess.Popen[Any] | None) -> None:
     if proc is None or proc.poll() is not None:
         return
@@ -10393,11 +10869,20 @@ def _start_dsh_acp_run(
         "running": True,
         "canceled": False,
         "cancel_reason": "",
+        "timeout_kind": "",
+        "timeout_reason": "",
         "started_at": started_ts,
         "started_at_iso": started_iso,
         "stderr": "",
         "acp": True,
     }
+    activity_mon = _RunActivityMonitor(
+        run_rec=run_rec,
+        run_id=run_id,
+        is_swarm=False,
+        disk_probe_fn=lambda: _probe_run_disk_activity_sig(run_rec),
+        pending_interaction_fn=lambda: _has_pending_interaction_for_run(run_id),
+    )
 
     def _acp_send_raw(payload: dict[str, Any]) -> bool:
         if proc.poll() is not None or proc.stdin is None:
@@ -10411,7 +10896,12 @@ def _start_dsh_acp_run(
         except Exception:
             return False
 
-    def _acp_rpc(method: str, params: dict[str, Any], timeout: float = 30.0) -> dict[str, Any]:
+    def _acp_rpc(
+        method: str,
+        params: dict[str, Any],
+        timeout: float = 30.0,
+        activity_monitor: _RunActivityMonitor | None = None,
+    ) -> dict[str, Any]:
         nonlocal rpc_seq
         with rpc_lock:
             rpc_seq += 1
@@ -10421,10 +10911,29 @@ def _start_dsh_acp_run(
         try:
             if not _acp_send_raw({"jsonrpc": "2.0", "id": rid, "method": method, "params": params}):
                 return {"error": {"code": -32000, "message": "failed to write DSH ACP stdin"}}
-            try:
-                return q.get(timeout=timeout)
-            except queue.Empty:
-                return {"error": {"code": -32001, "message": f"DSH ACP timeout after {timeout:.0f}s ({method})"}}
+            if activity_monitor is None:
+                try:
+                    return q.get(timeout=timeout)
+                except queue.Empty:
+                    return {"error": {"code": -32001, "message": f"DSH ACP timeout after {timeout:.0f}s ({method})"}}
+            poll_sec = max(0.05, min(float(AGY_RUN_WATCHDOG_POLL_SEC), 5.0))
+            while True:
+                try:
+                    return q.get(timeout=poll_sec)
+                except queue.Empty:
+                    if run_rec.get("canceled") or proc.poll() is not None:
+                        try:
+                            return q.get(timeout=0.5)
+                        except queue.Empty:
+                            return {"error": {"code": -32000, "message": "DSH ACP process exited"}}
+                    t_kind, t_reason = activity_monitor.check()
+                    if t_kind:
+                        run_rec["timeout_kind"] = t_kind
+                        run_rec["timeout_reason"] = t_reason
+                        sid_cur = str(run_rec.get("dsh_session_id") or "").strip()
+                        if sid_cur:
+                            _acp_send_raw({"jsonrpc": "2.0", "method": "session/cancel", "params": {"sessionId": sid_cur}})
+                        return {"error": {"code": -32001, "message": t_reason}}
         finally:
             rpc_pending.pop(rid, None)
 
@@ -10551,6 +11060,7 @@ def _start_dsh_acp_run(
                 for ln in proc.stderr:
                     s = ln.strip()
                     if s:
+                        activity_mon.touch()
                         stderr_lines.append(s[:300])
         except Exception:
             pass
@@ -10560,6 +11070,7 @@ def _start_dsh_acp_run(
             if proc.stdout is None:
                 return
             for raw_ln in proc.stdout:
+                activity_mon.touch()
                 s_ln = raw_ln.strip()
                 if not s_ln or not s_ln.startswith("{"):
                     continue
@@ -10826,11 +11337,12 @@ def _start_dsh_acp_run(
 
     def _dsh_prompt_worker() -> None:
         prompt_err = ""
+        activity_mon.touch()
         try:
             pr = _acp_rpc(
                 "session/prompt",
                 {"sessionId": bound_dsh_sid, "prompt": prompt_blocks},
-                timeout=1800.0,
+                activity_monitor=activity_mon,
             )
             if isinstance(pr, dict) and "error" in pr:
                 err_o = pr.get("error") if isinstance(pr.get("error"), dict) else {}
@@ -10846,7 +11358,11 @@ def _start_dsh_acp_run(
             # CRITICAL: Always call session/close before terminating so DSH flushes v4 zstd & releases Win32 semaphore
             if proc.poll() is None:
                 try:
-                    _acp_rpc("session/close", {"sessionId": bound_dsh_sid}, timeout=5.0)
+                    _acp_rpc(
+                        "session/close",
+                        {"sessionId": bound_dsh_sid},
+                        timeout=1.5 if (run_rec.get("canceled") or run_rec.get("timeout_kind")) else 5.0,
+                    )
                 except Exception:
                     pass
                 try:
@@ -10949,10 +11465,14 @@ def _start_dsh_acp_run(
                 _broadcast_ws(ev_dsh_c)
                 if cancel_reason == "interrupt":
                     should_drain = True
-            elif prompt_err and not final_resp and not raw_tool_calls:
-                err_clean = _sanitize_error_text(prompt_err or "\n".join(stderr_lines) or "DeepSeek DSH 执行失败")
-                err_cat = _classify_run_error(err_clean)
-                _broadcast_ws({
+            elif run_rec.get("timeout_kind") or (prompt_err and not final_resp and not raw_tool_calls):
+                t_kind_dsh = str(run_rec.get("timeout_kind") or "")
+                err_src = str(run_rec.get("timeout_reason") or "") or prompt_err or "\n".join(stderr_lines) or "DeepSeek DSH 执行失败"
+                err_clean = _sanitize_error_text(err_src)
+                err_cat = "timeout" if t_kind_dsh else _classify_run_error(err_clean)
+                if t_kind_dsh:
+                    print(f"[{APP_NAME}] DSH run {run_id} ({disp_cid}) terminated ({t_kind_dsh} timeout): {err_clean}", flush=True)
+                ev_dsh_e: dict[str, Any] = {
                     "type": "run_error",
                     "conversation_id": disp_cid,
                     "run_id": run_id,
@@ -10964,7 +11484,14 @@ def _start_dsh_acp_run(
                     "model": eff_model,
                     "swarm_mode": False,
                     "queue": end_q_snap,
-                })
+                }
+                if t_kind_dsh:
+                    ev_dsh_e["timeout_kind"] = t_kind_dsh
+                    ev_dsh_e["response"] = final_resp
+                    ev_dsh_e["tools"] = norm_dsh_tools
+                    ev_dsh_e["thinking"] = th_out
+                    ev_dsh_e["has_partial"] = bool(final_resp or norm_dsh_tools or th_out)
+                _broadcast_ws(ev_dsh_e)
                 should_drain = err_cat not in ("quota", "rate_limit", "auth")
             else:
                 cw = compute_conversation_context_window(disp_cid)
@@ -11589,12 +12116,21 @@ def _start_acp_chat_run(
         "running": True,
         "canceled": False,
         "cancel_reason": "",
+        "timeout_kind": "",
+        "timeout_reason": "",
         "started_at": started_ts,
         "started_at_iso": started_iso,
         "stderr": "",
         "ended_with_question": False,
         "acp": True,
     }
+    activity_mon = _RunActivityMonitor(
+        run_rec=run_rec,
+        run_id=run_id,
+        is_swarm=bool(swarm_mode),
+        disk_probe_fn=lambda: _probe_run_disk_activity_sig(run_rec),
+        pending_interaction_fn=lambda: _has_pending_interaction_for_run(run_id),
+    )
 
     def _acp_send_raw(payload: dict[str, Any]) -> bool:
         if proc.poll() is not None or proc.stdin is None:
@@ -11608,7 +12144,12 @@ def _start_acp_chat_run(
         except Exception:
             return False
 
-    def _acp_rpc(method: str, params: dict[str, Any], timeout: float = 30.0) -> dict[str, Any]:
+    def _acp_rpc(
+        method: str,
+        params: dict[str, Any],
+        timeout: float = 30.0,
+        activity_monitor: _RunActivityMonitor | None = None,
+    ) -> dict[str, Any]:
         nonlocal rpc_seq
         with rpc_lock:
             rpc_seq += 1
@@ -11618,10 +12159,29 @@ def _start_acp_chat_run(
         try:
             if not _acp_send_raw({"jsonrpc": "2.0", "id": rid, "method": method, "params": params}):
                 return {"error": {"code": -32000, "message": "failed to write ACP stdin"}}
-            try:
-                return q.get(timeout=timeout)
-            except _q.Empty:
-                return {"error": {"code": -32001, "message": f"ACP timeout after {timeout:.0f}s ({method})"}}
+            if activity_monitor is None:
+                try:
+                    return q.get(timeout=timeout)
+                except _q.Empty:
+                    return {"error": {"code": -32001, "message": f"ACP timeout after {timeout:.0f}s ({method})"}}
+            poll_sec = max(0.05, min(float(AGY_RUN_WATCHDOG_POLL_SEC), 5.0))
+            while True:
+                try:
+                    return q.get(timeout=poll_sec)
+                except _q.Empty:
+                    if run_rec.get("canceled") or proc.poll() is not None:
+                        try:
+                            return q.get(timeout=0.5)
+                        except _q.Empty:
+                            return {"error": {"code": -32000, "message": "ACP process exited"}}
+                    t_kind, t_reason = activity_monitor.check()
+                    if t_kind:
+                        run_rec["timeout_kind"] = t_kind
+                        run_rec["timeout_reason"] = t_reason
+                        sid_cur = str(run_rec.get("cid") or "").strip()
+                        if sid_cur:
+                            _acp_send_raw({"jsonrpc": "2.0", "method": "session/cancel", "params": {"sessionId": sid_cur}})
+                        return {"error": {"code": -32001, "message": t_reason}}
         finally:
             rpc_pending.pop(rid, None)
 
@@ -11750,6 +12310,7 @@ def _start_acp_chat_run(
                 for ln in proc.stderr:
                     s = ln.strip()
                     if s:
+                        activity_mon.touch()
                         stderr_lines.append(s[:300])
         except Exception:
             pass
@@ -11759,6 +12320,7 @@ def _start_acp_chat_run(
             if proc.stdout is None:
                 return
             for raw_ln in proc.stdout:
+                activity_mon.touch()
                 s_ln = raw_ln.strip()
                 if not s_ln:
                     continue
@@ -12026,11 +12588,12 @@ def _start_acp_chat_run(
         final_resp = ""
         usage: dict[str, Any] = {}
         prompt_err = ""
+        activity_mon.touch()
         try:
             pr = _acp_rpc(
                 "session/prompt",
                 {"sessionId": bound_cid, "prompt": [{"type": "text", "text": full_prompt}]},
-                timeout=1800.0,
+                activity_monitor=activity_mon,
             )
             if isinstance(pr, dict) and "error" in pr:
                 err_o = pr.get("error") if isinstance(pr.get("error"), dict) else {}
@@ -12051,7 +12614,7 @@ def _start_acp_chat_run(
                     _acp_rpc(
                         "session/close",
                         {"sessionId": bound_cid},
-                        timeout=1.5 if run_rec.get("canceled") else 4.0,
+                        timeout=1.5 if (run_rec.get("canceled") or run_rec.get("timeout_kind")) else 4.0,
                     )
                 except Exception:
                     pass
@@ -12132,10 +12695,32 @@ def _start_acp_chat_run(
                 _broadcast_ws(ev_c)
                 if cancel_reason == "interrupt":
                     should_drain = True
-            elif (prompt_err or (proc.returncode not in (0, None))) and not final_resp and not run_rec.get("ended_with_question"):
-                err_src = prompt_err or "\n".join(stderr_lines) or f"exit code {proc.returncode}"
+            elif run_rec.get("timeout_kind") or ((prompt_err or (proc.returncode not in (0, None))) and not final_resp and not run_rec.get("ended_with_question")):
+                t_kind_acp = str(run_rec.get("timeout_kind") or "")
+                err_src = str(run_rec.get("timeout_reason") or "") or prompt_err or "\n".join(stderr_lines) or f"exit code {proc.returncode}"
                 err_clean = _sanitize_error_text(err_src)
-                err_cat = _classify_run_error(err_clean)
+                err_cat = "timeout" if t_kind_acp else _classify_run_error(err_clean)
+                if t_kind_acp:
+                    print(f"[{APP_NAME}] ACP run {run_id} ({cid_end}) terminated ({t_kind_acp} timeout): {err_clean}", flush=True)
+                    acp_to_segs = _collect_run_segments(
+                        run_rec,
+                        end_iso=end_iso,
+                        fallback_text=final_resp,
+                        fallback_tools=norm_acp_tools,
+                        fallback_thinking=final_acp_thinking,
+                    )
+                    if acp_to_segs:
+                        _record_preserved_interrupted_reply(
+                            cid=cid_end,
+                            cli_cid=bound_cid,
+                            run_id=run_id,
+                            user_prompt=display_text,
+                            started_iso=started_iso,
+                            end_iso=end_iso,
+                            model=eff_model,
+                            cancel_reason=f"timeout_{t_kind_acp}",
+                            segments=acp_to_segs,
+                        )
                 ev_e: dict[str, Any] = {
                     "type": "run_error",
                     "conversation_id": cid_end,
@@ -12155,6 +12740,12 @@ def _start_acp_chat_run(
                     "swarm_mode": bool(run_rec.get("swarm_mode", False)),
                     "queue": end_q_snap,
                 }
+                if t_kind_acp:
+                    ev_e["timeout_kind"] = t_kind_acp
+                    ev_e["response"] = final_resp
+                    ev_e["tools"] = norm_acp_tools
+                    ev_e["thinking"] = final_acp_thinking
+                    ev_e["has_partial"] = bool(final_resp or norm_acp_tools or final_acp_thinking)
                 if alias_end:
                     ev_e["aliased_cid"] = alias_end
                 _broadcast_ws(ev_e)
@@ -12451,10 +13042,19 @@ def start_cli_chat_run(
         "running": True,
         "canceled": False,
         "cancel_reason": "",
+        "timeout_kind": "",
+        "timeout_reason": "",
         "started_at": started_ts,
         "started_at_iso": started_iso,
         "stderr": "",
     }
+    activity_mon = _RunActivityMonitor(
+        run_rec=run_rec,
+        run_id=run_id,
+        is_swarm=bool(swarm_mode or prompt_has_swarm),
+        disk_probe_fn=lambda: _probe_run_disk_activity_sig(run_rec),
+        pending_interaction_fn=lambda: _has_pending_interaction_for_run(run_id),
+    )
     with _ACTIVE_RUNS_LOCK:
         _PENDING_SPAWNS = max(0, _PENDING_SPAWNS - 1)
         _ACTIVE_RUNS[pending_key] = run_rec
@@ -12485,15 +13085,39 @@ def start_cli_chat_run(
         _broadcast_ws(cli_start_ev)
 
     def _drain_stderr() -> None:
+        err_chunks: collections.deque[str] = collections.deque(maxlen=60)
         try:
             if proc.stderr is not None:
-                run_rec["stderr"] = proc.stderr.read()
+                for ln in proc.stderr:
+                    s = ln.rstrip("\r\n")
+                    if s:
+                        activity_mon.touch()
+                        err_chunks.append(s[:400])
         except Exception:
             pass
+        if err_chunks:
+            run_rec["stderr"] = "\n".join(err_chunks)
 
     def _stream_worker() -> None:
         t_err = threading.Thread(target=_drain_stderr, daemon=True)
         t_err.start()
+        cli_watchdog_stop = threading.Event()
+
+        def _cli_activity_watchdog() -> None:
+            poll_sec = max(0.05, min(float(AGY_RUN_WATCHDOG_POLL_SEC), 5.0))
+            while not cli_watchdog_stop.wait(timeout=poll_sec):
+                if run_rec.get("canceled") or proc.poll() is not None:
+                    return
+                t_kind, t_reason = activity_mon.check()
+                if t_kind:
+                    if not run_rec.get("timeout_kind"):
+                        run_rec["timeout_kind"] = t_kind
+                        run_rec["timeout_reason"] = t_reason
+                    _terminate_proc_safely(proc)
+                    return
+
+        t_wd = threading.Thread(target=_cli_activity_watchdog, name=f"cli-wd-{run_id}", daemon=True)
+        t_wd.start()
         bound_cid = resume_cli_cid
         disp_cid = source_desktop_cid or resume_cli_cid
         wm_persisted = watermark_saved
@@ -12516,6 +13140,7 @@ def start_cli_chat_run(
         try:
             if proc.stdout is not None:
                 for raw_ln in proc.stdout:
+                    activity_mon.touch()
                     s_ln = raw_ln.strip()
                     if not s_ln:
                         continue
@@ -12662,11 +13287,34 @@ def start_cli_chat_run(
                         final_resp = _clean_assistant_text(str(ro.get("response") or ""))
                         if isinstance(ro.get("usage"), dict):
                             usage = dict(ro["usage"])
-            proc.wait(timeout=1800)
+            poll_sec = max(0.05, min(float(AGY_RUN_WATCHDOG_POLL_SEC), 5.0))
+            while proc.poll() is None:
+                if run_rec.get("canceled"):
+                    try:
+                        proc.wait(timeout=3.0)
+                    except subprocess.TimeoutExpired:
+                        _terminate_proc_safely(proc)
+                    break
+                t_kind_w, t_reason_w = activity_mon.check()
+                if t_kind_w:
+                    if not run_rec.get("timeout_kind"):
+                        run_rec["timeout_kind"] = t_kind_w
+                        run_rec["timeout_reason"] = t_reason_w
+                    _terminate_proc_safely(proc)
+                    try:
+                        proc.wait(timeout=3.0)
+                    except Exception:
+                        pass
+                    break
+                try:
+                    proc.wait(timeout=poll_sec)
+                except subprocess.TimeoutExpired:
+                    continue
             t_err.join(timeout=2.0)
         except Exception as exc:
             run_rec["stderr"] = (run_rec.get("stderr") or "") + f"\n{exc}"
         finally:
+            cli_watchdog_stop.set()
             run_rec["running"] = False
             if not final_resp and run_rec["chunks"]:
                 final_resp = _clean_assistant_text("".join(run_rec["chunks"]))
@@ -12739,9 +13387,32 @@ def start_cli_chat_run(
                 _broadcast_ws(ev_c)
                 if cancel_reason == "interrupt":
                     should_drain = True
-            elif proc.returncode not in (0, None) and not final_resp:
-                err_clean = _sanitize_error_text(run_rec.get("stderr") or f"exit code {proc.returncode}")
-                err_cat = _classify_run_error(err_clean)
+            elif run_rec.get("timeout_kind") or (proc.returncode not in (0, None) and not final_resp):
+                t_kind_cli = str(run_rec.get("timeout_kind") or "")
+                err_src = str(run_rec.get("timeout_reason") or "") or run_rec.get("stderr") or f"exit code {proc.returncode}"
+                err_clean = _sanitize_error_text(err_src)
+                err_cat = "timeout" if t_kind_cli else _classify_run_error(err_clean)
+                if t_kind_cli:
+                    print(f"[{APP_NAME}] CLI run {run_id} ({cid_end}) terminated ({t_kind_cli} timeout): {err_clean}", flush=True)
+                    cli_to_segs = _collect_run_segments(
+                        run_rec,
+                        end_iso=end_iso,
+                        fallback_text=final_resp,
+                        fallback_tools=norm_cli_tools,
+                        fallback_thinking=final_cli_thinking,
+                    )
+                    if cli_to_segs:
+                        _record_preserved_interrupted_reply(
+                            cid=cid_end,
+                            cli_cid=bound_cid,
+                            run_id=run_id,
+                            user_prompt=display_text,
+                            started_iso=started_iso,
+                            end_iso=end_iso,
+                            model=eff_model,
+                            cancel_reason=f"timeout_{t_kind_cli}",
+                            segments=cli_to_segs,
+                        )
                 ev_e: dict[str, Any] = {
                     "type": "run_error",
                     "conversation_id": cid_end,
@@ -12761,6 +13432,12 @@ def start_cli_chat_run(
                     "swarm_mode": bool(run_rec.get("swarm_mode", False)),
                     "queue": end_q_snap,
                 }
+                if t_kind_cli:
+                    ev_e["timeout_kind"] = t_kind_cli
+                    ev_e["response"] = final_resp
+                    ev_e["tools"] = norm_cli_tools
+                    ev_e["thinking"] = final_cli_thinking
+                    ev_e["has_partial"] = bool(final_resp or norm_cli_tools or final_cli_thinking)
                 if alias_end:
                     ev_e["aliased_cid"] = alias_end
                 _broadcast_ws(ev_e)
@@ -13905,10 +14582,11 @@ async def handle_health(request: web.Request) -> web.Response:
 
 async def handle_server_info(request: web.Request) -> web.Response:
     cfg = load_or_create_config()
-    lans, qqbot_ok, offload_ok, hub, ds_status, app_update = await asyncio.gather(
+    lans, qqbot_ok, offload_ok, offload_installed, hub, ds_status, app_update = await asyncio.gather(
         asyncio.to_thread(detect_connect_endpoints),
         asyncio.to_thread(check_qqbot_available, True, wait_if_cold=True, timeout_sec=1.8),
         asyncio.to_thread(check_offload_available, True, wait_if_cold=True, timeout_sec=1.2),
+        asyncio.to_thread(_detect_offload_installed),
         asyncio.to_thread(discover_desktop_hub_status, 1.5, False),
         asyncio.to_thread(_get_deepseek_engine_status),
         asyncio.to_thread(_get_latest_apk_update_info, False),
@@ -13936,6 +14614,7 @@ async def handle_server_info(request: web.Request) -> web.Response:
         "deepseek_engine": ds_engine,
         "qqbot_available": bool(qqbot_ok),
         "offload_available": bool(offload_ok),
+        "offload_installed": bool(offload_ok or offload_installed),
         "desktop_hub": _build_public_desktop_hub_summary(hub, include_email=True),
         "default_model": cfg.get("default_model", "gemini-4-neon-medium"),
         "orchestrator_planner": get_orchestrator_pairing()[0],
@@ -17433,6 +18112,11 @@ async def handle_offload_status(request: web.Request) -> web.Response:
         inject_revision=False,
         allow_304=(st_code == 200 and not refresh),
     )
+
+
+async def handle_offload_start(_request: web.Request) -> web.Response:
+    st_code, data = await asyncio.to_thread(_start_offload_daemon_sync, 8.0)
+    return web.json_response(data, status=st_code, headers={"Cache-Control": "no-store"})
 
 
 async def handle_offload_config_post(request: web.Request) -> web.Response:
@@ -21821,20 +22505,35 @@ def _load_static_www_cached(p: pathlib.Path, mtime_ns: int, size: int, want_gzip
 async def handle_static_www(request: web.Request) -> web.StreamResponse:
     raw_path = str(request.path or "")
     raw_url_path = str(request.raw_path or "")
+    raw_url_path_only = raw_url_path.split("?", 1)[0]
+    raw_url_low = raw_url_path_only.lower()
+    unquoted_raw_path = urllib.parse.unquote(raw_url_path_only)
+    # Reject raw or percent-encoded path traversal BEFORE aiohttp/yarl normalization or WWW_DIR join
+    if (
+        "%2e%2e" in raw_url_low
+        or any(seg == ".." for seg in re.split(r"[/\\]+", raw_url_path_only))
+        or any(seg == ".." for seg in re.split(r"[/\\]+", unquoted_raw_path))
+    ):
+        return web.Response(status=403, text="forbidden")
     # Reject UNC/backslash/traversal/drive tricks BEFORE joining with WWW_DIR or calling .resolve()
     if (
         raw_path.startswith(("//", "/\\"))
         or "\\" in raw_path
-        or "%5c" in raw_url_path.lower()
-        or "%2f%2f" in raw_url_path.lower()
+        or "%5c" in raw_url_low
+        or "%2f%2f" in raw_url_low
     ):
-        return web.Response(status=400, text="bad path")
+        return web.Response(status=403, text="forbidden")
     name = raw_path.lstrip("/") or "index.html"
     if _has_unsafe_raw_path(name, allow_absolute=False):
-        return web.Response(status=400, text="bad path")
+        return web.Response(status=403, text="forbidden")
     www_root = WWW_DIR.resolve()
-    p = (www_root / name).resolve()
-    if not p.is_file() or not p.is_relative_to(www_root):
+    try:
+        p = (www_root / name).resolve()
+    except (OSError, ValueError):
+        return web.Response(status=403, text="forbidden")
+    if not p.is_relative_to(www_root):
+        return web.Response(status=403, text="forbidden")
+    if not p.is_file():
         return web.Response(status=404, text="not found")
     try:
         st = p.stat()
@@ -21880,6 +22579,10 @@ async def handle_static_www(request: web.Request) -> web.StreamResponse:
     resp = web.FileResponse(p)
     if p.name.lower() == "manifest.json":
         resp.headers["Content-Type"] = "application/manifest+json; charset=utf-8"
+    elif ext in (".js", ".mjs"):
+        resp.headers["Content-Type"] = "application/javascript; charset=utf-8"
+    elif ext == ".css":
+        resp.headers["Content-Type"] = "text/css; charset=utf-8"
     for hk, hv in common_hdrs.items():
         resp.headers[hk] = hv
     return resp
@@ -22323,6 +23026,42 @@ async def _tunnel_health_watchdog_loop(_app: web.Application) -> None:
             pass
 
 
+async def _autostart_offload_daemon_bg() -> None:
+    """Non-blocking startup task: auto-launch local Offload daemon (18796) if installed and offline."""
+    if str(os.environ.get("AGY_AUTOSTART_OFFLOAD", "1")).strip().lower() in ("0", "false", "no", "off"):
+        return
+
+    def _safe_log(msg: str) -> None:
+        try:
+            print(msg, flush=True)
+        except Exception:
+            pass
+
+    loop = asyncio.get_running_loop()
+    try:
+        installed = await loop.run_in_executor(None, _detect_offload_installed)
+        if not installed:
+            return
+        online = await loop.run_in_executor(None, _probe_offload_health_once, 1.2)
+        if online:
+            _safe_log(f"[{APP_NAME}] Offload daemon (18796) already online.")
+            return
+        st_code, data = await loop.run_in_executor(None, _start_offload_daemon_sync, 10.0)
+        if 200 <= st_code < 300 and isinstance(data, dict) and data.get("ok"):
+            _safe_log(f"[{APP_NAME}] Offload daemon (18796) auto-started: {data.get('detail', 'ok')}")
+        else:
+            detail = (
+                data.get("detail") or data.get("error")
+                if isinstance(data, dict)
+                else f"HTTP {st_code}"
+            )
+            _safe_log(f"[{APP_NAME}] Offload daemon auto-start skipped/failed: {detail}")
+    except asyncio.CancelledError:
+        raise
+    except Exception as exc:
+        _safe_log(f"[{APP_NAME}] Offload daemon auto-start error: {exc}")
+
+
 async def _on_startup(app: web.Application) -> None:
     global _LOOP
     _LOOP = asyncio.get_running_loop()
@@ -22331,11 +23070,13 @@ async def _on_startup(app: web.Application) -> None:
     _trigger_offload_bg_refresh(1.5)
     app["desktop_watch_task"] = asyncio.create_task(_desktop_transcript_push_loop(app))
     app["tunnel_watchdog_task"] = asyncio.create_task(_tunnel_health_watchdog_loop(app))
+    if str(os.environ.get("AGY_AUTOSTART_OFFLOAD", "1")).strip().lower() not in ("0", "false", "no", "off"):
+        app["offload_autostart_task"] = asyncio.create_task(_autostart_offload_daemon_bg())
 
 
 async def _on_cleanup(app: web.Application) -> None:
     _stop_cloudflared_tunnel()
-    for key in ("desktop_watch_task", "tunnel_watchdog_task"):
+    for key in ("desktop_watch_task", "tunnel_watchdog_task", "offload_autostart_task"):
         t = app.get(key)
         if t:
             t.cancel()
@@ -22410,6 +23151,7 @@ def create_app() -> web.Application:
     app.router.add_post("/api/qqbot/test-model", handle_qqbot_test_model)
 
     app.router.add_get("/api/offload/status", handle_offload_status)
+    app.router.add_post("/api/offload/start", handle_offload_start)
     app.router.add_post("/api/offload/config", handle_offload_config_post)
     app.router.add_get("/api/offload/tasks", handle_offload_tasks_list)
     app.router.add_get("/api/offload/tasks/{task_id}", handle_offload_task_detail)

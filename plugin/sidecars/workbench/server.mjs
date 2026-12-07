@@ -10,7 +10,7 @@ import { fileURLToPath } from 'node:url';
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
-const SIDECAR_VERSION = '1.7.7';
+const SIDECAR_VERSION = '1.7.8';
 const BIND_HOST = '127.0.0.1';
 const UPSTREAM_HOST = '127.0.0.1';
 const SIDECAR_TOKEN = String(process.env.ANTIGRAVITY_SIDECAR_UI_TOKEN || '').trim();
@@ -29,6 +29,20 @@ const SAFE_STATIC_PATHS = new Set([
   '/logo-mark.png',
   '/logo-app.png',
 ]);
+
+const SAFE_STATIC_THEME_PATH_RE = /^\/themes\/[A-Za-z0-9._/-]+\.(?:css|js|mjs|svg|png|webp|woff2?|ttf|otf)$/i;
+
+function isSafeStaticPath(pathname) {
+  if (SAFE_STATIC_PATHS.has(pathname)) return true;
+  if (
+    SAFE_STATIC_THEME_PATH_RE.test(pathname) &&
+    !pathname.includes('..') &&
+    !pathname.includes('//')
+  ) {
+    return true;
+  }
+  return false;
+}
 
 const HEADER_ONLY_AUTH_PATHS = new Set([
   '/api/local-auth',
@@ -166,15 +180,26 @@ function logReject(statusCode, method, pathname, reason, req, urlObj) {
 }
 
 function hasUnsafePath(rawUrl, pathname) {
-  const rawPathOnly = String(rawUrl || '').split(/[?#]/, 1)[0].toLowerCase();
+  const rawPathOnly = String(rawUrl || '').split(/[?#]/, 1)[0];
+  const rawPathLow = rawPathOnly.toLowerCase();
   if (
     pathname.startsWith('//') ||
     pathname.startsWith('/\\') ||
     pathname.includes('\\') ||
-    rawPathOnly.includes('%5c') ||
-    rawPathOnly.includes('%2f%2f') ||
+    rawPathLow.includes('%5c') ||
+    rawPathLow.includes('%2f%2f') ||
+    rawPathLow.includes('%2e%2e') ||
+    rawPathOnly.split('/').includes('..') ||
     pathname.split('/').includes('..')
   ) {
+    return true;
+  }
+  try {
+    const decoded = decodeURIComponent(rawPathOnly);
+    if (decoded.includes('\\') || decoded.split('/').includes('..')) {
+      return true;
+    }
+  } catch {
     return true;
   }
   return false;
@@ -1224,7 +1249,7 @@ function checkRequestAuth(req, urlObj, pathname) {
   const querySidecarToken = urlObj.searchParams.get('sidecar_token') || '';
   const queryToken = urlObj.searchParams.get('token') || '';
 
-  if ((req.method === 'GET' || req.method === 'HEAD') && SAFE_STATIC_PATHS.has(pathname)) {
+  if ((req.method === 'GET' || req.method === 'HEAD') && isSafeStaticPath(pathname)) {
     return true;
   }
 
@@ -1267,7 +1292,7 @@ const server = http.createServer(async (req, res) => {
       return;
     }
 
-    const isSafeStatic = (req.method === 'GET' || req.method === 'HEAD') && SAFE_STATIC_PATHS.has(pathname);
+    const isSafeStatic = (req.method === 'GET' || req.method === 'HEAD') && isSafeStaticPath(pathname);
     const authPassed = checkRequestAuth(req, urlObj, pathname);
     const hasExplicitToken = Boolean(SIDECAR_TOKEN) && !isSafeStatic && authPassed;
 

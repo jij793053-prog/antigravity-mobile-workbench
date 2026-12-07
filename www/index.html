@@ -1,14 +1,81 @@
 <!doctype html>
-<html lang="zh-CN" data-theme="light">
+<html lang="zh-CN" data-theme="light" data-style="glass" data-glass-palette="nebula" data-editorial-palette="vermilion" data-font="auto" data-ambient-motion="on">
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, minimum-scale=1.0, user-scalable=no, viewport-fit=cover" />
-  <meta id="meta-theme-color" name="theme-color" content="#FFFFFF" />
+  <meta id="meta-theme-color" name="theme-color" content="#F4F8FF" />
   <link rel="icon" href="./favicon.ico" />
   <link rel="apple-touch-icon" href="./logo-app.png" />
   <link rel="manifest" href="./manifest.json" />
   <title>Antigravity 同步工作台</title>
-  <link rel="stylesheet" href="./app.css?v=1.9.12" />
+  <script>
+    (function () {
+      var VALID_STYLES = { glass: 1, editorial: 1, original: 1 };
+      var VALID_GLASS_PALETTES = { nebula: 1, sakura: 1, aurora: 1, sunset: 1, mist: 1 };
+      var VALID_PALETTES = { vermilion: 1, cobalt: 1, forest: 1, amber: 1, graphite: 1 };
+      var VALID_FONTS = { auto: 1, sans: 1, serif: 1, rounded: 1, mono: 1, custom: 1 };
+      var style = "glass";
+      var glassPalette = "nebula";
+      var editorialPalette = "vermilion";
+      var font = "auto";
+      var ambientMotion = "on";
+      var urlTheme = "";
+      try {
+        var qs = new URLSearchParams(location.search || "");
+        var qStyle = (qs.get("style") || "").trim().toLowerCase();
+        var qGlassPalette = (qs.get("glassPalette") || qs.get("glasspalette") || "").trim().toLowerCase();
+        var qPalette = (qs.get("palette") || "").trim().toLowerCase();
+        var qTheme = (qs.get("theme") || "").trim().toLowerCase();
+        var qFont = (qs.get("font") || "").trim().toLowerCase();
+        var qAmbient = (qs.get("ambientMotion") || qs.get("ambientmotion") || qs.get("ambient") || "").trim().toLowerCase();
+        if (VALID_STYLES[qStyle]) {
+          style = qStyle;
+        } else {
+          var saved = localStorage.getItem("agy_stylelab_style_v1");
+          if (saved && VALID_STYLES[saved]) style = saved;
+        }
+        if (VALID_GLASS_PALETTES[qGlassPalette]) {
+          glassPalette = qGlassPalette;
+        } else if (style === "glass" && VALID_GLASS_PALETTES[qPalette]) {
+          glassPalette = qPalette;
+        } else {
+          var savedGlassPalette = localStorage.getItem("agy_stylelab_glass_palette_v1");
+          if (savedGlassPalette && VALID_GLASS_PALETTES[savedGlassPalette]) glassPalette = savedGlassPalette;
+        }
+        if (VALID_PALETTES[qPalette]) {
+          editorialPalette = qPalette;
+        } else {
+          var savedPalette = localStorage.getItem("agy_stylelab_editorial_palette_v1");
+          if (savedPalette && VALID_PALETTES[savedPalette]) editorialPalette = savedPalette;
+        }
+        if (VALID_FONTS[qFont]) {
+          font = qFont;
+        } else {
+          var savedFont = localStorage.getItem("agy_stylelab_font_v1");
+          if (savedFont && VALID_FONTS[savedFont]) font = savedFont;
+        }
+        if (qAmbient === "on" || qAmbient === "off") {
+          ambientMotion = qAmbient;
+        } else {
+          var savedAmbient = localStorage.getItem("agy_stylelab_ambient_motion_v1");
+          if (savedAmbient === "on" || savedAmbient === "off") ambientMotion = savedAmbient;
+        }
+        if (qTheme === "dark" || qTheme === "light") urlTheme = qTheme;
+      } catch (_) {}
+      document.documentElement.dataset.style = style;
+      document.documentElement.dataset.glassPalette = glassPalette;
+      document.documentElement.dataset.editorialPalette = editorialPalette;
+      document.documentElement.dataset.font = font;
+      document.documentElement.dataset.ambientMotion = ambientMotion;
+      if (urlTheme) {
+        document.documentElement.setAttribute("data-theme", urlTheme);
+      }
+    })();
+  </script>
+  <link rel="stylesheet" href="./app.css?v=1.9.13" />
+  <link rel="stylesheet" href="./themes/style-editorial.css?v=1.9.13" />
+  <link rel="stylesheet" href="./themes/style-glass.css?v=1.9.13" />
+  <link rel="stylesheet" href="./themes/stylelab.css?v=1.9.13" />
 </head>
 <body>
   <!-- =========================================================
@@ -44,8 +111,34 @@
 
     <div class="welcome-scroll">
       <div class="welcome-hero">
-        <div class="brand-emblem lg" aria-hidden="true">
-          <img src="./logo-mark.png" alt="Antigravity" width="44" height="44" style="display:block;object-fit:contain;" />
+        <div class="brand-emblem lg stylelab-brand-logo" aria-hidden="true">
+          <!-- Editorial: refined Swiss serif monogram A inside palette-reactive stamp seal -->
+          <svg class="sbl-mark sbl-editorial" viewBox="0 0 48 48" width="44" height="44" fill="none" aria-hidden="true">
+            <rect x="4" y="4" width="40" height="40" rx="5" stroke="currentColor" stroke-width="1.6" opacity="0.88"/>
+            <rect x="7.5" y="7.5" width="33" height="33" rx="3" stroke="var(--md-primary)" stroke-width="1.15" opacity="0.82"/>
+            <text x="24" y="32.5" text-anchor="middle" fill="currentColor" font-family="Georgia, 'Times New Roman', serif" font-size="25" font-weight="700" letter-spacing="-0.5">A</text>
+            <rect x="33.5" y="10.5" width="4" height="4" rx="0.8" fill="var(--md-primary)"/>
+          </svg>
+          <!-- Translucent: borderless soft tonal translucent layers with floating A -->
+          <svg class="sbl-mark sbl-glass" viewBox="0 0 48 48" width="44" height="44" fill="none" aria-hidden="true">
+            <defs>
+              <linearGradient id="sbl-w-glass-bg" x1="6" y1="4" x2="42" y2="44" gradientUnits="userSpaceOnUse">
+                <stop offset="0%" stop-color="#93C5FD" stop-opacity="0.46"/>
+                <stop offset="52%" stop-color="#6366F1" stop-opacity="0.34"/>
+                <stop offset="100%" stop-color="#C4B5FD" stop-opacity="0.44"/>
+              </linearGradient>
+              <linearGradient id="sbl-w-glass-a" x1="15" y1="11" x2="34" y2="37" gradientUnits="userSpaceOnUse">
+                <stop offset="0%" stop-color="#FFFFFF"/>
+                <stop offset="100%" stop-color="#E0EAFF"/>
+              </linearGradient>
+            </defs>
+            <rect x="4" y="4" width="40" height="40" rx="12" fill="url(#sbl-w-glass-bg)"/>
+            <rect x="8" y="8" width="32" height="32" rx="9" fill="var(--md-primary)" fill-opacity="0.22"/>
+            <path d="M15.5 35.5L23.2 13.5C23.5 12.6 24.5 12.6 24.8 13.5L32.5 35.5" stroke="url(#sbl-w-glass-a)" stroke-width="3.6" stroke-linecap="round" stroke-linejoin="round"/>
+            <path d="M18.6 28.2C21.8 26.6 26.2 26.6 29.4 28.2" stroke="var(--md-primary)" stroke-width="3" stroke-linecap="round"/>
+          </svg>
+          <!-- Original: baseline logo-mark.png -->
+          <img class="sbl-mark sbl-original" src="./logo-mark.png" alt="Antigravity" width="44" height="44" style="object-fit:contain;" />
         </div>
         <h1 class="welcome-title" data-i18n="welcome.title">连接你的 Antigravity</h1>
         <p class="welcome-sub" data-i18n="welcome.sub">通用移动工作台 · 支持局域网直连、Tailscale 远程与 Google 官方云端</p>
@@ -289,10 +382,6 @@
     <!-- Main Chat Scroll Area -->
     <main id="chat-scroll" class="chat-scroll">
       <div id="empty-state" class="empty-state">
-        <div class="brand-emblem md" aria-hidden="true">
-          <img src="./logo-mark.png" alt="Antigravity" width="38" height="38" style="display:block;object-fit:contain;" />
-        </div>
-
         <h1 class="hero-title" data-i18n="empty.heroTitle">你好，开始今天的任务</h1>
 
         <button id="empty-host-chip" class="host-status-chip" type="button">
@@ -342,40 +431,12 @@
       <section id="queue-tray" class="queue-tray hidden" data-i18n-aria="queue.trayAria" aria-label="排队消息列表"></section>
 
       <div id="attach-tray" class="attach-tray hidden"></div>
-      <div class="composer-pill">
+      <div class="composer-pill composer-box">
+        <div class="composer-beam-ring" aria-hidden="true"></div>
         <textarea id="prompt-input" class="prompt-input" rows="1" data-i18n-placeholder="chat.promptPlaceholder" placeholder="向 Antigravity 下达指令..."></textarea>
-        <div class="composer-toolbar">
-          <div class="composer-tools-left">
-            <input id="file-input" type="file" multiple class="hidden" />
-            <input id="gallery-input" type="file" accept="image/*" multiple class="hidden" />
-            <button id="btn-attach" class="composer-circle-btn" type="button" data-i18n-aria="chat.attachAria" data-i18n-title="chat.attachAria" aria-label="选择图片或文件" title="选择图片或文件">
-              <svg viewBox="0 0 24 24" width="21" height="21" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round">
-                <line x1="12" y1="5" x2="12" y2="19"></line>
-                <line x1="5" y1="12" x2="19" y2="12"></line>
-              </svg>
-            </button>
 
-            <button id="btn-model" class="composer-model-pill" type="button" data-i18n-aria="chat.modelAria" aria-label="选择推理模型与 Orchestrator 搭配">
-              <span id="model-pill-logo" class="model-pill-logo" aria-hidden="true"></span>
-              <span id="model-pill-text">Neon Med</span>
-              <svg class="model-pill-chev" viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round">
-                <polyline points="6 9 12 15 18 9"></polyline>
-              </svg>
-            </button>
-
-            <button id="btn-swarm" class="swarm-pill" type="button" tabindex="-1" aria-pressed="false" data-i18n-title="chat.swarmTitle" title="开启或关闭 /swarm 蜂群多智能体模式">
-              <svg class="swarm-ic-off" viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
-                <circle cx="12" cy="5" r="2.2"></circle>
-                <circle cx="5.5" cy="17.5" r="2.2"></circle>
-                <circle cx="18.5" cy="17.5" r="2.2"></circle>
-                <path d="M10.7 6.9L6.8 15.6M13.3 6.9l3.9 8.7M7.7 17.5h8.6"></path>
-              </svg>
-              <svg class="swarm-ic-on hidden" viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round">
-                <polyline points="20 6 9 17 4 12"></polyline>
-              </svg>
-              <span data-i18n="chat.swarm">蜂群</span>
-            </button>
-
+        <div id="composer-extra-tray" class="composer-extra-tray" aria-hidden="true" inert>
+          <div class="composer-extra-tray-inner">
             <button id="btn-offload-toggle" class="swarm-pill offload-toggle-pill" type="button" tabindex="-1" data-offload-mode="auto" aria-pressed="false" data-i18n-title="chat.offloadTitle" title="切换本轮网页端算力外包策略：自动 / 开启外包 / 禁止外包">
               <svg class="offload-ic-auto" viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                 <path d="M12 3l1.9 5.3L19 10.2l-5.1 1.9L12 17.4l-1.9-5.3L5 10.2l5.1-1.9L12 3z"></path>
@@ -397,6 +458,46 @@
                 <circle id="ctx-mini-progress" class="ctx-mini-progress" cx="10" cy="10" r="7.5" fill="none" stroke-width="2.2" stroke-linecap="round" stroke-dasharray="47.12" stroke-dashoffset="47.12" transform="rotate(-90 10 10)"></circle>
               </svg>
               <span id="ctx-pill-pct" class="ctx-pill-pct">0%</span>
+            </button>
+          </div>
+        </div>
+
+        <div class="composer-toolbar">
+          <div class="composer-tools-left">
+            <input id="file-input" type="file" multiple class="hidden" />
+            <input id="gallery-input" type="file" accept="image/*" multiple class="hidden" />
+            <button id="btn-attach" class="composer-circle-btn" type="button" data-i18n-aria="chat.attachAria" data-i18n-title="chat.attachAria" aria-label="选择图片或文件" title="选择图片或文件">
+              <svg viewBox="0 0 24 24" width="21" height="21" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round">
+                <line x1="12" y1="5" x2="12" y2="19"></line>
+                <line x1="5" y1="12" x2="19" y2="12"></line>
+              </svg>
+            </button>
+
+            <button id="btn-model" class="composer-model-pill" type="button" data-i18n-aria="chat.modelAria" aria-label="选择推理模型与 Orchestrator 搭配">
+              <span id="model-pill-logo" class="model-pill-logo" aria-hidden="true"></span>
+              <span id="model-pill-text">Neon XH</span>
+              <svg class="model-pill-chev" viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round">
+                <polyline points="6 9 12 15 18 9"></polyline>
+              </svg>
+            </button>
+
+            <button id="btn-swarm" class="swarm-pill" type="button" tabindex="-1" aria-pressed="false" data-i18n-title="chat.swarmTitle" title="开启或关闭 /swarm 蜂群多智能体模式">
+              <svg class="swarm-ic-off" viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+                <circle cx="12" cy="5" r="2.2"></circle>
+                <circle cx="5.5" cy="17.5" r="2.2"></circle>
+                <circle cx="18.5" cy="17.5" r="2.2"></circle>
+                <path d="M10.7 6.9L6.8 15.6M13.3 6.9l3.9 8.7M7.7 17.5h8.6"></path>
+              </svg>
+              <svg class="swarm-ic-on hidden" viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round">
+                <polyline points="20 6 9 17 4 12"></polyline>
+              </svg>
+              <span data-i18n="chat.swarm">蜂群</span>
+            </button>
+
+            <button id="btn-composer-more" class="composer-more-btn" type="button" tabindex="-1" aria-expanded="false" aria-controls="composer-extra-tray" data-i18n-aria="composer.moreToolsAria" data-i18n-title="composer.moreToolsLabel" aria-label="展开或收起更多工具（外包与上下文占用）" title="更多工具">
+              <svg class="composer-more-chev" viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <polyline points="6 15 12 9 18 15"></polyline>
+              </svg>
             </button>
           </div>
 
@@ -428,8 +529,26 @@
   <aside id="drawer" class="m3-drawer" data-i18n-aria="drawer.aria" aria-label="导航抽屉">
     <div class="drawer-header">
       <div class="drawer-brand">
-        <div class="brand-emblem sm" aria-hidden="true">
-          <img src="./logo-mark.png" alt="Antigravity" width="24" height="24" style="display:block;object-fit:contain;" />
+        <div class="brand-emblem sm stylelab-brand-logo" aria-hidden="true">
+          <svg class="sbl-mark sbl-editorial" viewBox="0 0 48 48" width="24" height="24" fill="none" aria-hidden="true">
+            <rect x="4" y="4" width="40" height="40" rx="5" stroke="currentColor" stroke-width="2" opacity="0.88"/>
+            <rect x="8" y="8" width="32" height="32" rx="3" stroke="var(--md-primary)" stroke-width="1.5" opacity="0.85"/>
+            <text x="24" y="33" text-anchor="middle" fill="currentColor" font-family="Georgia, 'Times New Roman', serif" font-size="25" font-weight="700">A</text>
+            <rect x="33" y="10.5" width="4.5" height="4.5" rx="0.8" fill="var(--md-primary)"/>
+          </svg>
+          <svg class="sbl-mark sbl-glass" viewBox="0 0 48 48" width="24" height="24" fill="none" aria-hidden="true">
+            <defs>
+              <linearGradient id="sbl-d-glass-bg" x1="6" y1="4" x2="42" y2="44" gradientUnits="userSpaceOnUse">
+                <stop offset="0%" stop-color="#93C5FD" stop-opacity="0.54"/>
+                <stop offset="55%" stop-color="#6366F1" stop-opacity="0.38"/>
+                <stop offset="100%" stop-color="#C4B5FD" stop-opacity="0.50"/>
+              </linearGradient>
+            </defs>
+            <rect x="4" y="4" width="40" height="40" rx="12" fill="url(#sbl-d-glass-bg)"/>
+            <path d="M15.5 35.5L23.2 13.5C23.5 12.6 24.5 12.6 24.8 13.5L32.5 35.5" stroke="#FFFFFF" stroke-width="4" stroke-linecap="round" stroke-linejoin="round"/>
+            <path d="M18.6 28.4C21.8 26.8 26.2 26.8 29.4 28.4" stroke="var(--md-primary)" stroke-width="3.4" stroke-linecap="round"/>
+          </svg>
+          <img class="sbl-mark sbl-original" src="./logo-mark.png" alt="Antigravity" width="24" height="24" style="object-fit:contain;" />
         </div>
         <span class="drawer-brand-title">Antigravity</span>
       </div>
@@ -476,6 +595,21 @@
         <button type="button" class="seg-btn" role="tab" aria-selected="false" data-filter="desktop" data-i18n="drawer.filterDesktop">桌面</button>
         <button id="filter-pill-external" type="button" class="seg-btn hidden" role="tab" aria-selected="false" data-filter="external" data-i18n="drawer.filterExternal">外部/QQ</button>
       </div>
+    </div>
+
+    <div id="drawer-conv-section-head" class="drawer-conv-section-head">
+      <button id="btn-conv-list-toggle" class="drawer-conv-toggle" type="button" aria-expanded="true" aria-controls="conv-list" data-i18n-aria="drawer.convListToggleAria" aria-label="展开或收起会话列表">
+        <span class="drawer-conv-title" data-i18n="drawer.convListTitle">会话列表</span>
+        <svg class="drawer-conv-chevron" viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <polyline points="6 9 12 15 18 9"></polyline>
+        </svg>
+      </button>
+      <button id="btn-drawer-new-chat" class="drawer-conv-add-btn" type="button" data-i18n-aria="drawer.newChatAria" data-i18n-title="drawer.newChatAria" aria-label="新建对话" title="新建对话">
+        <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <line x1="12" y1="5" x2="12" y2="19"></line>
+          <line x1="5" y1="12" x2="19" y2="12"></line>
+        </svg>
+      </button>
     </div>
 
     <div id="conv-list" class="conv-list"></div>
@@ -638,6 +772,15 @@
           </svg>
         </span>
         <span class="conv-action-label" data-i18n="convAct.copyTitle">复制对话名称</span>
+      </button>
+      <button id="btn-conv-rename" class="conv-action-row" type="button">
+        <span class="conv-action-ic" aria-hidden="true">
+          <svg viewBox="0 0 24 24" width="19" height="19" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M12 20h9"></path>
+            <path d="M16.5 3.5a2.121 2.121 0 1 1 3 3L7 19l-4 1 1-4 12.5-12.5z"></path>
+          </svg>
+        </span>
+        <span class="conv-action-label" data-i18n="convAct.rename">重命名对话</span>
       </button>
       <button id="btn-conv-action-copy-id" class="conv-action-row" type="button">
         <span class="conv-action-ic" aria-hidden="true">
@@ -1247,6 +1390,178 @@
 
         <!-- Sub-page 2: Appearance & Display -->
         <div class="settings-subpage hidden" data-settings-page="appearance">
+          <div class="m3-card settings-group-card stylelab-settings-card" id="settings-stylelab-card">
+            <div class="settings-group-item">
+              <div class="section-heading-row">
+                <span class="section-heading">界面风格</span>
+                <span id="settings-stylelab-active-badge" class="section-meta">流光半透 · 星云暮蓝</span>
+              </div>
+              <div class="stylelab-settings-grid" role="radiogroup" aria-label="选择 UI 风格">
+                <button type="button" class="stylelab-mini-card" data-style-id="glass" role="radio" aria-checked="true">
+                  <span class="stylelab-mini-swatch swatch-glass" aria-hidden="true"></span>
+                  <span class="stylelab-mini-name">流光半透</span>
+                  <span class="stylelab-mini-en">Translucent</span>
+                </button>
+                <button type="button" class="stylelab-mini-card" data-style-id="editorial" role="radio" aria-checked="false">
+                  <span class="stylelab-mini-swatch swatch-editorial" aria-hidden="true"></span>
+                  <span class="stylelab-mini-name">瑞士报刊</span>
+                  <span class="stylelab-mini-en">Editorial</span>
+                </button>
+                <button type="button" class="stylelab-mini-card" data-style-id="original" role="radio" aria-checked="false">
+                  <span class="stylelab-mini-swatch swatch-original" aria-hidden="true"></span>
+                  <span class="stylelab-mini-name">原版 M3</span>
+                  <span class="stylelab-mini-en">Original</span>
+                </button>
+              </div>
+
+              <div id="settings-glass-palette-row" class="stylelab-palette-row is-visible" aria-hidden="false">
+                <div class="stylelab-palette-inner">
+                  <div class="stylelab-palette-head">
+                    <span class="stylelab-palette-title">流光半透色彩</span>
+                    <span id="settings-glass-palette-badge" class="section-meta">星云暮蓝</span>
+                  </div>
+                  <div class="stylelab-palette-grid" role="radiogroup" aria-label="选择流光半透色彩">
+                    <button type="button" class="stylelab-palette-chip stylelab-glass-palette-chip" data-glass-palette="nebula" role="radio" aria-checked="true">
+                      <span class="spc-swatch spc-glass-nebula" aria-hidden="true"></span>
+                      <span class="spc-label">星云暮蓝</span>
+                    </button>
+                    <button type="button" class="stylelab-palette-chip stylelab-glass-palette-chip" data-glass-palette="sakura" role="radio" aria-checked="false">
+                      <span class="spc-swatch spc-glass-sakura" aria-hidden="true"></span>
+                      <span class="spc-label">暮霞粉紫</span>
+                    </button>
+                    <button type="button" class="stylelab-palette-chip stylelab-glass-palette-chip" data-glass-palette="aurora" role="radio" aria-checked="false">
+                      <span class="spc-swatch spc-glass-aurora" aria-hidden="true"></span>
+                      <span class="spc-label">极光青翠</span>
+                    </button>
+                    <button type="button" class="stylelab-palette-chip stylelab-glass-palette-chip" data-glass-palette="sunset" role="radio" aria-checked="false">
+                      <span class="spc-swatch spc-glass-sunset" aria-hidden="true"></span>
+                      <span class="spc-label">琥珀暖霞</span>
+                    </button>
+                    <button type="button" class="stylelab-palette-chip stylelab-glass-palette-chip" data-glass-palette="mist" role="radio" aria-checked="false">
+                      <span class="spc-swatch spc-glass-mist" aria-hidden="true"></span>
+                      <span class="spc-label">雾灰月白</span>
+                    </button>
+                  </div>
+                </div>
+              </div>
+
+              <div id="settings-editorial-palette-row" class="stylelab-palette-row is-collapsed" aria-hidden="true">
+                <div class="stylelab-palette-inner">
+                  <div class="stylelab-palette-head">
+                    <span class="stylelab-palette-title">瑞士报刊配色</span>
+                    <span id="settings-editorial-palette-badge" class="section-meta">朱砂暖纸</span>
+                  </div>
+                  <div class="stylelab-palette-grid" role="radiogroup" aria-label="选择瑞士报刊配色">
+                    <button type="button" class="stylelab-palette-chip" data-editorial-palette="vermilion" role="radio" aria-checked="true">
+                      <span class="spc-swatch spc-vermilion" aria-hidden="true"></span>
+                      <span class="spc-label">朱砂暖纸</span>
+                    </button>
+                    <button type="button" class="stylelab-palette-chip" data-editorial-palette="cobalt" role="radio" aria-checked="false">
+                      <span class="spc-swatch spc-cobalt" aria-hidden="true"></span>
+                      <span class="spc-label">普鲁士蓝</span>
+                    </button>
+                    <button type="button" class="stylelab-palette-chip" data-editorial-palette="forest" role="radio" aria-checked="false">
+                      <span class="spc-swatch spc-forest" aria-hidden="true"></span>
+                      <span class="spc-label">松烟墨绿</span>
+                    </button>
+                    <button type="button" class="stylelab-palette-chip" data-editorial-palette="amber" role="radio" aria-checked="false">
+                      <span class="spc-swatch spc-amber" aria-hidden="true"></span>
+                      <span class="spc-label">赭石古报</span>
+                    </button>
+                    <button type="button" class="stylelab-palette-chip" data-editorial-palette="graphite" role="radio" aria-checked="false">
+                      <span class="spc-swatch spc-graphite" aria-hidden="true"></span>
+                      <span class="spc-label">极简铅墨</span>
+                    </button>
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            <div class="settings-group-divider" aria-hidden="true"></div>
+
+            <div class="settings-group-item">
+              <div class="section-heading-row">
+                <span class="section-heading">字体选择 · 自选字体</span>
+                <span id="settings-stylelab-font-badge" class="section-meta">跟随风格</span>
+              </div>
+              <div class="stylelab-font-grid" role="radiogroup" aria-label="设置界面字体">
+                <button type="button" class="stylelab-font-chip font-prev-auto" data-stylelab-font="auto" role="radio" aria-checked="true">
+                  <span class="sfg-sample">Aa 字</span>
+                  <span class="sfg-label">跟随风格</span>
+                </button>
+                <button type="button" class="stylelab-font-chip font-prev-sans" data-stylelab-font="sans" role="radio" aria-checked="false">
+                  <span class="sfg-sample">Aa 字</span>
+                  <span class="sfg-label">现代无衬线</span>
+                </button>
+                <button type="button" class="stylelab-font-chip font-prev-serif" data-stylelab-font="serif" role="radio" aria-checked="false">
+                  <span class="sfg-sample">Aa 字</span>
+                  <span class="sfg-label">书卷衬线</span>
+                </button>
+                <button type="button" class="stylelab-font-chip font-prev-rounded" data-stylelab-font="rounded" role="radio" aria-checked="false">
+                  <span class="sfg-sample">Aa 字</span>
+                  <span class="sfg-label">柔和圆体</span>
+                </button>
+                <button type="button" class="stylelab-font-chip font-prev-mono" data-stylelab-font="mono" role="radio" aria-checked="false">
+                  <span class="sfg-sample">Aa 字</span>
+                  <span class="sfg-label">极客等宽</span>
+                </button>
+              </div>
+              <div class="stylelab-font-import-row">
+                <input id="stylelab-font-file-input" type="file" accept=".ttf,.otf,.woff2,font/ttf,font/otf,font/woff2" class="hidden" />
+                <button id="btn-settings-font-import" class="stylelab-font-import-btn" type="button">
+                  <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"></path>
+                    <polyline points="17 8 12 3 7 8"></polyline>
+                    <line x1="12" y1="3" x2="12" y2="15"></line>
+                  </svg>
+                  <span>导入本地字体 (.ttf / .otf / .woff2)</span>
+                </button>
+              </div>
+              <div id="settings-custom-font-bar" class="stylelab-custom-font-bar hidden">
+                <button type="button" class="stylelab-custom-font-use" data-stylelab-font="custom">
+                  <span class="scf-dot" aria-hidden="true"></span>
+                  <span id="settings-custom-font-name" class="scf-name">自定义字体</span>
+                </button>
+                <button id="btn-settings-font-clear" class="stylelab-custom-font-clear" type="button">清除</button>
+              </div>
+            </div>
+
+            <div class="settings-group-divider" aria-hidden="true"></div>
+
+            <div id="settings-ambient-motion-row" class="settings-group-item">
+              <div class="stylelab-switch-row">
+                <div class="stylelab-switch-text">
+                  <div class="stylelab-switch-head">
+                    <span class="section-heading" style="margin:0">背景流光动效</span>
+                    <span id="settings-ambient-motion-badge" class="section-meta">已开启</span>
+                  </div>
+                  <p class="info-text stylelab-switch-desc">流光半透风格下开启灵动 GPU 流动光晕；关闭后切为静态背景，便于 LTPO 屏幕静止降频省电。</p>
+                </div>
+                <button id="toggle-ambient-motion" class="offload-switch stylelab-switch on" type="button" role="switch" aria-checked="true" aria-label="切换背景流光动效"></button>
+              </div>
+            </div>
+
+            <div class="settings-group-divider" aria-hidden="true"></div>
+
+            <div id="settings-refresh-rate-row" class="settings-group-item">
+              <div class="section-heading-row">
+                <span class="section-heading">刷新率适配</span>
+                <span id="settings-refresh-rate-badge" class="section-meta">检测中…</span>
+              </div>
+              <div id="settings-refresh-rate-grid" class="stylelab-hz-grid" role="radiogroup" aria-label="选择屏幕刷新率策略">
+                <button type="button" class="stylelab-hz-chip active" data-refresh-hz="0" data-refresh-mode="auto" role="radio" aria-checked="true">
+                  <span class="shz-val">自动 (LTPO)</span>
+                  <span class="shz-sub">智能自适应</span>
+                </button>
+                <button type="button" class="stylelab-hz-chip" data-refresh-hz="60" data-refresh-mode="tier" role="radio" aria-checked="false">
+                  <span class="shz-val">60Hz</span>
+                  <span class="shz-sub">标准省电</span>
+                </button>
+              </div>
+              <p id="settings-refresh-rate-hint" class="info-text" style="margin-top:8px;">自动 (LTPO) 由系统按画面动静在 0–最高刷间无缝调节；所有动效与滚动均采用刷新率无关物理步进。</p>
+            </div>
+          </div>
+
           <div class="m3-card settings-group-card">
             <div class="settings-group-item">
               <div class="section-heading" data-i18n="settings.themeHeading">外观主题</div>
@@ -1527,6 +1842,24 @@
     </div>
   </div>
 
+  <!-- M3 Conversation Rename Dialog -->
+  <div id="conv-rename-dialog" class="m3-dialog-scrim hidden" role="dialog" aria-modal="true" aria-labelledby="conv-rename-title">
+    <div class="m3-dialog-card conv-rename-dialog-card">
+      <div id="conv-rename-title" class="m3-dialog-title" data-i18n="convAct.renameTitle">重命名对话</div>
+      <p id="conv-rename-desc" class="m3-dialog-desc" data-i18n="convAct.renameDesc">自定义标题将立即应用到侧边栏、顶栏与搜索，并自动保存在本机。</p>
+      <div class="m3-field-group conv-rename-field">
+        <input id="conv-rename-input" class="m3-input" type="text" maxlength="120" autocomplete="off" spellcheck="false" data-i18n-placeholder="convAct.renamePlaceholder" placeholder="输入新的对话名称..." />
+      </div>
+      <div class="m3-dialog-actions conv-rename-actions">
+        <button id="btn-conv-rename-reset" class="m3-btn text sm" type="button" data-i18n="convAct.renameReset">恢复默认</button>
+        <div class="conv-rename-actions-right">
+          <button id="btn-conv-rename-cancel" class="m3-btn outlined sm" type="button" data-i18n="confirm.cancel">取消</button>
+          <button id="btn-conv-rename-save" class="m3-btn filled sm" type="button" data-i18n="convAct.renameSave">保存</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
   <!-- M3 QQ Bot Destructive Action Confirmation Dialog -->
   <div id="qqbot-confirm-dialog" class="m3-dialog-scrim hidden" role="dialog" aria-modal="true" aria-labelledby="qqbot-confirm-title">
     <div class="m3-dialog-card">
@@ -1644,7 +1977,8 @@
   <!-- M3 Snackbar Toast -->
   <div id="toast" class="m3-snackbar hidden" role="status" aria-live="polite"></div>
 
-  <script src="./i18n.js?v=1.9.12"></script>
-  <script src="./app.js?v=1.9.12"></script>
+  <script src="./i18n.js?v=1.9.13"></script>
+  <script src="./app.js?v=1.9.13"></script>
+  <script defer src="./themes/stylelab.js?v=1.9.13"></script>
 </body>
 </html>
