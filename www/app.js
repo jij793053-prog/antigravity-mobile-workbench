@@ -139,6 +139,7 @@
     streamTools: [],
     streamThinking: "",
     streamStartedAt: 0,
+    lastStreamEventAt: 0,
     streamTraceUi: {
       openDetails: new Set(),
       closedGroups: new Set(),
@@ -186,6 +187,8 @@
     lastConvListFp: "",
     lastCanRevert: null,
     apiEtags: {},
+    apiEtagStreaming: {},
+    lastSyncedConvListMeta: null,
     etagHeaderUnsupported: false,
     openConvAbort: null,
     openConvInFlightCid: "",
@@ -1608,7 +1611,10 @@
   let _lastRefreshConvsAt = 0;
   let _lastResumeSyncAt = 0;
   let _desktopUpdateRefreshTimer = null;
+  let _desktopUpdatePendingBypassEtag = false;
   let _lastDesktopUpdateFetchAt = 0;
+  let _lastStreamReconcileAt = 0;
+  let _streamWatchdogTimer = 0;
 
   function disconnectWs(opts = {}) {
     const { preservePollCursor = false } = opts || {};
@@ -1623,6 +1629,7 @@
     _refreshConvsTimer = null;
     clearTimeout(_desktopUpdateRefreshTimer);
     _desktopUpdateRefreshTimer = null;
+    _desktopUpdatePendingBypassEtag = false;
     if (state.sidecarPollAbort) {
       try {
         state.sidecarPollAbort.abort();
@@ -1674,11 +1681,12 @@
       }
     }
     refreshConversationsThrottled(500);
-    if (state.currentCid && !state.streaming) {
+    if (state.currentCid && !String(state.currentCid).startsWith("pending-")) {
       openConversation(state.currentCid, { silent: true });
     } else if (SIDECAR && !state.currentConv && !state.streaming) {
       maybeAutoFollowSidecarConversation();
     }
+    syncStreamWatchdog();
   }
 
   // =========================================================================
@@ -2470,6 +2478,8 @@
     state.lastConvListFp = "";
     state.lastCanRevert = null;
     state.apiEtags = {};
+    state.apiEtagStreaming = {};
+    state.lastSyncedConvListMeta = null;
     state.etagHeaderUnsupported = false;
     state.openConvLoadingCid = "";
     state.openConvLoadError = null;
@@ -2642,8 +2652,8 @@
             }
             if (
               state.currentCid &&
-              (!state.currentConv || state.convCacheViewingCid === state.currentCid) &&
-              !state.streaming &&
+              !String(state.currentCid).startsWith("pending-") &&
+              (!state.currentConv || state.convCacheViewingCid === state.currentCid || state.streaming) &&
               !state.sidecarAutoFollowInFlight
             ) {
               openConversation(state.currentCid, { silent: true });
@@ -2664,7 +2674,7 @@
 
           if (data.reset || epochChanged) {
             refreshConversationsThrottled(400);
-            if (state.currentCid && !state.streaming) {
+            if (state.currentCid && !String(state.currentCid).startsWith("pending-")) {
               openConversation(state.currentCid, { silent: true });
             }
           }
@@ -2753,8 +2763,8 @@
       }
       if (
         state.currentCid &&
-        (!state.currentConv || state.convCacheViewingCid === state.currentCid) &&
-        !state.streaming &&
+        !String(state.currentCid).startsWith("pending-") &&
+        (!state.currentConv || state.convCacheViewingCid === state.currentCid || state.streaming) &&
         !state.sidecarAutoFollowInFlight
       ) {
         openConversation(state.currentCid, { silent: true });
@@ -2966,7 +2976,7 @@
         fetchServerInfo();
         refreshConversations();
         loadModels();
-        if (state.currentCid && !state.streaming) {
+        if (state.currentCid && !String(state.currentCid).startsWith("pending-")) {
           openConversation(state.currentCid, { silent: true });
         }
       };
@@ -3127,13 +3137,69 @@
     return combined;
   }
 
+  function parseServerTimestampMs(raw, fallbackElapsedMs = 0) {
+    if (typeof raw === "number" && Number.isFinite(raw) && raw > 0) {
+      return raw < 1e12 ? Math.round(raw * 1000) : Math.round(raw);
+    }
+    if (typeof raw === "string") {
+      const s = raw.trim();
+      if (s) {
+        if (/^\d+(?:\.\d+)?$/.test(s)) {
+          const num = Number(s);
+          if (Number.isFinite(num) && num > 0) {
+            return num < 1e12 ? Math.round(num * 1000) : Math.round(num);
+          }
+        }
+        const parsed = Date.parse(s);
+        if (Number.isFinite(parsed) && parsed > 0) return parsed;
+      }
+    }
+    const el = Number(fallbackElapsedMs);
+    if (Number.isFinite(el) && el > 0) {
+      return Math.max(0, Date.now() - Math.round(el));
+    }
+    return NaN;
+  }
+
   let _streamElapsedTimer = 0;
+
+  function stopStreamWatchdog() {
+    if (_streamWatchdogTimer) {
+      clearTimeout(_streamWatchdogTimer);
+      _streamWatchdogTimer = 0;
+    }
+  }
+
+  function syncStreamWatchdog() {
+    stopStreamWatchdog();
+    if (!state.streaming) return;
+    if (typeof document !== "undefined" && document.visibilityState === "hidden") return;
+    const cid = state.currentCid;
+    if (!cid || String(cid).startsWith("pending-") || !getActiveHost()) return;
+    _streamWatchdogTimer = setTimeout(() => {
+      _streamWatchdogTimer = 0;
+      if (!state.streaming || state.currentCid !== cid) return;
+      if (typeof document !== "undefined" && document.visibilityState === "hidden") return;
+      const now = Date.now();
+      const lastEvAt = state.lastStreamEventAt || state.streamStartedAt || 0;
+      const silentForMs = now - lastEvAt;
+      const sinceReconcileMs = now - (_lastStreamReconcileAt || 0);
+      const swarmLive = Boolean(getSwarmEffectiveStats().isLive || state.swarmMode);
+      const needSilentSync = silentForMs >= 4500 && sinceReconcileMs >= 4500;
+      const needSwarmSync = swarmLive && sinceReconcileMs >= 7500;
+      if ((needSilentSync || needSwarmSync) && state.openConvInFlightCid !== cid && !state.normalSendInFlight) {
+        scheduleDesktopUpdateRefresh(cid, { bypassEtag: false });
+      }
+      syncStreamWatchdog();
+    }, 3000);
+  }
 
   function stopStreamElapsedTimer() {
     if (_streamElapsedTimer) {
       clearInterval(_streamElapsedTimer);
       _streamElapsedTimer = 0;
     }
+    stopStreamWatchdog();
   }
 
   function refreshStreamingElapsedDom() {
@@ -3148,6 +3214,7 @@
     stopStreamElapsedTimer();
     if (!state.streaming) return;
     if (!state.streamStartedAt) state.streamStartedAt = Date.now();
+    if (!state.lastStreamEventAt) state.lastStreamEventAt = Date.now();
     _streamElapsedTimer = setInterval(() => {
       if (!state.streaming) {
         stopStreamElapsedTimer();
@@ -3155,6 +3222,7 @@
       }
       refreshStreamingElapsedDom();
     }, 1000);
+    syncStreamWatchdog();
   }
 
   function clearLiveStreamBuffers() {
@@ -3163,6 +3231,7 @@
     state.streamTools = [];
     state.streamThinking = "";
     state.streamStartedAt = 0;
+    state.lastStreamEventAt = 0;
     if (state.streamTraceUi) {
       state.streamTraceUi.openDetails.clear();
       state.streamTraceUi.closedGroups.clear();
@@ -3638,9 +3707,10 @@
       state.openConvLoadError = null;
       const prevRunId = state.activeRunId;
       const nextRunId = String(runId || "");
-      const switchingRun = Boolean(isRunStart || (nextRunId && prevRunId && nextRunId !== prevRunId));
+      const isSameRun = Boolean(nextRunId && prevRunId && nextRunId === prevRunId);
+      const switchingRun = Boolean(!isSameRun && (isRunStart || (nextRunId && prevRunId && nextRunId !== prevRunId)));
       let committedPrior = false;
-      const parsedTs = promptInfo && promptInfo.timestamp ? Date.parse(promptInfo.timestamp) : NaN;
+      const parsedTs = parseServerTimestampMs(promptInfo && promptInfo.timestamp);
       if (
         switchingRun &&
         state.streaming &&
@@ -3656,11 +3726,13 @@
       }
       const insertedUser = promptInfo ? ensureActiveRunUserMessage(state.currentConv, promptInfo) : false;
       if (nextRunId) state.activeRunId = nextRunId;
+      state.lastStreamEventAt = Date.now();
 
       if (!state.streaming || switchingRun) {
         state.streaming = true;
         clearLiveStreamBuffers();
         state.streamStartedAt = Number.isFinite(parsedTs) ? parsedTs : Date.now();
+        state.lastStreamEventAt = Date.now();
         startStreamElapsedTimer();
         renderConversation({ preserveScroll: true });
       } else if (committedPrior || insertedUser || !$("streaming-row")) {
@@ -3669,12 +3741,68 @@
         }
         startStreamElapsedTimer();
         renderConversation({ preserveScroll: true });
+      } else {
+        syncStreamWatchdog();
       }
     };
 
-    if (ev.type === "run_start" || ev.type === "run_init") {
+    if (ev.type === "hello") {
+      const runs = Array.isArray(ev.active_runs) ? ev.active_runs : null;
+      if (runs) {
+        const curCid = state.currentCid;
+        if (curCid && !String(curCid).startsWith("pending-")) {
+          const hit = runs.find(
+            (r) => r && (r.conversation_id === curCid || (r.aliased_cid && r.aliased_cid === curCid))
+          );
+          if (state.streaming && !hit) {
+            const safeToReconcileEnd = Boolean(
+              !state.normalSendInFlight &&
+              (state.activeRunId || (Date.now() - (state.streamStartedAt || 0) > 2500))
+            );
+            if (safeToReconcileEnd) {
+              scheduleDesktopUpdateRefresh(curCid, { bypassEtag: true, immediate: true });
+            }
+          } else if (hit) {
+            const srvRunId = String(hit.run_id || hit.runId || "");
+            const srvToolsCnt = Number(hit.tools_count || 0) || 0;
+            const srvStreamLen = Number(hit.stream_len || 0) || 0;
+            const srvElapsed = Number(hit.elapsed_ms || 0) || 0;
+            const localToolsCnt = Array.isArray(state.streamTools) ? state.streamTools.length : 0;
+            const localBufLen = state.streamBuffer ? state.streamBuffer.length : 0;
+            const needsSync = Boolean(
+              !state.streaming ||
+              (srvRunId && state.activeRunId && srvRunId !== state.activeRunId) ||
+              srvToolsCnt > localToolsCnt ||
+              srvStreamLen > localBufLen ||
+              (state.streaming && !localBufLen && !localToolsCnt && (srvToolsCnt > 0 || srvStreamLen > 0 || srvElapsed > 2000))
+            );
+            if (needsSync) {
+              scheduleDesktopUpdateRefresh(curCid, { bypassEtag: false, immediate: true });
+            }
+          }
+        }
+        if (runs.length > 0) {
+          refreshConversationsThrottled(500);
+        }
+      }
+    } else if (ev.type === "run_sync") {
       adoptPendingCid();
       if (matchesCurrentCid()) {
+        state.lastStreamEventAt = Date.now();
+        if (ev.context_window && typeof ev.context_window === "object") {
+          setCurrentContext(ev.context_window);
+        }
+        if (state.currentCid && !String(state.currentCid).startsWith("pending-")) {
+          scheduleDesktopUpdateRefresh(state.currentCid, { bypassEtag: false, immediate: true });
+        }
+      }
+      refreshConversationsThrottled(600);
+    } else if (ev.type === "run_start" || ev.type === "run_init") {
+      adoptPendingCid();
+      if (cid) invalidateConvEtag(cid);
+      if (aliasedCid) invalidateConvEtag(aliasedCid);
+      if (matchesCurrentCid()) {
+        state.lastStreamEventAt = Date.now();
         clearConvError(NEW_DRAFT_KEY);
         clearConvError(state.currentCid);
         state.interruptPendingUntil = 0;
@@ -3714,6 +3842,7 @@
     } else if (ev.type === "run_thinking") {
       adoptPendingCid();
       if (matchesCurrentCid()) {
+        state.lastStreamEventAt = Date.now();
         if (!state.streaming || !$("streaming-row")) {
           ensurePeerStreamAttached(null, ev.model);
         }
@@ -3727,6 +3856,7 @@
     } else if (ev.type === "run_tool") {
       adoptPendingCid();
       if (matchesCurrentCid()) {
+        state.lastStreamEventAt = Date.now();
         if (!state.streaming || !$("streaming-row")) {
           ensurePeerStreamAttached(null, ev.model);
         }
@@ -3747,6 +3877,7 @@
     } else if (ev.type === "run_delta") {
       adoptPendingCid();
       if (matchesCurrentCid()) {
+        state.lastStreamEventAt = Date.now();
         if (!state.streaming || !$("streaming-row")) {
           ensurePeerStreamAttached(null, ev.model);
         }
@@ -3936,7 +4067,7 @@
         clearConvError(cid);
         invalidateConvEtag(state.currentCid);
         invalidateConvEtag(cid);
-        if (!state.streaming) {
+        if (state.currentCid && !String(state.currentCid).startsWith("pending-")) {
           openConversation(state.currentCid, { silent: true, bypassEtag: true });
         }
       }
@@ -3959,6 +4090,7 @@
         (ev.run_id && state.currentCid === `pending-${ev.run_id}`)
       );
       if (matchesCurrent) {
+        state.lastStreamEventAt = Date.now();
         if (!state.streaming || !$("streaming-row")) {
           ensurePeerStreamAttached(null, ev.model);
         }
@@ -4031,8 +4163,8 @@
         if (ev.context_window && typeof ev.context_window === "object") {
           setCurrentContext(ev.context_window);
         }
-        if (!state.streaming) {
-          scheduleDesktopUpdateRefresh(state.currentCid);
+        if (state.currentCid && !String(state.currentCid).startsWith("pending-")) {
+          scheduleDesktopUpdateRefresh(state.currentCid, { bypassEtag: false });
         }
       }
       refreshConversationsThrottled();
@@ -6254,7 +6386,9 @@
         } else {
           setCurrentQueue(state.currentQueue.filter((it) => String(it.id) !== qidStr));
         }
+        invalidateConvEtag(cid);
         state.streaming = true;
+        syncStreamWatchdog();
         updateSendButton();
         showToast(t("toast.queueAlreadyStarted"));
         return;
@@ -6272,7 +6406,9 @@
       } else {
         setCurrentQueue(state.currentQueue.filter((it) => String(it.id) !== qidStr));
       }
+      invalidateConvEtag(cid);
       state.streaming = true;
+      syncStreamWatchdog();
       updateSendButton();
       renderQueueTray();
       showToast(t("toast.cutinSent"));
@@ -7104,6 +7240,13 @@
       }
       if (state.streaming && $("streaming-row")) {
         updateStreamingRow();
+      }
+      if (state.streaming && sw && prevSw && prevSw._cid === cid) {
+        const boardAdvanced = Number(sw.board_count || 0) > Number(prevSw.board_count || 0);
+        const swarmEnded = Boolean(prevSw.is_live && !sw.is_live);
+        if (boardAdvanced || swarmEnded) {
+          scheduleDesktopUpdateRefresh(cid, { bypassEtag: false });
+        }
       }
     } catch (err) {
       if (seq !== state.swarmFetchSeq || state.currentCid !== cid) return;
@@ -10598,6 +10741,9 @@
   function invalidateConvEtag(cid) {
     if (!cid) return;
     delete state.apiEtags[`conv:${cid}`];
+    if (state.apiEtagStreaming) {
+      delete state.apiEtagStreaming[`conv:${cid}`];
+    }
   }
 
   function buildAttachmentsSig(atts) {
@@ -11018,6 +11164,7 @@
       state.activeTurnIndex = 0;
       state.lastRenderedConvFp = "";
       state.renderedConvCid = "";
+      state.lastSyncedConvListMeta = null;
       state.recentFlyInMsgs = [];
       state.lastDelivsFp = "";
       state.lastCanRevert = null;
@@ -11539,6 +11686,7 @@
     _lastStreamRenderAt = Date.now();
     const sRow = $("streaming-row");
     if (!sRow) return;
+    const wasNearBottomBefore = !skipAutoScroll && isChatNearBottom($("chat-scroll"), 150);
     const tools = dedupeToolsList(state.streamTools || []);
     const grouped = groupNormalizedTraceTools(tools);
     const liveThinking = String(state.streamThinking || "").trim();
@@ -11707,8 +11855,8 @@
         ixSlot.innerHTML = liveIxs.map((ix) => renderInteractionCardHtml(ix)).join("");
       }
     }
-    if (!skipAutoScroll) {
-      scrollToBottom(false);
+    if (!skipAutoScroll && wasNearBottomBefore) {
+      scrollToBottom(true);
     }
   }
 
@@ -11905,6 +12053,59 @@
       const anyRunning = state.conversations.some((c) => c.status === "running");
       $("running-badge")?.classList.toggle("hidden", !anyRunning);
       $("sidebar-running-badge")?.classList.toggle("hidden", !anyRunning);
+
+      const curCid = state.currentCid;
+      if (curCid && !String(curCid).startsWith("pending-")) {
+        const nextCur = nextConvs.find((c) => c && c.id === curCid);
+        if (nextCur) {
+          const prevCur = prevConvsSnap.find((c) => c && c.id === curCid);
+          const syncedMeta = state.lastSyncedConvListMeta && state.lastSyncedConvListMeta.cid === curCid
+            ? state.lastSyncedConvListMeta
+            : null;
+          const nextPreview = String(nextCur.preview || "");
+          const nextStatus = String(nextCur.status || "");
+          const nextStepCount = Number(nextCur.stepCount || 0) || 0;
+          const streamAgeMs = state.streamStartedAt ? (Date.now() - state.streamStartedAt) : Infinity;
+          const statusEndedDrift = Boolean(
+            state.streaming &&
+            nextStatus !== "running" &&
+            !state.normalSendInFlight &&
+            (state.activeRunId || streamAgeMs > 2500)
+          );
+          const statusStartedDrift = Boolean(
+            !state.streaming &&
+            nextStatus === "running" &&
+            (!syncedMeta || syncedMeta.status !== "running")
+          );
+          const previewChangedVsPrev = Boolean(
+            prevCur && nextPreview && nextPreview !== String(prevCur.preview || "")
+          );
+          const previewChangedVsSynced = Boolean(
+            syncedMeta && nextPreview && nextPreview !== String(syncedMeta.preview || "")
+          );
+          const stepsAdvanced = Boolean(
+            (prevCur && nextStepCount > (Number(prevCur.stepCount || 0) || 0)) ||
+            (syncedMeta && nextStepCount > (Number(syncedMeta.stepCount || 0) || 0))
+          );
+          const contentChanged = Boolean(previewChangedVsPrev || previewChangedVsSynced || stepsAdvanced);
+          if (statusEndedDrift || statusStartedDrift || ((state.streaming || nextStatus === "running") && contentChanged)) {
+            state.lastSyncedConvListMeta = {
+              cid: curCid,
+              preview: nextPreview,
+              status: nextStatus,
+              stepCount: nextStepCount,
+            };
+            scheduleDesktopUpdateRefresh(curCid, { bypassEtag: true, immediate: true });
+          } else if (!syncedMeta) {
+            state.lastSyncedConvListMeta = {
+              cid: curCid,
+              preview: nextPreview,
+              status: nextStatus,
+              stepCount: nextStepCount,
+            };
+          }
+        }
+      }
     } catch (_) {
       if (reqSeq === _convFetchSeq && state.convLoadingMore) {
         state.convLoadingMore = false;
@@ -12465,6 +12666,7 @@
       clearTimeout(_desktopUpdateRefreshTimer);
       _desktopUpdateRefreshTimer = null;
     }
+    _desktopUpdatePendingBypassEtag = false;
     state.openConvQueuedRefresh = null;
     if (state.openConvAbort) {
       try {
@@ -12476,30 +12678,37 @@
     state.openConvInFlightSilent = false;
   }
 
-  function scheduleDesktopUpdateRefresh(cid) {
-    if (!cid || cid !== state.currentCid || state.streaming) return;
+  function scheduleDesktopUpdateRefresh(cid, opts = {}) {
+    const { bypassEtag = false, immediate = false } = opts || {};
+    if (!cid || cid !== state.currentCid || String(cid).startsWith("pending-")) return;
     if (state.openConvInFlightCid === cid) {
       state.openConvQueuedRefresh = {
         cid,
-        bypassEtag: Boolean(state.openConvQueuedRefresh && state.openConvQueuedRefresh.bypassEtag),
+        bypassEtag: Boolean(bypassEtag || (state.openConvQueuedRefresh && state.openConvQueuedRefresh.bypassEtag)),
       };
       return;
     }
     const now = Date.now();
-    const minGap = 900;
+    const minGap = immediate ? 300 : (state.streaming ? 1400 : 900);
     const elapsed = now - _lastDesktopUpdateFetchAt;
     if (elapsed >= minGap && !_desktopUpdateRefreshTimer) {
       _lastDesktopUpdateFetchAt = now;
-      openConversation(cid, { silent: true });
+      _desktopUpdatePendingBypassEtag = false;
+      openConversation(cid, { silent: true, bypassEtag: Boolean(bypassEtag) });
       return;
     }
+    if (bypassEtag) {
+      _desktopUpdatePendingBypassEtag = true;
+    }
     if (_desktopUpdateRefreshTimer) return;
-    const wait = Math.max(300, minGap - elapsed);
+    const wait = Math.max(immediate ? 150 : 300, minGap - elapsed);
     _desktopUpdateRefreshTimer = setTimeout(() => {
       _desktopUpdateRefreshTimer = null;
-      if (state.currentCid === cid && !state.streaming) {
+      const useBypass = _desktopUpdatePendingBypassEtag;
+      _desktopUpdatePendingBypassEtag = false;
+      if (state.currentCid === cid && !String(cid).startsWith("pending-")) {
         _lastDesktopUpdateFetchAt = Date.now();
-        openConversation(cid, { silent: true });
+        openConversation(cid, { silent: true, bypassEtag: useBypass });
       }
     }, wait);
   }
@@ -12542,6 +12751,7 @@
       clearLiveStreamBuffers();
       state.lastRenderedConvFp = "";
       state.renderedConvCid = "";
+      state.lastSyncedConvListMeta = null;
       state.recentFlyInMsgs = [];
       state.lastDelivsFp = "";
       state.lastCanRevert = null;
@@ -12642,18 +12852,22 @@
 
     const convEtagKey = `conv:${cid}`;
     // CRITICAL ETAG RULE: ONLY send If-None-Match when silently refreshing
-    // an ALREADY-RENDERED conversation that has real messages visible on screen!
+    // an ALREADY-RENDERED conversation that has real messages visible on screen
+    // AND whose cached ETag was captured under the same running/idle state!
+    const etagRunningState = state.apiEtagStreaming ? state.apiEtagStreaming[convEtagKey] : undefined;
+    const etagMatchesRunState = etagRunningState === undefined || Boolean(etagRunningState) === Boolean(state.streaming);
     const useConditionalEtag = Boolean(
       !switching &&
       silent &&
       !userPicked &&
       !bypassEtag &&
-      !state.streaming &&
       alreadyRendered &&
+      etagMatchesRunState &&
       state.convCacheViewingCid !== cid
     );
     if (!useConditionalEtag) {
       delete state.apiEtags[convEtagKey];
+      if (state.apiEtagStreaming) delete state.apiEtagStreaming[convEtagKey];
     }
 
     const fetchTimeoutMs = (!silent || userPicked || switching || !alreadyRendered) ? 45000 : 25000;
@@ -12683,6 +12897,7 @@
       // Defensive 304 guard: NEVER accept 304 if the conversation is not rendered with real messages on screen
       if (data && data._notModified) {
         if (isConvRenderedInDom(cid)) {
+          _lastStreamReconcileAt = Date.now();
           state.openConvLoadingCid = "";
           state.openConvLoadError = null;
           if (state.convCacheSyncingCid === cid) state.convCacheSyncingCid = "";
@@ -12696,6 +12911,7 @@
           return;
         }
         delete state.apiEtags[convEtagKey];
+        if (state.apiEtagStreaming) delete state.apiEtagStreaming[convEtagKey];
         data = await fetchDetail(false);
         if (reqSeq !== state.openConvSeq || state.currentCid !== cid) return;
       }
@@ -12709,6 +12925,19 @@
       saveConvToLocalCache(cacheHostId, cid, nextConv);
 
       const nextRunning = Boolean(nextConv.activeRun && nextConv.activeRun.running);
+      if (state.apiEtagStreaming) {
+        state.apiEtagStreaming[convEtagKey] = nextRunning;
+      }
+      _lastStreamReconcileAt = Date.now();
+      const listedForMeta = (state.conversations || []).find((c) => c && c.id === cid);
+      if (listedForMeta) {
+        state.lastSyncedConvListMeta = {
+          cid,
+          preview: String(listedForMeta.preview || ""),
+          status: String(listedForMeta.status || ""),
+          stepCount: Number(listedForMeta.stepCount || 0) || 0,
+        };
+      }
       if (nextRunning && nextConv.activeRun) {
         const ar = nextConv.activeRun;
         ensureActiveRunUserMessage(nextConv, {
@@ -12732,6 +12961,37 @@
       state.pendingInteractions = Array.isArray(nextConv.pendingInteractions) ? nextConv.pendingInteractions : [];
       const nextFp = computeConvFingerprint(nextConv, nextRunning);
 
+      const prevConvSnap = state.currentConv;
+      const prevMsgCount = prevConvSnap && prevConvSnap.id === cid && Array.isArray(prevConvSnap.messages)
+        ? prevConvSnap.messages.length
+        : 0;
+      const countTrailingAssistant = (arr) => {
+        if (!Array.isArray(arr) || !arr.length) return { count: 0, textLen: 0 };
+        let count = 0;
+        let textLen = 0;
+        for (let i = arr.length - 1; i >= 0; i--) {
+          const m = arr[i];
+          if (!m) continue;
+          if (m.role === "user") break;
+          if (m.role === "assistant") {
+            count += 1;
+            textLen += String(m.text || "").trim().length;
+          }
+        }
+        return { count, textLen };
+      };
+      const prevTailAsst = prevConvSnap && prevConvSnap.id === cid
+        ? countTrailingAssistant(prevConvSnap.messages)
+        : { count: 0, textLen: 0 };
+      const nextTailAsst = countTrailingAssistant(nextConv.messages);
+      const persistedNewAssistantTurn = Boolean(
+        prevConvSnap &&
+        prevConvSnap.id === cid &&
+        (nextTailAsst.count > prevTailAsst.count ||
+          nextTailAsst.textLen > prevTailAsst.textLen ||
+          (nextConv.messages.length > prevMsgCount && nextTailAsst.count > 0))
+      );
+
       const prevStreamRunId = state.activeRunId;
       const prevStreamBuf = state.streaming ? state.streamBuffer : "";
       const prevStreamTools = state.streaming ? state.streamTools : [];
@@ -12747,53 +13007,83 @@
         updateModelPill();
       }
       if (nextRunning) {
-        const nextRunId = String(nextConv.activeRun.runId || nextConv.activeRun.run_id || "");
-        const serverBuf = String(nextConv.activeRun.streamText || "");
-        const serverTools = dedupeToolsList(Array.isArray(nextConv.activeRun.tools) ? nextConv.activeRun.tools : []);
-        const serverThinking = String(nextConv.activeRun.thinking || "");
-        const serverStartedRaw = nextConv.activeRun.started_at || nextConv.activeRun.startedAt || nextConv.activeRun.timestamp;
-        const serverStartedMs = serverStartedRaw ? Date.parse(serverStartedRaw) : NaN;
+        const ar = nextConv.activeRun;
+        const nextRunId = String(ar.runId || ar.run_id || "");
+        const serverBuf = String(ar.streamText || "");
+        const serverTools = dedupeToolsList(Array.isArray(ar.tools) ? ar.tools : []);
+        const serverThinkingSteps = Array.isArray(ar.thinkingSteps)
+          ? ar.thinkingSteps
+          : (Array.isArray(ar.thinking_steps) ? ar.thinking_steps : []);
+        let serverThinking = String(ar.thinking || "");
+        if (!serverThinking.trim() && serverThinkingSteps.length) {
+          serverThinking = serverThinkingSteps
+            .map((s) => (s && typeof s.text === "string" ? s.text.trim() : ""))
+            .filter(Boolean)
+            .join("\n\n");
+        }
+        const serverStartedRaw = ar.started_at || ar.startedAt || ar.timestamp;
+        const serverElapsedMs = Number(ar.elapsedMs ?? ar.elapsed_ms ?? 0) || 0;
+        const serverStartedMs = parseServerTimestampMs(serverStartedRaw, serverElapsedMs);
         state.streaming = true;
         state.activeRunId = nextRunId;
+        state.lastStreamEventAt = Math.max(state.lastStreamEventAt || 0, Date.now());
         const sameRun = Boolean(prevStreamRunId && nextRunId && prevStreamRunId === nextRunId);
         // Only keep local WS streamBuffer over serverBuf when local WS is strictly ahead on the
         // SAME untrimmed prefix; if backend already persisted & trimmed intermediate Swarm text into
-        // nextConv.messages, adopt serverBuf so we never duplicate persisted replies in #streaming-row.
+        // nextConv.messages, adopt server snapshot cleanly so we never duplicate persisted replies
+        // or carry over stale pre-commit tools/thinking into #streaming-row.
         let prevAlreadyInMessages = false;
-        if (sameRun && prevStreamBuf && !serverBuf) {
+        if (sameRun && prevStreamBuf) {
           const prevTrim = prevStreamBuf.trim();
-          const msgsTail = nextConv.messages;
-          for (let k = msgsTail.length - 1; k >= Math.max(0, msgsTail.length - 4); k--) {
-            const m = msgsTail[k];
-            if (!m) continue;
-            if (m.role === "user") break;
-            if (m.role === "assistant" && m.text && prevTrim && String(m.text).includes(prevTrim)) {
-              prevAlreadyInMessages = true;
-              break;
+          if (prevTrim) {
+            const msgsTail = nextConv.messages;
+            for (let k = msgsTail.length - 1; k >= Math.max(0, msgsTail.length - 4); k--) {
+              const m = msgsTail[k];
+              if (!m) continue;
+              if (m.role === "user") break;
+              const mTrim = m.role === "assistant" && m.text ? String(m.text).trim() : "";
+              if (mTrim && (mTrim.includes(prevTrim) || (mTrim.length >= 12 && prevTrim.includes(mTrim)))) {
+                prevAlreadyInMessages = true;
+                break;
+              }
             }
           }
         }
+        const serverResetAfterCommit = Boolean(persistedNewAssistantTurn || prevAlreadyInMessages);
         const canPreferLocalBuf = Boolean(
           sameRun &&
+          !serverResetAfterCommit &&
           prevStreamBuf.length > serverBuf.length &&
-          (serverBuf ? prevStreamBuf.startsWith(serverBuf) : !prevAlreadyInMessages)
+          (serverBuf ? prevStreamBuf.startsWith(serverBuf) : true)
         );
         state.streamBuffer = canPreferLocalBuf ? prevStreamBuf : serverBuf;
-        const bufWasTrimmed = Boolean(sameRun && prevStreamBuf && !canPreferLocalBuf && !serverBuf.startsWith(prevStreamBuf));
+        const bufWasTrimmed = Boolean(
+          serverResetAfterCommit ||
+          (sameRun && prevStreamBuf && !canPreferLocalBuf && !serverBuf.startsWith(prevStreamBuf))
+        );
         if (sameRun && !bufWasTrimmed && prevStreamTools.length > serverTools.length) {
           state.streamTools = dedupeToolsList(prevStreamTools);
         } else {
           state.streamTools = serverTools;
         }
-        state.streamThinking = (sameRun && prevStreamThinking.length > serverThinking.length) ? prevStreamThinking : serverThinking;
+        if (sameRun && !bufWasTrimmed && prevStreamThinking.length > serverThinking.length) {
+          state.streamThinking = prevStreamThinking;
+        } else {
+          state.streamThinking = serverThinking;
+        }
         state.streamStartedAt = Number.isFinite(serverStartedMs)
           ? serverStartedMs
           : ((sameRun && prevStreamStartedAt) ? prevStreamStartedAt : (state.streamStartedAt || Date.now()));
         startStreamElapsedTimer();
       } else {
+        const wasStreaming = state.streaming;
         state.streaming = false;
         state.activeRunId = "";
+        cancelScheduledStreamingRowUpdate();
         clearLiveStreamBuffers();
+        if (wasStreaming) {
+          syncOffloadLivePolling();
+        }
       }
 
       setCurrentQueue(Array.isArray(nextConv.queue) ? nextConv.queue : []);
@@ -12807,8 +13097,11 @@
       syncSwarmPolling();
 
       const hasRenderedTarget = alreadyRendered || usedLocalCache;
+      const streamRowEl = $("streaming-row");
+      const streamRowMatchesState = nextRunning ? Boolean(streamRowEl) : !streamRowEl;
       if (
         hasRenderedTarget &&
+        streamRowMatchesState &&
         nextFp &&
         nextFp === state.lastRenderedConvFp &&
         isConvRenderedInDom(cid) &&
@@ -12818,7 +13111,7 @@
           state.convCacheViewingCid = "";
         }
         if (nextRunning) {
-          updateStreamingRow();
+          updateStreamingRow({ skipAutoScroll: !isChatNearBottom($("chat-scroll"), 120) });
         }
         updateSidecarHeaderActions();
         updateSendButton();
@@ -12896,12 +13189,12 @@
         }
         const queued = state.openConvQueuedRefresh;
         state.openConvQueuedRefresh = null;
-        if (queued && queued.cid === cid && state.currentCid === cid && !state.openConvLoadError && (!state.streaming || queued.bypassEtag)) {
+        if (queued && queued.cid === cid && state.currentCid === cid && !String(cid).startsWith("pending-") && !state.openConvLoadError) {
           setTimeout(() => {
-            if (state.currentCid === cid && state.openConvInFlightCid !== cid && (!state.streaming || queued.bypassEtag)) {
+            if (state.currentCid === cid && !String(cid).startsWith("pending-") && state.openConvInFlightCid !== cid) {
               openConversation(cid, { silent: true, bypassEtag: Boolean(queued.bypassEtag) });
             }
-          }, queued.bypassEtag ? 60 : 350);
+          }, queued.bypassEtag ? 60 : (state.streaming ? 650 : 350));
         }
       }
     }
@@ -12930,6 +13223,7 @@
       state.openConvSeq += 1;
       state.lastRenderedConvFp = "";
       state.renderedConvCid = "";
+      state.lastSyncedConvListMeta = null;
       state.recentFlyInMsgs = [];
       state.lastDelivsFp = "";
       state.lastCanRevert = null;
@@ -13033,6 +13327,7 @@
       renderAttachTray();
 
       const targetCid = state.currentCid;
+      invalidateConvEtag(targetCid);
       if (normalizedMode === "interrupt") {
         state.interruptPendingUntil = Date.now() + 4500;
       }
@@ -22877,14 +23172,12 @@
       const hostCid = getSidecarConversationId();
       if (!hostCid) return;
       if (state.currentCid === hostCid) {
-        if (!state.streaming) {
-          const alreadyUp = isConvRenderedInDom(hostCid);
-          openConversation(hostCid, {
-            silent: alreadyUp,
-            userPicked: !alreadyUp,
-            bypassEtag: !alreadyUp,
-          });
-        }
+        const alreadyUp = isConvRenderedInDom(hostCid);
+        openConversation(hostCid, {
+          silent: alreadyUp,
+          userPicked: !alreadyUp,
+          bypassEtag: true,
+        });
         return;
       }
       openConversation(hostCid, { userPicked: true, bypassEtag: true });
@@ -23332,6 +23625,7 @@
         }
       } else {
         flushPendingDraftPersist();
+        stopStreamWatchdog();
         stopSwarmPolling();
         stopQqBotQrPolling();
         stopOffloadPolling();

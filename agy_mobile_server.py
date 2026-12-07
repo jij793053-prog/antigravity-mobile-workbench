@@ -54,11 +54,12 @@ from typing import Any
 from aiohttp import WSMsgType, web
 
 APP_NAME = "Antigravity Link Server"
-APP_VERSION = "1.9.11"
-APK_FILENAME = "Antigravity-Mobile-Universal-v2.9.apk"
-_DEFAULT_APK_VERSION_CODE = 40
+APP_VERSION = "1.9.12"
+APK_FILENAME = "Antigravity-Mobile-Universal-v2.10.apk"
+_DEFAULT_APK_VERSION_CODE = 41
 DEFAULT_GITHUB_REPO = "jij793053-prog/antigravity-mobile-workbench"
 _APK_FALLBACK_FILENAMES: tuple[str, ...] = (
+    "Antigravity-Mobile-Universal-v2.9.apk",
     "Antigravity-Mobile-Universal-v2.8.apk",
     "Antigravity-Mobile-Universal-v2.7.apk",
     "Antigravity-Mobile-Universal-v2.6.apk",
@@ -79,7 +80,20 @@ DIST_DIR = PROJECT_DIR / "dist"
 
 
 def _resolve_current_apk() -> tuple[str, pathlib.Path]:
-    """Return `(filename, path)` for the latest built APK (prefers v2.8, falls back to v2.7..v1.7 dynamically)."""
+    """Return `(filename, path)` for the latest built APK (hot-discovers `latest_apk_meta.json`, then falls back to `APK_FILENAME` and `_APK_FALLBACK_FILENAMES`)."""
+    meta_path = DIST_DIR / "latest_apk_meta.json"
+    try:
+        if meta_path.is_file():
+            meta_obj = json.loads(meta_path.read_text(encoding="utf-8"))
+            if isinstance(meta_obj, dict):
+                meta_name = str(meta_obj.get("apk_name") or "").strip()
+                if meta_name and _SAFE_APK_NAME_RE.match(meta_name):
+                    dist_resolved = DIST_DIR.resolve()
+                    meta_apk = DIST_DIR / meta_name
+                    if meta_apk.resolve().parent == dist_resolved and meta_apk.is_file():
+                        return meta_name, meta_apk
+    except (OSError, ValueError, TypeError):
+        pass
     primary = DIST_DIR / APK_FILENAME
     if primary.is_file():
         return APK_FILENAME, primary
@@ -2405,6 +2419,10 @@ def _overlay_preserved_interrupted_replies(
     return out
 
 
+def _strip_leading_swarm_cmd(text: str) -> str:
+    return re.sub(r"^/swarm(?:\s+|$)", "", str(text or "").strip(), flags=re.IGNORECASE).strip()
+
+
 def _reconcile_active_run_with_messages(
     out_slice: list[dict[str, Any]],
     active_run_snap: dict[str, Any],
@@ -2413,6 +2431,7 @@ def _reconcile_active_run_with_messages(
     """Prevent duplicate user turns, orphan tool stubs, and duplicated Swarm text during an active run."""
     res_msgs = [dict(m) for m in out_slice]
     ar_prompt_norm = _norm_cmp_text(str(ar.get("display_text") or ar.get("prompt") or ""))
+    ar_prompt_plain = _strip_leading_swarm_cmd(ar_prompt_norm)
     ar_started_ts = float(ar.get("started_at") or 0.0)
     ar_has_atts = bool(ar.get("attachments"))
 
@@ -2429,18 +2448,26 @@ def _reconcile_active_run_with_messages(
         time_ok = (ar_started_ts <= 0.0) or (u_ts <= 0.0) or (u_ts >= ar_started_ts - 35.0)
         if time_ok:
             u_norm = _norm_cmp_text(str(um.get("text") or ""))
+            u_plain = _strip_leading_swarm_cmd(u_norm)
             if ar_prompt_norm:
                 if (
                     u_norm == ar_prompt_norm
+                    or (bool(ar_prompt_plain) and u_plain == ar_prompt_plain)
                     or (len(ar_prompt_norm) >= 16 and u_norm.endswith(ar_prompt_norm))
+                    or (len(ar_prompt_plain) >= 16 and u_plain.endswith(ar_prompt_plain))
                     or (len(u_norm) >= 16 and ar_prompt_norm.endswith(u_norm))
+                    or (len(u_plain) >= 16 and ar_prompt_plain.endswith(u_plain))
                 ):
                     user_already_in_msgs = True
             elif ar_has_atts and bool(um.get("attachments")):
                 user_already_in_msgs = True
 
     if user_already_in_msgs and last_u_idx is not None:
-        popped_stub_tools: list[dict[str, str]] = []
+        popped_stub_tools: list[dict[str, Any]] = []
+        popped_stub_thinking = ""
+        popped_stub_thinking_steps: list[dict[str, Any]] = []
+        popped_stub_thinking_trunc = False
+        popped_stub_thinking_dur: int | None = None
         if len(res_msgs) > last_u_idx + 1:
             tail_m = res_msgs[-1]
             if (
@@ -2450,6 +2477,14 @@ def _reconcile_active_run_with_messages(
                 and tail_m.get("isFinal") is not True
             ):
                 popped_stub_tools = _normalize_tool_items_for_snapshot(tail_m.get("tools"))
+                popped_stub_thinking = str(tail_m.get("thinking") or "").strip()
+                popped_stub_thinking_steps = [
+                    dict(st) for st in (tail_m.get("thinking_steps") or []) if isinstance(st, dict)
+                ]
+                popped_stub_thinking_trunc = bool(tail_m.get("thinking_truncated", False))
+                raw_th_dur = tail_m.get("thinking_duration_ms")
+                if isinstance(raw_th_dur, int):
+                    popped_stub_thinking_dur = raw_th_dur
                 res_msgs.pop()
 
         persisted_asst = [m for m in res_msgs[last_u_idx + 1 :] if m.get("role") == "assistant"]
@@ -2491,13 +2526,26 @@ def _reconcile_active_run_with_messages(
         if popped_stub_tools and len(popped_stub_tools) > len(active_run_snap.get("tools") or []) and not str(active_run_snap.get("streamText") or "").strip():
             active_run_snap["tools"] = popped_stub_tools
 
+        if popped_stub_thinking or popped_stub_thinking_steps:
+            cur_th = str(active_run_snap.get("thinking") or "").strip()
+            cur_th_steps = active_run_snap.get("thinkingSteps") if isinstance(active_run_snap.get("thinkingSteps"), list) else []
+            if popped_stub_thinking and (not cur_th or len(popped_stub_thinking) > len(cur_th)):
+                active_run_snap["thinking"] = popped_stub_thinking
+                if popped_stub_thinking_trunc:
+                    active_run_snap["thinkingTruncated"] = True
+            if popped_stub_thinking_steps and len(popped_stub_thinking_steps) > len(cur_th_steps):
+                active_run_snap["thinkingSteps"] = popped_stub_thinking_steps
+            if active_run_snap.get("thinkingDurationMs") is None and popped_stub_thinking_dur is not None:
+                active_run_snap["thinkingDurationMs"] = popped_stub_thinking_dur
+
         for pm in persisted_asst:
-            pt = str(pm.get("text") or "").strip()
+            pt = _clean_assistant_text(str(pm.get("text") or ""))
             if not pt:
                 continue
-            st = str(active_run_snap.get("streamText") or "").strip()
-            if not st:
+            st_raw = str(active_run_snap.get("streamText") or "").strip()
+            if not st_raw:
                 break
+            st = _clean_assistant_text(st_raw)
             if st == pt:
                 active_run_snap["streamText"] = ""
             elif st.startswith(pt):
@@ -2507,7 +2555,7 @@ def _reconcile_active_run_with_messages(
                 st_n = _norm_cmp_text(st)
                 if pt_n and st_n == pt_n:
                     active_run_snap["streamText"] = ""
-                elif len(pt_n) >= 24 and st_n.startswith(pt_n):
+                elif len(pt_n) >= 24 and (st_n.startswith(pt_n) or (0 <= st_n.find(pt_n) <= 80)):
                     tail_anchor = pt[-24:].strip()
                     pos = st.find(tail_anchor) if tail_anchor else -1
                     if pos >= 0:
@@ -12490,26 +12538,27 @@ def start_cli_chat_run(
                                 _ACTIVE_RUNS[disp_cid] = run_rec
                             _persist_binding(cid_i)
                             _migrate_conv_queue(pending_key, disp_cid)
-                            cli_init_ev: dict[str, Any] = {
-                                "type": "run_init",
-                                "conversation_id": disp_cid,
-                                "run_id": run_id,
-                                "queue_id": str(queue_id or ""),
-                                "mode": str(trigger_mode or "normal"),
-                                "prompt": prompt,
-                                "display_text": display_text,
-                                "attachments": att_metas,
-                                "images": img_metas,
-                                "swarm_mode": bool(swarm_mode),
-                                "model": eff_model,
-                                "orchestrator_planner": resolved_orch_planner,
-                                "orchestrator_executor": resolved_orch_executor,
-                                "timestamp": started_iso,
-                                "queue": get_conv_queue_snapshot(disp_cid),
-                            }
-                            if cid_i and cid_i != disp_cid:
-                                cli_init_ev["aliased_cid"] = cid_i
-                            _broadcast_ws(cli_init_ev)
+                            if is_new or not canonical_disp or disp_cid != canonical_disp:
+                                cli_init_ev: dict[str, Any] = {
+                                    "type": "run_init",
+                                    "conversation_id": disp_cid,
+                                    "run_id": run_id,
+                                    "queue_id": str(queue_id or ""),
+                                    "mode": str(trigger_mode or "normal"),
+                                    "prompt": prompt,
+                                    "display_text": display_text,
+                                    "attachments": att_metas,
+                                    "images": img_metas,
+                                    "swarm_mode": bool(swarm_mode),
+                                    "model": eff_model,
+                                    "orchestrator_planner": resolved_orch_planner,
+                                    "orchestrator_executor": resolved_orch_executor,
+                                    "timestamp": started_iso,
+                                    "queue": get_conv_queue_snapshot(disp_cid),
+                                }
+                                if cid_i and cid_i != disp_cid:
+                                    cli_init_ev["aliased_cid"] = cid_i
+                                _broadcast_ws(cli_init_ev)
                             init_evt.set()
                     elif ev_t == "step_update":
                         su = ev.get("step_update") if isinstance(ev.get("step_update"), dict) else {}
@@ -12944,10 +12993,16 @@ def _prepare_json_etag_payload(
     compress: bool = True,
     inject_revision: bool = True,
     allow_304: bool = True,
+    etag_payload: dict[str, Any] | None = None,
 ) -> tuple[int, bytes | None, dict[str, str]]:
     """Serialize payload, compute weak ETag, check 304, and return (status, body_or_None, headers)."""
-    raw_bytes = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
-    rev = hashlib.blake2b(raw_bytes, digest_size=8).hexdigest()
+    if etag_payload is not None:
+        hash_bytes = json.dumps(etag_payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        rev = hashlib.blake2b(hash_bytes, digest_size=8).hexdigest()
+        raw_bytes = b""
+    else:
+        raw_bytes = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        rev = hashlib.blake2b(raw_bytes, digest_size=8).hexdigest()
     etag = f'W/"{rev}"'
     out_headers: dict[str, str] = {
         "ETag": etag,
@@ -12960,6 +13015,9 @@ def _prepare_json_etag_payload(
     if allow_304 and status == 200 and _etag_matches(if_none_match, rev):
         return 304, None, out_headers
 
+    if etag_payload is not None:
+        raw_bytes = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+
     if inject_revision and raw_bytes.endswith(b"}"):
         if len(raw_bytes) == 2:
             body_bytes = f'{{"revision":"{rev}"}}'.encode("ascii")
@@ -12970,7 +13028,8 @@ def _prepare_json_etag_payload(
 
     accept_enc = str(accept_encoding or "").lower()
     if compress and len(body_bytes) >= 1024 and "gzip" in accept_enc:
-        gz_key = (rev, inject_revision)
+        gz_rev = hashlib.blake2b(raw_bytes, digest_size=8).hexdigest() if etag_payload is not None else rev
+        gz_key = (gz_rev, inject_revision)
         gz_bytes: bytes | None = None
         with _GZIP_CACHE_LOCK:
             gz_bytes = _GZIP_CACHE.get(gz_key)
@@ -14282,6 +14341,18 @@ async def handle_conversations(request: web.Request) -> web.Response:
     return _build_prepared_json_response(out_status, body_bytes, out_headers)
 
 
+def _build_detail_etag_payload(detail: dict[str, Any]) -> dict[str, Any] | None:
+    """Return a shallow ETag-hash view excluding ONLY volatile `activeRun.elapsedMs` so unchanged polls return 304."""
+    ar = detail.get("activeRun")
+    if not isinstance(ar, dict) or "elapsedMs" not in ar:
+        return None
+    ar_copy = dict(ar)
+    ar_copy.pop("elapsedMs", None)
+    det_copy = dict(detail)
+    det_copy["activeRun"] = ar_copy
+    return {"ok": True, "conversation": det_copy}
+
+
 async def handle_conversation_detail(request: web.Request) -> web.Response:
     cid = str(request.match_info.get("cid") or "").strip()
     if not _is_valid_cid(cid):
@@ -14292,11 +14363,13 @@ async def handle_conversation_detail(request: web.Request) -> web.Response:
     def _work() -> tuple[int, bytes | None, dict[str, str]]:
         detail = load_conversation_detail(cid, _raise_on_read_error=True)
         has_content = bool((detail.get("messages") or []) or detail.get("activeRun"))
+        etag_view = _build_detail_etag_payload(detail)
         return _prepare_json_etag_payload(
             {"ok": True, "conversation": detail},
             if_none_match,
             accept_enc,
             allow_304=has_content,
+            etag_payload=etag_view,
         )
 
     try:
@@ -20711,6 +20784,44 @@ async def handle_usage(request: web.Request) -> web.Response:
     return _build_prepared_json_response(out_status, body_bytes, out_headers)
 
 
+def _build_ws_active_runs_snapshot(now_ts: float | None = None) -> list[dict[str, Any]]:
+    """Build compact deduplicated summaries of currently active runs for WS hello / run_sync catch-up."""
+    now = float(now_ts if now_ts is not None else time.time())
+    out: list[dict[str, Any]] = []
+    seen_ids: set[int] = set()
+    with _ACTIVE_RUNS_LOCK:
+        for k, ar in _ACTIVE_RUNS.items():
+            if not isinstance(ar, dict) or not ar.get("running"):
+                continue
+            obj_id = id(ar)
+            if obj_id in seen_ids:
+                continue
+            seen_ids.add(obj_id)
+            disp_cid = str(ar.get("display_cid") or ar.get("cid") or k or "").strip()
+            if not disp_cid:
+                continue
+            cli_cid = str(ar.get("cid") or "").strip()
+            started_num = float(ar.get("started_at") or 0.0)
+            elapsed_ms = max(0, int(round((now - started_num) * 1000.0))) if started_num > 0.0 else 0
+            chunks = ar.get("chunks") or []
+            stream_len = sum(len(str(x)) for x in chunks)
+            tools_cnt = len(ar.get("tools") or [])
+            item: dict[str, Any] = {
+                "conversation_id": disp_cid,
+                "run_id": str(ar.get("run_id") or ""),
+                "started_at": started_num,
+                "elapsed_ms": elapsed_ms,
+                "tools_count": tools_cnt,
+                "stream_len": stream_len,
+                "swarm_mode": bool(ar.get("swarm_mode", False)),
+                "model": str(ar.get("model") or ""),
+            }
+            if cli_cid and cli_cid != disp_cid:
+                item["aliased_cid"] = cli_cid
+            out.append(item)
+    return out
+
+
 async def handle_ws(request: web.Request) -> web.StreamResponse:
     for w in list(_WS_CLIENTS):
         if w.closed:
@@ -20721,13 +20832,39 @@ async def handle_ws(request: web.Request) -> web.StreamResponse:
     await ws.prepare(request)
     _WS_CLIENTS.add(ws)
     try:
-        await ws.send_str(json.dumps({"type": "hello", "ts": time.time()}))
+        now_ts = time.time()
+        active_runs = _build_ws_active_runs_snapshot(now_ts)
+        await ws.send_str(json.dumps({
+            "type": "hello",
+            "ts": now_ts,
+            "active_runs": active_runs,
+        }, ensure_ascii=False, separators=(",", ":")))
+        for ar_item in active_runs:
+            await ws.send_str(json.dumps({
+                "type": "run_sync",
+                "ts": now_ts,
+                **ar_item,
+            }, ensure_ascii=False, separators=(",", ":")))
         async for msg in ws:
             if msg.type == WSMsgType.TEXT:
                 try:
                     data = json.loads(msg.data)
-                    if isinstance(data, dict) and data.get("type") == "ping":
-                        await ws.send_str(json.dumps({"type": "pong", "ts": time.time()}))
+                    if isinstance(data, dict):
+                        mtype = str(data.get("type") or "")
+                        if mtype == "ping":
+                            await ws.send_str(json.dumps({"type": "pong", "ts": time.time()}))
+                        elif mtype == "resync":
+                            rs_now = time.time()
+                            req_cid = str(data.get("conversation_id") or "").strip()
+                            snaps = _build_ws_active_runs_snapshot(rs_now)
+                            for ar_item in snaps:
+                                if req_cid and req_cid not in (ar_item.get("conversation_id"), ar_item.get("aliased_cid")):
+                                    continue
+                                await ws.send_str(json.dumps({
+                                    "type": "run_sync",
+                                    "ts": rs_now,
+                                    **ar_item,
+                                }, ensure_ascii=False, separators=(",", ":")))
                 except Exception:
                     pass
     finally:
@@ -21796,17 +21933,75 @@ def _slice_has_user_explicit(tf_str: str, offset: int) -> bool:
     return False
 
 
-async def _desktop_transcript_push_loop(_app: web.Application) -> None:
-    """Broadcast real-time update pings whenever any desktop transcript changes visibly."""
-    last_sigs: dict[str, tuple[int, int]] = {}
-    known_real_chats: set[str] = set()
-    known_swarm_workers: dict[str, int] = {}
+def _collect_tracked_cli_watch_state(
+    cfg: dict[str, Any] | None = None,
+) -> tuple[set[str], dict[str, str], dict[str, str], dict[str, str]]:
+    """Collect tracked CLI_BRAIN CIDs (O(tracked), avoiding full scandir of thousands of worker dirs).
 
-    def _seed_initial_sigs() -> None:
-        if not DESKTOP_BRAIN.is_dir():
+    Returns `(tracked_cli_cids, aliases_desk_to_cli, cli_to_desktop_parent, active_run_id_by_cid)`.
+    """
+    eff_cfg = cfg if isinstance(cfg, dict) else load_or_create_config()
+    raw_aliases = eff_cfg.get("desktop_to_cli_alias") or {}
+    aliases_desk_to_cli: dict[str, str] = {}
+    cli_to_desktop_parent: dict[str, str] = {}
+    tracked_cli_cids: set[str] = set()
+    active_run_id_by_cid: dict[str, str] = {}
+
+    for d_raw, c_raw in raw_aliases.items():
+        d_s = str(d_raw or "").strip()
+        c_s = str(c_raw or "").strip()
+        if d_s and c_s and _is_valid_cid(c_s):
+            aliases_desk_to_cli[d_s] = c_s
+            tracked_cli_cids.add(c_s)
+            if _is_valid_cid(d_s) and d_s != c_s:
+                cli_to_desktop_parent[c_s] = d_s
+
+    for mc in (eff_cfg.get("mobile_own_cids") or []):
+        m_s = str(mc or "").strip()
+        if m_s and _is_valid_cid(m_s):
+            tracked_cli_cids.add(m_s)
+
+    try:
+        for qc in get_qq_dm_cids():
+            q_s = str(qc or "").strip()
+            if q_s and _is_valid_cid(q_s):
+                tracked_cli_cids.add(q_s)
+    except Exception:
+        pass
+
+    with _ACTIVE_RUNS_LOCK:
+        for k, rec in _ACTIVE_RUNS.items():
+            if not isinstance(rec, dict) or not rec.get("running"):
+                continue
+            rid = str(rec.get("run_id") or "").strip()
+            cli_c = str(rec.get("cid") or "").strip()
+            disp_c = str(rec.get("display_cid") or cli_c or k or "").strip()
+            if cli_c and _is_valid_cid(cli_c):
+                tracked_cli_cids.add(cli_c)
+                if rid:
+                    active_run_id_by_cid[cli_c] = rid
+            if disp_c and _is_valid_cid(disp_c):
+                if rid:
+                    active_run_id_by_cid[disp_c] = rid
+            if cli_c and disp_c and cli_c != disp_c and _is_valid_cid(cli_c) and _is_valid_cid(disp_c):
+                cli_to_desktop_parent.setdefault(cli_c, disp_c)
+
+    return tracked_cli_cids, aliases_desk_to_cli, cli_to_desktop_parent, active_run_id_by_cid
+
+
+class _TranscriptWatchTracker:
+    """Stat-incremental watcher across DESKTOP_BRAIN, tracked CLI_BRAIN CIDs, and DEEPSEEK_BRAIN."""
+
+    def __init__(self) -> None:
+        self.last_sigs: dict[tuple[str, str], tuple[int, int]] = {}
+        self.known_real_chats: set[tuple[str, str]] = set()
+        self.known_swarm_workers: dict[tuple[str, str], int] = {}
+
+    def _seed_root_scandir(self, root: pathlib.Path, src_tag: str) -> None:
+        if not root.is_dir():
             return
         try:
-            with os.scandir(DESKTOP_BRAIN) as it:
+            with os.scandir(root) as it:
                 for e in it:
                     if not e.is_dir(follow_symlinks=False):
                         continue
@@ -21814,80 +22009,188 @@ async def _desktop_transcript_push_loop(_app: web.Application) -> None:
                     try:
                         st = os.stat(tf_str)
                         if st.st_size > 0:
-                            last_sigs[e.name] = (st.st_mtime_ns, st.st_size)
+                            self.last_sigs[(src_tag, e.name)] = (st.st_mtime_ns, st.st_size)
                     except OSError:
                         continue
         except Exception:
             pass
 
-    def _scan_changes(now_ts: float) -> list[tuple[int, str]]:
-        changed: list[tuple[int, str]] = []
-        if not DESKTOP_BRAIN.is_dir():
-            return changed
+    def seed(self) -> None:
+        self._seed_root_scandir(DESKTOP_BRAIN, "desktop")
+        self._seed_root_scandir(DEEPSEEK_BRAIN, "deepseek")
+        if CLI_BRAIN.is_dir():
+            tracked_cli_cids, _, _, _ = _collect_tracked_cli_watch_state()
+            for cid in tracked_cli_cids:
+                tf_str = os.path.join(str(CLI_BRAIN), cid, ".system_generated", "logs", "transcript.jsonl")
+                try:
+                    st = os.stat(tf_str)
+                    if st.st_size > 0:
+                        self.last_sigs[("mobile", cid)] = (st.st_mtime_ns, st.st_size)
+                except OSError:
+                    continue
+
+    def _check_transcript_entry(
+        self,
+        src_tag: str,
+        cid: str,
+        tf_str: str,
+        now_ts: float,
+        *,
+        skip_worker_filter: bool = False,
+    ) -> int | None:
         try:
-            with os.scandir(DESKTOP_BRAIN) as it:
-                for e in it:
-                    if not e.is_dir(follow_symlinks=False):
-                        continue
-                    tf_str = os.path.join(e.path, ".system_generated", "logs", "transcript.jsonl")
-                    try:
-                        st = os.stat(tf_str)
-                    except OSError:
-                        continue
-                    if st.st_size <= 0 or (now_ts - st.st_mtime > 300.0):
-                        continue
-                    sig = (st.st_mtime_ns, st.st_size)
-                    prev = last_sigs.get(e.name)
-                    if prev == sig:
-                        continue
-                    prev_size = prev[1] if prev is not None else 0
-                    last_sigs[e.name] = sig
-                    # Ignore internal swarm worker / subagent transcripts (incremental tail check avoids re-reading MBs)
-                    if e.name not in known_real_chats:
-                        sw_off = known_swarm_workers.get(e.name)
-                        if sw_off is not None and st.st_size >= sw_off:
-                            if not _slice_has_user_explicit(tf_str, sw_off):
-                                known_swarm_workers[e.name] = st.st_size
-                                continue
-                            known_swarm_workers.pop(e.name, None)
-                            known_real_chats.add(e.name)
-                        else:
-                            if _is_swarm_worker_file(pathlib.Path(tf_str)):
-                                known_swarm_workers[e.name] = st.st_size
-                                continue
-                            known_swarm_workers.pop(e.name, None)
-                            known_real_chats.add(e.name)
-                    if prev is not None and not _has_visible_transcript_delta(tf_str, prev_size, st.st_size):
-                        continue
-                    changed.append((st.st_mtime_ns, e.name))
-        except Exception:
-            pass
-        changed.sort(key=lambda item: item[0], reverse=True)
-        return changed
+            st = os.stat(tf_str)
+        except OSError:
+            return None
+        if st.st_size <= 0 or (now_ts - st.st_mtime > 300.0):
+            return None
+        key = (src_tag, cid)
+        sig = (st.st_mtime_ns, st.st_size)
+        prev = self.last_sigs.get(key)
+        if prev == sig:
+            return None
+        prev_size = prev[1] if prev is not None else 0
+        self.last_sigs[key] = sig
+        if not skip_worker_filter and key not in self.known_real_chats:
+            sw_off = self.known_swarm_workers.get(key)
+            if sw_off is not None and st.st_size >= sw_off:
+                if not _slice_has_user_explicit(tf_str, sw_off):
+                    self.known_swarm_workers[key] = st.st_size
+                    return None
+                self.known_swarm_workers.pop(key, None)
+                self.known_real_chats.add(key)
+            else:
+                if _is_swarm_worker_file(pathlib.Path(tf_str)):
+                    self.known_swarm_workers[key] = st.st_size
+                    return None
+                self.known_swarm_workers.pop(key, None)
+                self.known_real_chats.add(key)
+        if prev is not None and not _has_visible_transcript_delta(tf_str, prev_size, st.st_size):
+            return None
+        return st.st_mtime_ns
 
-    await asyncio.to_thread(_seed_initial_sigs)
+    def scan_changes(self, now_ts: float) -> list[dict[str, Any]]:
+        cfg = load_or_create_config()
+        tracked_cli_cids, aliases_desk_to_cli, cli_to_desktop_parent, active_run_id_by_cid = (
+            _collect_tracked_cli_watch_state(cfg)
+        )
+        raw_events: list[tuple[int, dict[str, Any]]] = []
+
+        # 1. Desktop IDE conversations (DESKTOP_BRAIN)
+        if DESKTOP_BRAIN.is_dir():
+            try:
+                with os.scandir(DESKTOP_BRAIN) as it:
+                    for e in it:
+                        if not e.is_dir(follow_symlinks=False):
+                            continue
+                        tf_str = os.path.join(e.path, ".system_generated", "logs", "transcript.jsonl")
+                        mt_ns = self._check_transcript_entry("desktop", e.name, tf_str, now_ts)
+                        if mt_ns is None:
+                            continue
+                        aliased_cid = aliases_desk_to_cli.get(e.name, "")
+                        ar_id = active_run_id_by_cid.get(e.name) or (aliased_cid and active_run_id_by_cid.get(aliased_cid)) or ""
+                        ev: dict[str, Any] = {
+                            "type": "desktop_update",
+                            "conversation_id": e.name,
+                            "source": "desktop",
+                            "ts": now_ts,
+                        }
+                        if aliased_cid:
+                            ev["aliased_cid"] = aliased_cid
+                        if ar_id:
+                            ev["active_run_id"] = ar_id
+                        raw_events.append((mt_ns, ev))
+            except Exception:
+                pass
+
+        # 2. Tracked Mobile / Swarm / Aliased CLI conversations (CLI_BRAIN)
+        if CLI_BRAIN.is_dir() and tracked_cli_cids:
+            cli_root_str = str(CLI_BRAIN)
+            for cid in tracked_cli_cids:
+                tf_str = os.path.join(cli_root_str, cid, ".system_generated", "logs", "transcript.jsonl")
+                is_known_live_or_aliased = (cid in active_run_id_by_cid) or (cid in cli_to_desktop_parent)
+                mt_ns = self._check_transcript_entry(
+                    "mobile",
+                    cid,
+                    tf_str,
+                    now_ts,
+                    skip_worker_filter=is_known_live_or_aliased,
+                )
+                if mt_ns is None:
+                    continue
+                parent_desk = cli_to_desktop_parent.get(cid, "")
+                canon_cid = parent_desk or cid
+                ar_id = active_run_id_by_cid.get(cid) or active_run_id_by_cid.get(canon_cid) or ""
+                ev = {
+                    "type": "desktop_update",
+                    "conversation_id": canon_cid,
+                    "source": "mobile",
+                    "ts": now_ts,
+                }
+                if parent_desk:
+                    ev["aliased_cid"] = cid
+                if ar_id:
+                    ev["active_run_id"] = ar_id
+                raw_events.append((mt_ns, ev))
+
+        # 3. Standalone & mixed DeepSeek conversations (DEEPSEEK_BRAIN)
+        if DEEPSEEK_BRAIN.is_dir():
+            try:
+                with os.scandir(DEEPSEEK_BRAIN) as it:
+                    for e in it:
+                        if not e.is_dir(follow_symlinks=False):
+                            continue
+                        tf_str = os.path.join(e.path, ".system_generated", "logs", "transcript.jsonl")
+                        mt_ns = self._check_transcript_entry("deepseek", e.name, tf_str, now_ts, skip_worker_filter=True)
+                        if mt_ns is None:
+                            continue
+                        parent_desk = cli_to_desktop_parent.get(e.name, "")
+                        canon_cid = parent_desk or e.name
+                        ar_id = active_run_id_by_cid.get(e.name) or active_run_id_by_cid.get(canon_cid) or ""
+                        ev = {
+                            "type": "desktop_update",
+                            "conversation_id": canon_cid,
+                            "source": "deepseek",
+                            "ts": now_ts,
+                        }
+                        if parent_desk:
+                            ev["aliased_cid"] = e.name
+                        if ar_id:
+                            ev["active_run_id"] = ar_id
+                        raw_events.append((mt_ns, ev))
+            except Exception:
+                pass
+
+        raw_events.sort(key=lambda item: item[0], reverse=True)
+        dedup_out: list[dict[str, Any]] = []
+        seen_canon: set[str] = set()
+        for _, ev in raw_events:
+            cc = str(ev.get("conversation_id") or "")
+            if not cc or cc in seen_canon:
+                continue
+            seen_canon.add(cc)
+            dedup_out.append(ev)
+            if len(dedup_out) >= 8:
+                break
+        return dedup_out
+
+
+async def _desktop_transcript_push_loop(_app: web.Application) -> None:
+    """Broadcast real-time `desktop_update` pings whenever any Desktop, tracked CLI/Swarm, or DeepSeek transcript changes visibly."""
+    tracker = _TranscriptWatchTracker()
+    await asyncio.to_thread(tracker.seed)
 
     while True:
         await asyncio.sleep(2.0)
-        if not _WS_CLIENTS or not DESKTOP_BRAIN.is_dir():
+        if not _WS_CLIENTS:
             continue
         try:
             now = time.time()
-            changed_cids = await asyncio.to_thread(_scan_changes, now)
-            if not changed_cids:
-                continue
-            cfg = load_or_create_config()
-            aliases = cfg.get("desktop_to_cli_alias") or {}
-            for _, c in changed_cids[:8]:
-                payload: dict[str, Any] = {
-                    "type": "desktop_update",
-                    "conversation_id": c,
-                    "ts": now,
-                }
-                aliased_cid = str(aliases.get(c) or "").strip()
-                if aliased_cid:
-                    payload["aliased_cid"] = aliased_cid
+            events = await asyncio.to_thread(tracker.scan_changes, now)
+            for payload in events:
                 _broadcast_ws(payload)
+        except asyncio.CancelledError:
+            raise
         except Exception:
             pass
 

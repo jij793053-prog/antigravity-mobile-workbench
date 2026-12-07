@@ -1,14 +1,14 @@
 {
-  "apk_name": "Antigravity-Mobile-Universal-v2.9.apk",
-  "version_code": 40,
-  "version_name": "1.9.11",
+  "apk_name": "Antigravity-Mobile-Universal-v2.10.apk",
+  "version_code": 41,
+  "version_name": "1.9.12",
   "size_bytes": 883767,
-  "sha256": "0573e25e9c8516e81da46e4781938dea69858c84d706e3d8ec577a3bc12f3b2b",
-  "built_at": "2026-12-04T14:03:52Z",
+  "sha256": "582d327cfa498777778911565959ce067d00f48f7a62d5d73bcc89ec848c40df",
+  "built_at": "2026-12-07T04:30:13Z",
   "changelog": [
-    "修复额度计量四大偏差：按模型档位精确区分 Hydrogen/Argon/Carbon/Neon 权重",
-    "Gemini 池与 Claude/3P 池严格分池核算并新增「含 3P 池」标记，不再跨池混加",
-    "修复多气泡轮次子代理额度与费用分摊偏差，单气泡仅核算自身消耗",
-    "修复跨 5h 重置边界导致新轮次额度倍率被压扁的异常"
+    "修复对话列表已有新回复但当前聊天界面停在「正在思考与规划...」的实时同步问题",
+    "修复 /swarm 蜂群协同运行期间中间回复未即时推送到聊天页与弱网/切后台 WS 断线丢事件问题",
+    "支持 WebSocket 重连自动对账（hello active_runs / run_sync）与流式看门狗兜底刷新",
+    "修复运行中实时思考折叠区与计时器时间戳解析异常，未变更轮询复用稳定 ETag/304 省流量"
   ]
 }
