@@ -1,0 +1,113 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="512" height="512" viewBox="0 0 512 512" fill="none">
+  <title>Antigravity 同步工作台</title>
+  <defs>
+    <!-- Deep obsidian squircle gradient (top-left slate lift -> midnight obsidian bottom-right) -->
+    <linearGradient id="bg-obsidian" x1="32" y1="20" x2="480" y2="492" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#171B25"/>
+      <stop offset="46%" stop-color="#0E1118"/>
+      <stop offset="100%" stop-color="#040508"/>
+    </linearGradient>
+
+    <!-- Subtle ambient radial depth behind the crystalline star -->
+    <radialGradient id="bg-ambient" cx="256" cy="256" r="182" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#283042" stop-opacity="0.36"/>
+      <stop offset="54%" stop-color="#181D29" stop-opacity="0.14"/>
+      <stop offset="100%" stop-color="#080A0F" stop-opacity="0"/>
+    </radialGradient>
+
+    <!-- Outer precision dark-glass bevel rim -->
+    <linearGradient id="bevel-outer" x1="18" y1="10" x2="494" y2="502" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#3A3F4B"/>
+      <stop offset="28%" stop-color="#262A35"/>
+      <stop offset="68%" stop-color="#14171F"/>
+      <stop offset="100%" stop-color="#0A0C11"/>
+    </linearGradient>
+
+    <!-- Inner recessed dark-glass ring -->
+    <linearGradient id="bevel-inner" x1="30" y1="22" x2="482" y2="490" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#292E3A" stop-opacity="0.88"/>
+      <stop offset="48%" stop-color="#1A1E27" stop-opacity="0.68"/>
+      <stop offset="100%" stop-color="#161820" stop-opacity="0.72"/>
+    </linearGradient>
+
+    <!-- Slender -45deg tilted elliptical orbital ring gradient -->
+    <linearGradient id="orbit-grad" x1="104" y1="408" x2="408" y2="104" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#484F5D" stop-opacity="0.36"/>
+      <stop offset="24%" stop-color="#5E6676" stop-opacity="0.52"/>
+      <stop offset="50%" stop-color="#3A404E" stop-opacity="0.26"/>
+      <stop offset="76%" stop-color="#606878" stop-opacity="0.54"/>
+      <stop offset="100%" stop-color="#454C5A" stop-opacity="0.34"/>
+    </linearGradient>
+
+    <!-- 8-Facet Crystalline Refraction Gradients (source-matched octant luminance) -->
+    <linearGradient id="f-n-ne" x1="256" y1="256" x2="412" y2="100" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#F7FAFE"/>
+      <stop offset="100%" stop-color="#FFFFFF"/>
+    </linearGradient>
+    <linearGradient id="f-e-ne" x1="256" y1="256" x2="412" y2="100" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#C5CFE0"/>
+      <stop offset="100%" stop-color="#CFD8E6"/>
+    </linearGradient>
+    <linearGradient id="f-e-se" x1="256" y1="256" x2="412" y2="412" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#F4F7FC"/>
+      <stop offset="100%" stop-color="#EFF3F9"/>
+    </linearGradient>
+    <linearGradient id="f-s-se" x1="256" y1="256" x2="412" y2="412" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#DFE6F1"/>
+      <stop offset="100%" stop-color="#D7E0EC"/>
+    </linearGradient>
+    <linearGradient id="f-s-sw" x1="256" y1="256" x2="100" y2="412" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#C6D0DF"/>
+      <stop offset="100%" stop-color="#CED7E6"/>
+    </linearGradient>
+    <linearGradient id="f-w-sw" x1="256" y1="256" x2="100" y2="412" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#F8FAFE"/>
+      <stop offset="100%" stop-color="#FFFFFF"/>
+    </linearGradient>
+    <linearGradient id="f-w-nw" x1="256" y1="256" x2="100" y2="100" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#D7E0EC"/>
+      <stop offset="100%" stop-color="#DCE4F0"/>
+    </linearGradient>
+    <linearGradient id="f-n-nw" x1="256" y1="256" x2="100" y2="100" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#F1F5FC"/>
+      <stop offset="100%" stop-color="#F8FAFE"/>
+    </linearGradient>
+  </defs>
+
+  <!-- 1. Deep Obsidian Squircle Container (transparent outer corners) -->
+  <rect x="0" y="0" width="512" height="512" rx="126" fill="url(#bg-obsidian)"/>
+  <rect x="0" y="0" width="512" height="512" rx="126" fill="url(#bg-ambient)"/>
+
+  <!-- Precision double-bevel dark-glass rims -->
+  <rect x="1.6" y="1.6" width="508.8" height="508.8" rx="124.4" stroke="url(#bevel-outer)" stroke-width="3.2"/>
+  <rect x="17" y="17" width="478" height="478" rx="110" stroke="url(#bevel-inner)" stroke-width="2.0"/>
+
+  <!-- 2. Slender Tilted -45deg Elliptical Orbital Ring (behind star) -->
+  <ellipse cx="256" cy="256" rx="200" ry="56" transform="rotate(-45 256 256)" stroke="url(#orbit-grad)" stroke-width="3.0"/>
+
+  <!-- 3. Diagonal 45deg 8-Facet Crystalline Concave Star -->
+  <!-- Seamless pearl undercoat eliminates any sub-pixel AA seam bleed -->
+  <path d="M 78 78 C 219.23 219.23 292.77 219.23 434 78 C 292.77 219.23 292.77 292.77 434 434 C 292.77 292.77 219.23 292.77 78 434 C 219.23 292.77 219.23 219.23 78 78 Z" fill="#E6ECF5"/>
+
+  <!-- 8 Individually Shaded Origami / Refraction Facets -->
+  <path d="M 256 256 L 256 183.92 C 309.69 183.92 363.39 148.61 434 78 Z" fill="url(#f-n-ne)"/>
+  <path d="M 256 256 L 328.08 256 C 328.08 202.31 363.39 148.61 434 78 Z" fill="url(#f-e-ne)"/>
+  <path d="M 256 256 L 328.08 256 C 328.08 309.69 363.39 363.39 434 434 Z" fill="url(#f-e-se)"/>
+  <path d="M 256 256 L 256 328.08 C 309.69 328.08 363.39 363.39 434 434 Z" fill="url(#f-s-se)"/>
+  <path d="M 256 256 L 256 328.08 C 202.31 328.08 148.61 363.39 78 434 Z" fill="url(#f-s-sw)"/>
+  <path d="M 256 256 L 183.92 256 C 183.92 309.69 148.61 363.39 78 434 Z" fill="url(#f-w-sw)"/>
+  <path d="M 256 256 L 183.92 256 C 183.92 202.31 148.61 148.61 78 78 Z" fill="url(#f-w-nw)"/>
+  <path d="M 256 256 L 256 183.92 C 202.31 183.92 148.61 148.61 78 78 Z" fill="url(#f-n-nw)"/>
+
+  <!-- Delicate cardinal refraction creases (N-S & W-E) -->
+  <path d="M 256 184 L 256 328 M 184 256 L 328 256" stroke="#B4C0D4" stroke-width="1.05" stroke-opacity="0.48"/>
+
+  <!-- Crisp luminous diagonal crystal ridges extending precisely to the 4 tips -->
+  <path d="M 78 78 L 434 434 M 434 78 L 78 434" stroke="#FFFFFF" stroke-width="2.0" stroke-linecap="round" stroke-opacity="0.94"/>
+
+  <!-- Clean white contour rim (round join prevents any miter overshoot beyond exact tips!) -->
+  <path d="M 78 78 C 219.23 219.23 292.77 219.23 434 78 C 292.77 219.23 292.77 292.77 434 434 C 292.77 292.77 219.23 292.77 78 434 C 219.23 292.77 219.23 219.23 78 78 Z" stroke="#FFFFFF" stroke-width="1.5" stroke-opacity="0.86" stroke-linejoin="round"/>
+
+  <!-- Pure-white central crystalline diamond core -->
+  <path d="M 256 243.5 L 268.5 256 L 256 268.5 L 243.5 256 Z" fill="#FFFFFF"/>
+</svg>

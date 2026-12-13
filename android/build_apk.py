@@ -30,7 +30,7 @@ MANIFEST_PATH = MAIN_DIR / "AndroidManifest.xml"
 WWW_SRC_DIR = PROJECT_DIR / "www"
 BUILD_DIR = ANDROID_DIR / "build"
 DIST_DIR = PROJECT_DIR / "dist"
-OUTPUT_APK = DIST_DIR / "Antigravity-Mobile-Universal-v2.11.apk"
+OUTPUT_APK = DIST_DIR / "Antigravity-Mobile-Universal-v2.19.apk"
 LATEST_META_PATH = DIST_DIR / "latest_apk_meta.json"
 
 KEYSTORE_PATH = Path(os.environ.get("AGY_KEYSTORE_PATH", str(ANDROID_DIR / "antigravity_mobile.jks")))
@@ -59,8 +59,8 @@ ZXING_JAR = detect_zxing_jar()
 
 MIN_SDK = "26"
 TARGET_SDK = "34"
-VERSION_CODE = "42"
-VERSION_NAME = "1.9.13"
+VERSION_CODE = "50"
+VERSION_NAME = "1.9.21"
 
 
 def _version_tuple(name: str) -> tuple[int, ...]:
@@ -394,6 +394,9 @@ def generate_icons() -> None:
         "mipmap-xxhdpi": (144, 324),
         "mipmap-xxxhdpi": (192, 432),
     }
+    if _all_launcher_icons_present(densities) and os.environ.get("AGY_REGENERATE_LEGACY_ICONS", "").strip() != "1":
+        print("[build] Preserving existing vector/raster launcher icons in res/drawable & res/mipmap-*.")
+        return
     try:
         from PIL import Image, ImageDraw
     except ImportError:

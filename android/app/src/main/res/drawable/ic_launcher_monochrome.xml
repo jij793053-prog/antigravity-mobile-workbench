@@ -1,0 +1,29 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+
+    <!-- Android 13+ Material You Monochrome Tilted Orbital Ring -->
+    <path
+        android:pathData="M71.395,36.605 C74.085,39.295 68.477,49.264 58.871,58.871 C49.264,68.477 39.295,74.085 36.605,71.395 C33.915,68.705 39.523,58.736 49.129,49.129 C58.736,39.523 68.705,33.915 71.395,36.605 Z"
+        android:strokeColor="#FFFFFF"
+        android:strokeAlpha="0.68"
+        android:strokeWidth="0.64" />
+
+    <!-- Android 13+ Material You Monochrome Diagonal 45deg Concave Star Silhouette -->
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M32.106,32.106 C49.477,49.477 58.523,49.477 75.894,32.106 C58.523,49.477 58.523,58.523 75.894,75.894 C58.523,58.523 49.477,58.523 32.106,75.894 C49.477,58.523 49.477,49.477 32.106,32.106 Z"
+        android:strokeColor="#FFFFFF"
+        android:strokeWidth="0.32"
+        android:strokeLineJoin="round" />
+
+    <!-- Crisp diagonal needle-tip reinforcement -->
+    <path
+        android:pathData="M32.106,32.106 L75.894,75.894 M75.894,32.106 L32.106,75.894"
+        android:strokeColor="#FFFFFF"
+        android:strokeWidth="0.369"
+        android:strokeLineCap="round" />
+</vector>

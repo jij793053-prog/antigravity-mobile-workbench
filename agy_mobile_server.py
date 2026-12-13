@@ -25,6 +25,7 @@ from datetime import datetime, timezone
 import gzip
 import hashlib
 import html as html_lib
+import http.cookiejar
 import io
 import ipaddress
 import json
@@ -54,11 +55,19 @@ from typing import Any
 from aiohttp import WSMsgType, web
 
 APP_NAME = "Antigravity Link Server"
-APP_VERSION = "1.9.13"
-APK_FILENAME = "Antigravity-Mobile-Universal-v2.11.apk"
-_DEFAULT_APK_VERSION_CODE = 42
+APP_VERSION = "1.9.21"
+APK_FILENAME = "Antigravity-Mobile-Universal-v2.19.apk"
+_DEFAULT_APK_VERSION_CODE = 50
 DEFAULT_GITHUB_REPO = "jij793053-prog/antigravity-mobile-workbench"
 _APK_FALLBACK_FILENAMES: tuple[str, ...] = (
+    "Antigravity-Mobile-Universal-v2.18.apk",
+    "Antigravity-Mobile-Universal-v2.17.apk",
+    "Antigravity-Mobile-Universal-v2.16.apk",
+    "Antigravity-Mobile-Universal-v2.15.apk",
+    "Antigravity-Mobile-Universal-v2.14.apk",
+    "Antigravity-Mobile-Universal-v2.13.apk",
+    "Antigravity-Mobile-Universal-v2.12.apk",
+    "Antigravity-Mobile-Universal-v2.11.apk",
     "Antigravity-Mobile-Universal-v2.10.apk",
     "Antigravity-Mobile-Universal-v2.9.apk",
     "Antigravity-Mobile-Universal-v2.8.apk",
@@ -147,6 +156,14 @@ CLI_ANN = HOME_DIR / ".gemini" / "antigravity-cli" / "annotations"
 DSH_HOME = HOME_DIR / ".dsh"
 _ENV_DS_DATA_DIR = str(os.environ.get("AGY_DEEPSEEK_DATA_DIR") or "").strip()
 DEEPSEEK_BRAIN = pathlib.Path(_ENV_DS_DATA_DIR).expanduser() if _ENV_DS_DATA_DIR else (CLI_BRAIN.parent / "deepseek_brain")
+_ENV_GWEB_DATA_DIR = str(os.environ.get("AGY_GEMINI_WEB_BRAIN_DIR") or "").strip()
+_DEFAULT_GWEB_BRAIN = WORKSPACE_ROOT / "cache" / "agy-mobile-gemini-web-brain"
+GEMINI_WEB_BRAIN = (
+    pathlib.Path(_ENV_GWEB_DATA_DIR).expanduser()
+    if _ENV_GWEB_DATA_DIR
+    else _DEFAULT_GWEB_BRAIN
+)
+_DEFAULT_GEMINI_MCP_STATE_DIR = (WORKSPACE_ROOT / "cache" / "agy-mobile-mcp").as_posix()
 
 PORT = int(os.environ.get("AGY_MOBILE_PORT", "18795"))
 HOST = os.environ.get("AGY_MOBILE_HOST", "0.0.0.0")
@@ -967,6 +984,9 @@ _CONV_QUEUES: dict[str, list[dict[str, Any]]] = {}
 _CONV_QUEUE_MAX = 20
 _DRAINING_CIDS: set[str] = set()
 _STARTING_CIDS: dict[str, dict[str, Any]] = {}
+_STARTING_CANCEL_CIDS: dict[str, dict[str, Any]] = {}
+_RUN_CANCELED_PROMPT_MAX_CHARS = 12000
+_REVERT_TIME_SKEW_MAX_SEC = 120.0
 _RECENT_STARTED_QIDS: collections.OrderedDict[str, dict[str, Any]] = collections.OrderedDict()
 _RECENT_STARTED_QIDS_MAX = 128
 _RECENT_CLIENT_MSG_IDS: collections.OrderedDict[str, dict[str, Any]] = collections.OrderedDict()
@@ -1608,6 +1628,12 @@ def _load_config_unlocked() -> dict[str, Any]:
     if not isinstance(cfg.get("conv_reverts"), dict):
         cfg["conv_reverts"] = {}
         changed = True
+    if not isinstance(cfg.get("conv_models"), dict):
+        cfg["conv_models"] = {}
+        changed = True
+    if not isinstance(cfg.get("custom_titles"), dict):
+        cfg["custom_titles"] = {}
+        changed = True
     if str(cfg.get("permission_mode") or "").strip().lower() not in _VALID_PERMISSION_MODES:
         cfg["permission_mode"] = "auto"
         changed = True
@@ -1792,6 +1818,297 @@ def set_desktop_bridge_watermark(cli_cid: str, iso_time: str) -> None:
                 wm.pop(k, None)
 
     _update_config(_mut)
+
+
+_CONV_MODELS_MAX = 1000
+
+
+def _normalize_conv_model_selection(
+    model: str,
+    orchestrator_planner: str = "",
+    orchestrator_executor: str = "",
+) -> tuple[str, str, str]:
+    """Normalize a conversation's `(model, orchestrator_planner, orchestrator_executor)` tuple.
+
+    Exact Orchestrator presets normalize planner/executor to `("", "")` so standard ACP routing
+    and pill labels stay canonical; custom role pairings retain explicit validated IDs.
+    """
+    mid = str(model or "").strip()
+    if not mid or not _is_valid_model_id(mid):
+        return "", "", ""
+    if _is_gemini_web_model(mid):
+        gw_spec = _parse_gemini_web_model(mid)
+        return (str(gw_spec["id"]), "", "") if gw_spec else ("", "", "")
+    if not _is_orchestrator_model(mid):
+        return mid, "", ""
+    raw_p = str(orchestrator_planner or "").strip()
+    raw_e = str(orchestrator_executor or "").strip()
+    p = raw_p if (raw_p and _is_valid_orchestrator_role_model(raw_p, "planner")) else ""
+    e = raw_e if (raw_e and _is_valid_orchestrator_role_model(raw_e, "executor")) else ""
+    if not p and not e:
+        return mid, "", ""
+    def_p = _ORCHESTRATOR_PRESET_DEFAULT_PLANNER.get(mid, _ORCHESTRATOR_DEFAULT_PLANNER)
+    def_e = _ORCHESTRATOR_DEFAULT_EXECUTOR
+    eff_p = p or def_p
+    eff_e = e or def_e
+    if eff_p.lower() == def_p.lower() and eff_e.lower() == def_e.lower():
+        return mid, "", ""
+    return mid, eff_p, eff_e
+
+
+def _latest_conv_transcript_mtime(cids: list[str] | tuple[str, ...]) -> float:
+    latest = 0.0
+    seen_c: set[str] = set()
+    for raw_c in cids:
+        c = str(raw_c or "").strip()
+        if not c or c in seen_c or not _is_valid_cid(c):
+            continue
+        seen_c.add(c)
+        for root in (DESKTOP_BRAIN, CLI_BRAIN, DEEPSEEK_BRAIN, GEMINI_WEB_BRAIN):
+            tf = root / c / ".system_generated" / "logs" / "transcript.jsonl"
+            try:
+                st = tf.stat()
+                if st.st_mtime > latest:
+                    latest = float(st.st_mtime)
+            except OSError:
+                continue
+    return latest
+
+
+def _extract_model_family_prefix(model_id: str) -> str:
+    low = str(model_id or "").strip().lower()
+    if not low:
+        return ""
+    for fam in (*_ORCHESTRATOR_PLANNER_FAMILIES, *_ORCHESTRATOR_EXECUTOR_FAMILIES):
+        if low == fam or low.startswith(f"{fam}-"):
+            return fam
+    return low
+
+
+def _orch_role_family_matches(transcript_model: str, role_model_id: str) -> bool:
+    tm = str(transcript_model or "").strip().lower()
+    rm = str(role_model_id or "").strip().lower()
+    if not tm or not rm:
+        return False
+    if tm == rm:
+        return True
+    tf = _extract_model_family_prefix(tm)
+    rf = _extract_model_family_prefix(rm)
+    return bool(tf and rf and tf == rf)
+
+
+def _normalize_transcript_role_model(model_id: str, role: str) -> str:
+    """Normalize runtime sub-step variants (e.g. `gemini-4-hydrogen-tiered-high`) to canonical role IDs."""
+    raw = str(model_id or "").strip()
+    if not raw:
+        return ""
+    low = raw.lower()
+    norm = low.replace("-tiered-", "-")
+    if _is_valid_orchestrator_role_model(norm, role):
+        return norm
+    if _is_valid_orchestrator_role_model(raw, role):
+        return raw
+    return ""
+
+
+def _infer_orchestrator_from_turn_models(turn_models: list[str] | None) -> tuple[str, str, str]:
+    """Infer Orchestrator pairing when a single user turn executes both a Planner and an Executor model."""
+    if not turn_models or len(turn_models) < 2:
+        return "", "", ""
+    last_planner = ""
+    last_executor = ""
+    for raw_m in turn_models:
+        m = str(raw_m or "").strip()
+        if not m:
+            continue
+        if _is_orchestrator_model(m):
+            return _normalize_conv_model_selection(m)
+        fam = _extract_model_family_prefix(m)
+        if fam in _ORCHESTRATOR_PLANNER_FAMILIES:
+            cand_p = _normalize_transcript_role_model(m, "planner")
+            if cand_p:
+                last_planner = cand_p
+        elif fam in _ORCHESTRATOR_EXECUTOR_FAMILIES:
+            cand_e = _normalize_transcript_role_model(m, "executor")
+            if cand_e:
+                last_executor = cand_e
+    if last_planner and last_executor:
+        base_m = _resolve_orchestrator_base_model("gemini-pro-orchestrator-neon", last_planner)
+        return _normalize_conv_model_selection(base_m, last_planner, last_executor)
+    return "", "", ""
+
+
+def set_conv_model_selection(
+    cid: str,
+    model: str,
+    orchestrator_planner: str = "",
+    orchestrator_executor: str = "",
+    *,
+    aliased_cid: str = "",
+    updated_at: float | None = None,
+    transcript_mtime: float = 0.0,
+) -> None:
+    raw_cid = str(cid or "").strip()
+    raw_alias = str(aliased_cid or "").strip()
+    if not raw_cid or raw_cid == "__new__" or raw_cid.startswith("pending-") or not _is_valid_cid(raw_cid):
+        return
+    norm_m, norm_p, norm_e = _normalize_conv_model_selection(model, orchestrator_planner, orchestrator_executor)
+    if not norm_m:
+        return
+    ts_now = float(updated_at) if (updated_at is not None and float(updated_at) > 0.0) else time.time()
+    tm_val = max(0.0, float(transcript_mtime or 0.0))
+
+    def _mut(cfg: dict[str, Any]) -> None:
+        aliases = cfg.get("desktop_to_cli_alias")
+        canon = raw_cid
+        if isinstance(aliases, dict):
+            for desk_k, mapped_cli in aliases.items():
+                if str(mapped_cli or "").strip() == raw_cid and str(desk_k or "").strip():
+                    canon = str(desk_k).strip()
+                    break
+        cm = cfg.get("conv_models")
+        if not isinstance(cm, dict):
+            cm = {}
+            cfg["conv_models"] = cm
+        prev = cm.get(canon)
+        prev_tm = float(prev.get("transcript_mtime") or 0.0) if isinstance(prev, dict) else 0.0
+        eff_tm = max(tm_val, prev_tm) if (tm_val > 0.0 and prev_tm > 0.0 and tm_val < prev_tm) else tm_val
+        cm[canon] = {
+            "model": norm_m,
+            "orchestrator_planner": norm_p,
+            "orchestrator_executor": norm_e,
+            "updated_at": round(ts_now, 3),
+            "transcript_mtime": round(eff_tm, 3),
+        }
+        for extra_k in (raw_cid, raw_alias):
+            if extra_k and extra_k != canon:
+                cm.pop(extra_k, None)
+        if len(cm) > _CONV_MODELS_MAX:
+            ranked_keys = sorted(
+                cm.keys(),
+                key=lambda k: float((cm.get(k) or {}).get("updated_at") or 0.0) if isinstance(cm.get(k), dict) else 0.0,
+            )
+            for drop_k in ranked_keys[: max(0, len(cm) - _CONV_MODELS_MAX)]:
+                cm.pop(drop_k, None)
+
+    _update_config(_mut)
+
+
+def get_conv_model_selection(
+    cid: str,
+    *,
+    aliased_cid: str = "",
+    parent_cid: str = "",
+    cfg: dict[str, Any] | None = None,
+) -> dict[str, Any] | None:
+    raw_cid = str(cid or "").strip()
+    if not raw_cid or raw_cid == "__new__":
+        return None
+    eff_cfg = cfg if isinstance(cfg, dict) else load_or_create_config()
+    cm = eff_cfg.get("conv_models")
+    if not isinstance(cm, dict) or not cm:
+        return None
+    aliases = eff_cfg.get("desktop_to_cli_alias") if isinstance(eff_cfg.get("desktop_to_cli_alias"), dict) else {}
+    cands: list[str] = []
+    for k in (parent_cid, raw_cid, aliased_cid):
+        ks = str(k or "").strip()
+        if ks and ks not in cands:
+            cands.append(ks)
+    if raw_cid in aliases:
+        mapped = str(aliases.get(raw_cid) or "").strip()
+        if mapped and mapped not in cands:
+            cands.append(mapped)
+    else:
+        for desk_k, mapped_cli in aliases.items():
+            if str(mapped_cli or "").strip() == raw_cid:
+                dk = str(desk_k or "").strip()
+                if dk and dk not in cands:
+                    cands.append(dk)
+                break
+    best: dict[str, Any] | None = None
+    best_ts = -1.0
+    for k in cands:
+        ent = cm.get(k)
+        if not isinstance(ent, dict):
+            continue
+        norm_m, norm_p, norm_e = _normalize_conv_model_selection(
+            str(ent.get("model") or ""),
+            str(ent.get("orchestrator_planner") or ""),
+            str(ent.get("orchestrator_executor") or ""),
+        )
+        if not norm_m:
+            continue
+        u_ts = float(ent.get("updated_at") or 0.0)
+        if u_ts >= best_ts:
+            best_ts = u_ts
+            best = {
+                "model": norm_m,
+                "orchestrator_planner": norm_p,
+                "orchestrator_executor": norm_e,
+                "updated_at": u_ts,
+                "transcript_mtime": float(ent.get("transcript_mtime") or 0.0),
+            }
+    return best
+
+
+def _resolve_conv_effective_model(
+    cid: str,
+    transcript_model: str,
+    *,
+    active_run: dict[str, Any] | None = None,
+    transcript_mtime: float = 0.0,
+    aliased_cid: str = "",
+    parent_cid: str = "",
+    cfg: dict[str, Any] | None = None,
+    last_turn_models: list[str] | None = None,
+) -> tuple[str, str, str]:
+    """Resolve canonical `(model, orchestrator_planner, orchestrator_executor)` for a conversation.
+
+    Priority:
+      1. Live active run's model & Orchestrator pairing.
+      2. Persisted per-conversation selection (`conv_models`), respecting newer external Desktop switches.
+      3. Single-turn Orchestrator inference from transcript (Planner + Executor in the same final turn).
+      4. Transcript's last recorded model.
+    """
+    if isinstance(active_run, dict) and active_run.get("running") and active_run.get("model"):
+        ar_m, ar_p, ar_e = _normalize_conv_model_selection(
+            str(active_run.get("model") or ""),
+            str(active_run.get("orchestratorPlanner") or active_run.get("orchestrator_planner") or ""),
+            str(active_run.get("orchestratorExecutor") or active_run.get("orchestrator_executor") or ""),
+        )
+        if ar_m:
+            return ar_m, ar_p, ar_e
+
+    tm_str = str(transcript_model or "").strip()
+    saved = get_conv_model_selection(cid, aliased_cid=aliased_cid, parent_cid=parent_cid, cfg=cfg)
+    if saved is not None:
+        saved_m = saved["model"]
+        saved_p = saved["orchestrator_planner"]
+        saved_e = saved["orchestrator_executor"]
+        saved_ts = max(float(saved.get("updated_at") or 0.0), float(saved.get("transcript_mtime") or 0.0))
+        is_current = (transcript_mtime <= 0.0) or (transcript_mtime <= saved_ts + 20.0)
+        if is_current:
+            return saved_m, saved_p, saved_e
+        if _is_orchestrator_model(saved_m):
+            eff_p = saved_p or _ORCHESTRATOR_PRESET_DEFAULT_PLANNER.get(saved_m, _ORCHESTRATOR_DEFAULT_PLANNER)
+            eff_e = saved_e or _ORCHESTRATOR_DEFAULT_EXECUTOR
+            if (
+                not tm_str
+                or _is_orchestrator_model(tm_str)
+                or _orch_role_family_matches(tm_str, eff_p)
+                or _orch_role_family_matches(tm_str, eff_e)
+            ):
+                return saved_m, saved_p, saved_e
+        elif not tm_str or tm_str == saved_m:
+            return saved_m, "", ""
+
+    inf_m, inf_p, inf_e = _infer_orchestrator_from_turn_models(last_turn_models)
+    if inf_m:
+        return inf_m, inf_p, inf_e
+
+    if tm_str:
+        return _normalize_conv_model_selection(tm_str)
+    return "", "", ""
 
 
 def _msg_text_sha16(text: str) -> str:
@@ -2719,27 +3036,62 @@ def _revert_conversation_sync(
     msg_time: str = "",
     text_sha16: str = "",
     user_index: int | None = None,
+    allow_unpersisted: bool = False,
+    prompt_text: str = "",
 ) -> dict[str, Any]:
     if not _is_valid_cid(cid):
         return {"ok": False, "error": "invalid cid", "status": 400}
-    if _find_active_run(cid) is not None:
+    if _find_active_run(cid) is not None or _is_cid_starting(cid):
         return {"ok": False, "error": "对话正在运行中，请先停止后再撤回", "status": 409}
 
     canon, aliased_cli = _resolve_queue_canonical_cid(cid)
     canon = canon or cid
     detail = load_conversation_detail(cid, _keep_internal_src=True)
     msgs = detail.get("messages") or []
+
+    def _make_unpersisted_response() -> dict[str, Any]:
+        clean_detail = load_conversation_detail(cid)
+        return {
+            "ok": True,
+            "unpersisted": True,
+            "conversation_id": cid,
+            "canonical_cid": canon,
+            "reverted_count": 0,
+            "removed_count": 0,
+            "removed_turns": 0,
+            "restored_prompt": str(prompt_text or ""),
+            "restored_attachments": [],
+            "missing_attachments_count": 0,
+            "cli_truncated": False,
+            "deepseek_truncated": False,
+            "desktop_masked": 0,
+            "remaining_messages": len(msgs),
+            "conversation": clean_detail,
+        }
+
     if not msgs:
+        if allow_unpersisted:
+            return _make_unpersisted_response()
         return {"ok": False, "error": "会话没有可撤回的消息", "status": 404}
 
+    user_positions = [i for i, m in enumerate(msgs) if m.get("role") == "user"]
+    # CRITICAL GUARD: If user_index is strictly past the last persisted user turn on disk,
+    # NEVER fall back to matching an earlier turn (e.g. duplicate text like "继续").
+    is_beyond_persisted_users = isinstance(user_index, int) and user_index >= 0 and user_index >= len(user_positions)
+
     target_idx: int | None = None
-    if isinstance(msg_index, int) and 0 <= msg_index < len(msgs) and msgs[msg_index].get("role") == "user":
+    if (
+        not is_beyond_persisted_users
+        and isinstance(msg_index, int)
+        and 0 <= msg_index < len(msgs)
+        and msgs[msg_index].get("role") == "user"
+    ):
         cand = msgs[msg_index]
         cand_sha = _msg_text_sha16(str(cand.get("text") or ""))
         if (not text_sha16 or cand_sha == text_sha16) and (not msg_time or str(cand.get("time") or "") == msg_time):
             target_idx = msg_index
 
-    if target_idx is None and text_sha16:
+    if target_idx is None and text_sha16 and not is_beyond_persisted_users:
         user_matches = [
             i for i, m in enumerate(msgs)
             if m.get("role") == "user" and _msg_text_sha16(str(m.get("text") or "")) == text_sha16
@@ -2748,18 +3100,28 @@ def _revert_conversation_sync(
             exact = [i for i in user_matches if str(msgs[i].get("time") or "") == msg_time]
             if exact:
                 user_matches = exact
+            elif msg_index is None or (isinstance(msg_index, int) and msg_index >= len(msgs)):
+                req_ts = _parse_iso_ts(msg_time)
+                if req_ts > 0.0:
+                    skew_ok: list[int] = []
+                    for i in user_matches:
+                        cand_ts = _parse_iso_ts(msgs[i].get("time"))
+                        if cand_ts > 0.0 and abs(cand_ts - req_ts) <= _REVERT_TIME_SKEW_MAX_SEC:
+                            skew_ok.append(i)
+                    user_matches = skew_ok
         if user_matches:
             if isinstance(msg_index, int):
                 target_idx = min(user_matches, key=lambda idx: abs(idx - msg_index))
             else:
                 target_idx = user_matches[-1]
 
-    if target_idx is None and isinstance(user_index, int) and user_index >= 0:
-        user_positions = [i for i, m in enumerate(msgs) if m.get("role") == "user"]
+    if target_idx is None and isinstance(user_index, int) and user_index >= 0 and not is_beyond_persisted_users:
         if user_index < len(user_positions):
             target_idx = user_positions[user_index]
 
     if target_idx is None:
+        if allow_unpersisted:
+            return _make_unpersisted_response()
         return {"ok": False, "error": "未找到目标用户消息，可能已被撤回或刷新", "status": 404}
 
     target_msg = msgs[target_idx]
@@ -2804,6 +3166,8 @@ def _revert_conversation_sync(
     prior_cli = [m for m in msgs[:target_idx] if str(m.get("_src") or "") == "cli"]
     ds_tail = [m for m in tail_msgs if str(m.get("_src") or "") == "deepseek"]
     prior_ds = [m for m in msgs[:target_idx] if str(m.get("_src") or "") == "deepseek"]
+    gw_tail = [m for m in tail_msgs if str(m.get("_src") or "") == "gemini_web"]
+    prior_gw = [m for m in msgs[:target_idx] if str(m.get("_src") or "") == "gemini_web"]
     prior_desk = [m for m in msgs[:target_idx] if str(m.get("_src") or "") == "desktop"]
 
     cli_cid_to_cut = ""
@@ -2838,6 +3202,20 @@ def _revert_conversation_sync(
             cut_user_msg=cut_user_ds,
             cut_after_iso=str(target_msg.get("time") or ""),
             truncate_all=cut_all_ds,
+        )
+
+    gw_truncated = False
+    gw_cid_to_cut = canon if (GEMINI_WEB_BRAIN / canon / ".system_generated" / "logs" / "transcript.jsonl").is_file() else (
+        cid if (GEMINI_WEB_BRAIN / cid / ".system_generated" / "logs" / "transcript.jsonl").is_file() else ""
+    )
+    if gw_cid_to_cut and (gw_tail or str(target_msg.get("_src") or "") == "gemini_web"):
+        cut_all_gw = len(prior_gw) == 0
+        cut_user_gw = next((m for m in gw_tail if m.get("role") == "user"), None)
+        gw_truncated, _ = _truncate_gemini_web_transcript_from(
+            gw_cid_to_cut,
+            cut_user_msg=cut_user_gw,
+            cut_after_iso=str(target_msg.get("time") or ""),
+            truncate_all=cut_all_gw,
         )
 
     def _mut(cfg: dict[str, Any]) -> None:
@@ -2897,8 +3275,9 @@ def _revert_conversation_sync(
         "restored_prompt": restored_prompt,
         "restored_attachments": restored_atts,
         "missing_attachments_count": missing_attachments_count,
-        "cli_truncated": bool(cli_truncated or ds_truncated),
+        "cli_truncated": bool(cli_truncated or ds_truncated or gw_truncated),
         "deepseek_truncated": bool(ds_truncated),
+        "gemini_web_truncated": bool(gw_truncated),
         "desktop_masked": len(desk_sigs),
         "conversation": after_detail,
     }
@@ -2921,6 +3300,8 @@ def _classify_run_error(err_text: str) -> str:
     low = str(err_text or "").lower()
     if not low:
         return "unknown"
+    if any(k in low for k in ("系统凭据", "共享凭据", "登录账号", "保持同一主账号", "已阻止自动降级")):
+        return "auth"
     if any(k in low for k in ("quota", "exhausted", "resource_exhausted", "insufficient", "limit exceeded", "额度", "配额", "积分")):
         return "quota"
     if any(k in low for k in ("rate limit", "too many requests", "429", "rpm", "tpm", "频率限制")):
@@ -2968,7 +3349,12 @@ def _is_valid_cid(cid: str) -> bool:
 
 
 def _is_valid_model_id(model: str) -> bool:
-    return bool(model and (model in _KNOWN_MODEL_IDS or _MODEL_ID_RE.match(model)))
+    s = str(model or "").strip()
+    if not s:
+        return False
+    if s.lower().startswith("gemini-web:"):
+        return _parse_gemini_web_model(s) is not None
+    return bool(s in _KNOWN_MODEL_IDS or _MODEL_ID_RE.match(s))
 
 
 def _has_unsafe_raw_path(raw: str, *, allow_absolute: bool = False) -> bool:
@@ -2999,7 +3385,7 @@ def _has_unsafe_raw_path(raw: str, *, allow_absolute: bool = False) -> bool:
 
 def _get_allowed_file_roots() -> tuple[pathlib.Path, ...]:
     global _ALLOWED_ROOTS_CACHE
-    raw_key = (WORKSPACE_ROOT, UPLOAD_DIR, DESKTOP_BRAIN, CLI_BRAIN, DEEPSEEK_BRAIN)
+    raw_key = (WORKSPACE_ROOT, UPLOAD_DIR, DESKTOP_BRAIN, CLI_BRAIN, DEEPSEEK_BRAIN, GEMINI_WEB_BRAIN)
     now_m = time.monotonic()
     with _ALLOWED_ROOTS_CACHE_LOCK:
         cached = _ALLOWED_ROOTS_CACHE
@@ -3010,6 +3396,8 @@ def _get_allowed_file_roots() -> tuple[pathlib.Path, ...]:
     candidates: list[pathlib.Path] = [WORKSPACE_ROOT, UPLOAD_DIR, DESKTOP_BRAIN, CLI_BRAIN]
     if DEEPSEEK_BRAIN is not None and DEEPSEEK_BRAIN.is_dir():
         candidates.append(DEEPSEEK_BRAIN)
+    if GEMINI_WEB_BRAIN is not None and GEMINI_WEB_BRAIN.is_dir():
+        candidates.append(GEMINI_WEB_BRAIN)
     for r in candidates:
         try:
             rp = r.resolve()
@@ -4318,8 +4706,12 @@ _OFFLOAD_CACHE: dict[str, Any] = {
     "refreshing_url": "",
 }
 _OFFLOAD_TARGET_URL_RE = re.compile(r"^https://gemini\.google\.com/(u/[0-9]+/)?app\Z")
+_OFFLOAD_CONV_URL_RE = re.compile(
+    r"^https://gemini\.google\.com/(?:u/[0-9]+/)?app/([A-Za-z0-9_-]{6,128})(?:[/?#].*)?\Z"
+)
 _OFFLOAD_MODEL_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9 ._+():-]{0,63}\Z")
 _OFFLOAD_TASK_ID_RE = re.compile(r"^[A-Za-z0-9_-]{4,64}\Z")
+_OFFLOAD_OUTPUT_PREVIEW_MAX_BYTES = 64 * 1024
 _OFFLOAD_VALID_MODES: frozenset[str] = frozenset({"task", "chat"})
 _OFFLOAD_CANONICAL_MODELS: tuple[str, ...] = (
     "4 Neon",
@@ -4862,6 +5254,81 @@ def _resolve_offload_daemon_info() -> dict[str, Any]:
 def _detect_offload_installed() -> bool:
     """Return True if local Offload daemon (`agent-app-offload/offload_daemon.py` or plugin_host.json target) exists."""
     return bool(_resolve_offload_daemon_info().get("installed"))
+
+
+def _resolve_offload_data_paths() -> tuple[pathlib.Path | None, pathlib.Path | None]:
+    """Locate local read-only offload SQLite ledger (`offload_ledger.db`) and `archives/` directory."""
+    env_db = str(os.environ.get("OFFLOAD_DB_PATH") or "").strip()
+    env_arch = str(os.environ.get("OFFLOAD_ARCHIVES_DIR") or "").strip()
+
+    base_dir: pathlib.Path | None = None
+    info = _resolve_offload_daemon_info()
+    daemon_dir_s = str(info.get("daemon_dir") or "").strip()
+    if daemon_dir_s:
+        cand_d = pathlib.Path(daemon_dir_s)
+        if cand_d.is_dir():
+            base_dir = cand_d
+
+    if base_dir is None:
+        host_cfg = _read_offload_plugin_host_config()
+        candidates: list[pathlib.Path] = []
+        env_dir = str(os.environ.get("GEMINI_OFFLOAD_DIR") or "").strip()
+        if env_dir:
+            candidates.append(pathlib.Path(env_dir).expanduser())
+        host_dir_raw = host_cfg.get("daemonDir") or host_cfg.get("serverDir")
+        if isinstance(host_dir_raw, str) and host_dir_raw.strip():
+            candidates.append(pathlib.Path(host_dir_raw.strip()).expanduser())
+        candidates.append(PROJECT_DIR.parent / "agent-app-offload")
+        if WORKSPACE_ROOT:
+            candidates.append(WORKSPACE_ROOT / "projects" / "agent-app-offload")
+        for cand in candidates:
+            try:
+                rc = cand.resolve()
+            except OSError:
+                rc = cand
+            if (rc / "offload_ledger.db").is_file() or (rc / "archives").is_dir():
+                base_dir = rc
+                break
+
+    db_cand: pathlib.Path | None = None
+    if env_db:
+        db_cand = pathlib.Path(env_db).expanduser()
+    elif base_dir is not None:
+        db_cand = base_dir / "offload_ledger.db"
+
+    arch_cand: pathlib.Path | None = None
+    if env_arch:
+        arch_cand = pathlib.Path(env_arch).expanduser()
+    elif base_dir is not None:
+        arch_cand = base_dir / "archives"
+
+    db_path: pathlib.Path | None = None
+    if db_cand is not None:
+        try:
+            rdb = db_cand.resolve()
+            if rdb.is_file():
+                db_path = rdb
+        except OSError:
+            pass
+
+    archives_dir: pathlib.Path | None = None
+    if arch_cand is not None:
+        try:
+            rarch = arch_cand.resolve()
+            if rarch.is_dir():
+                archives_dir = rarch
+        except OSError:
+            pass
+
+    return db_path, archives_dir
+
+
+def _get_offload_db_path() -> pathlib.Path | None:
+    return _resolve_offload_data_paths()[0]
+
+
+def _get_offload_archives_dir() -> pathlib.Path | None:
+    return _resolve_offload_data_paths()[1]
 
 
 def _start_offload_daemon_sync(wait_timeout_sec: float = 8.0) -> tuple[int, dict[str, Any]]:
@@ -6076,6 +6543,9 @@ def _locate_transcript(cid: str) -> tuple[pathlib.Path | None, str]:
     ds_t = DEEPSEEK_BRAIN / cid / ".system_generated" / "logs" / "transcript.jsonl"
     if ds_t.is_file():
         return ds_t, "mobile"
+    gw_t = GEMINI_WEB_BRAIN / cid / ".system_generated" / "logs" / "transcript.jsonl"
+    if gw_t.is_file():
+        return gw_t, "mobile"
     return None, "mobile"
 
 
@@ -7621,6 +8091,7 @@ def _extract_conv_meta(cid: str, tf: pathlib.Path, source: str, mtime: float, mt
     has_explicit_user = False
     first_u = ""
     planner_tail: collections.deque[str] = collections.deque(maxlen=32)
+    last_turn_planner_lines: collections.deque[str] = collections.deque(maxlen=48)
     last_content_planner_ln = ""
     last_model_planner_ln = ""
     non_ephemeral_tail: collections.deque[str] = collections.deque(maxlen=16)
@@ -7657,10 +8128,13 @@ def _extract_conv_meta(cid: str, tf: pathlib.Path, source: str, mtime: float, mt
                         s = ln.strip()
                         if not s or not s.startswith("{"):
                             continue
+                        if '"USER_EXPLICIT"' in s and '"USER_INPUT"' in s:
+                            last_turn_planner_lines.clear()
                         if '"PLANNER_RESPONSE"' in s:
                             planner_tail.append(s)
                             if '"model"' in s:
                                 last_model_planner_ln = s
+                                last_turn_planner_lines.append(s)
                             if '"content"' in s and '"content":""' not in s and '"content": ""' not in s:
                                 last_content_planner_ln = s
                         if '"EPHEMERAL_MESSAGE"' not in s and '"CHECKPOINT"' not in s:
@@ -7687,6 +8161,7 @@ def _extract_conv_meta(cid: str, tf: pathlib.Path, source: str, mtime: float, mt
         has_explicit_user = False
         first_u = ""
         planner_tail.clear()
+        last_turn_planner_lines.clear()
         last_content_planner_ln = ""
         last_model_planner_ln = ""
         non_ephemeral_tail.clear()
@@ -7698,18 +8173,21 @@ def _extract_conv_meta(cid: str, tf: pathlib.Path, source: str, mtime: float, mt
                     if not s or not s.startswith("{"):
                         continue
                     step_count += 1
-                    if not has_explicit_user and '"USER_EXPLICIT"' in s and '"USER_INPUT"' in s:
+                    if '"USER_EXPLICIT"' in s and '"USER_INPUT"' in s:
                         try:
                             o_u = json.loads(s)
                             if isinstance(o_u, dict) and o_u.get("type") == "USER_INPUT" and o_u.get("source") == "USER_EXPLICIT":
-                                has_explicit_user = True
-                                first_u = _clean_user_text(str(o_u.get("content") or ""))
+                                last_turn_planner_lines.clear()
+                                if not has_explicit_user:
+                                    has_explicit_user = True
+                                    first_u = _clean_user_text(str(o_u.get("content") or ""))
                         except Exception:
                             pass
                     if '"PLANNER_RESPONSE"' in s:
                         planner_tail.append(s)
                         if '"model"' in s:
                             last_model_planner_ln = s
+                            last_turn_planner_lines.append(s)
                         if '"content"' in s and '"content":""' not in s and '"content": ""' not in s:
                             last_content_planner_ln = s
                     if '"EPHEMERAL_MESSAGE"' not in s and '"CHECKPOINT"' not in s:
@@ -7796,6 +8274,19 @@ def _extract_conv_meta(cid: str, tf: pathlib.Path, source: str, mtime: float, mt
         elif tt != "PLANNER_RESPONSE" or st_u != "DONE" or bool(tcs_tail):
             tail_looks_running = True
 
+    last_turn_models_meta: list[str] = []
+    seen_ltm_meta: set[str] = set()
+    for lt_s in last_turn_planner_lines:
+        try:
+            o_lt = json.loads(lt_s)
+        except Exception:
+            continue
+        if isinstance(o_lt, dict) and str(o_lt.get("type") or "") == "PLANNER_RESPONSE" and o_lt.get("model"):
+            m_lt = str(o_lt["model"]).strip()
+            if m_lt and m_lt not in seen_ltm_meta:
+                seen_ltm_meta.add(m_lt)
+                last_turn_models_meta.append(m_lt)
+
     meta: dict[str, Any] = {
         "id": cid,
         "shortId": cid[:8],
@@ -7807,6 +8298,7 @@ def _extract_conv_meta(cid: str, tf: pathlib.Path, source: str, mtime: float, mt
         "stepCount": step_count,
         "_tailRunning": tail_looks_running,
         "_tailWaiting": tail_looks_waiting,
+        "_lastTurnModels": last_turn_models_meta,
     }
     _put_conv_meta_cache(cache_key, (mtime_ns, size, pbtxt_sig, dict(meta)))
     return meta
@@ -7923,6 +8415,7 @@ def list_all_conversations(
     aliased_cli_set = {str(v).strip() for v in aliases.values() if str(v).strip()}
     pinned_set = {str(x).strip() for x in (cfg.get("pinned_cids") or []) if str(x).strip()}
     archived_set = {str(x).strip() for x in (cfg.get("archived_cids") or []) if str(x).strip()}
+    custom_titles = cfg.get("custom_titles") if isinstance(cfg.get("custom_titles"), dict) else {}
     active_pinned_set = pinned_set - archived_set
     mobile_own = get_mobile_own_cids()
     qq_dm_cids = get_qq_dm_cids()
@@ -7934,6 +8427,7 @@ def list_all_conversations(
     now_ts = time.time()
     desk_trunc = False
     ds_trunc = False
+    gw_trunc = False
     ext_trunc = False
 
     # 1. Scan Desktop Antigravity conversations (100% aligned with PC IDE left sidebar)
@@ -8050,6 +8544,57 @@ def list_all_conversations(
                     own_mobile_items.append(ds_it)
                     seen.add(ds_cid)
 
+        # Also include standalone & mixed Gemini Web conversations stored under GEMINI_WEB_BRAIN
+        if GEMINI_WEB_BRAIN.is_dir():
+            item_by_id = {it["id"]: it for it in desktop_items}
+            for it in own_mobile_items:
+                item_by_id[it["id"]] = it
+            gw_scanned, gw_trunc = _scan_source_conversations(
+                GEMINI_WEB_BRAIN,
+                "mobile",
+                limit,
+                active_ids,
+                set(),
+                scan_cap=scan_cap,
+                collect_limit=0,
+                return_truncated=True,
+            )
+            gw_seen_ids = {str(x.get("id") or "") for x in gw_scanned}
+            for p_cid in active_pinned_set:
+                if p_cid and p_cid not in gw_seen_ids and _is_valid_cid(p_cid):
+                    p_gw = _load_single_conv_meta(p_cid, GEMINI_WEB_BRAIN, "mobile", active_ids, now_ts)
+                    if p_gw is not None:
+                        gw_scanned.append(p_gw)
+                        gw_seen_ids.add(p_cid)
+            for gw_it in gw_scanned:
+                gw_cid = str(gw_it.get("id") or "")
+                if not gw_cid:
+                    continue
+                gw_meta = _load_gemini_web_meta(gw_cid)
+                if gw_meta.get("title"):
+                    gw_it["title"] = str(gw_meta["title"])[:64]
+                if gw_meta.get("model") and _is_gemini_web_model(str(gw_meta.get("model") or "")):
+                    gw_it["model"] = str(gw_meta["model"])
+                if gw_cid in item_by_id:
+                    existing = item_by_id[gw_cid]
+                    existing["hasMobile"] = True
+                    existing["stepCount"] = int(existing.get("stepCount") or 0) + int(gw_it.get("stepCount") or 0)
+                    if float(gw_it.get("updatedAt") or 0) > float(existing.get("updatedAt") or 0):
+                        existing["updatedAt"] = gw_it["updatedAt"]
+                        if gw_it.get("preview"):
+                            existing["preview"] = gw_it["preview"]
+                        if gw_it.get("model"):
+                            existing["model"] = gw_it["model"]
+                    if gw_it.get("status") == "running" or gw_cid in active_ids:
+                        existing["status"] = "running"
+                elif gw_cid not in seen and gw_cid not in aliased_cli_set:
+                    gw_it["provider"] = "gemini_web"
+                    gw_it["remote_conv_url"] = str(gw_meta.get("remote_conv_url") or "")
+                    gw_it["last_offload_task_id"] = str(gw_meta.get("last_offload_task_id") or "")
+                    gw_it["mcp_enabled"] = bool(gw_meta.get("mcp_enabled", False))
+                    own_mobile_items.append(gw_it)
+                    seen.add(gw_cid)
+
     # 3. Optional External CLI / QQ Bot group standalone sessions (ONLY when explicitly enabled)
     external_items: list[dict[str, Any]] = []
     if include_external_cli and source_filter in ("all", "external"):
@@ -8078,13 +8623,13 @@ def list_all_conversations(
         scan_truncated = desk_trunc
     elif source_filter == "mobile":
         result = [d for d in desktop_items if d.get("hasMobile")] + own_mobile_items
-        scan_truncated = desk_trunc or ds_trunc
+        scan_truncated = desk_trunc or ds_trunc or gw_trunc
     elif source_filter == "external":
         result = list(external_items)
         scan_truncated = ext_trunc
     else:
         result = desktop_items + own_mobile_items + (external_items if include_external_cli else [])
-        scan_truncated = desk_trunc or ds_trunc or (ext_trunc if include_external_cli else False)
+        scan_truncated = desk_trunc or ds_trunc or gw_trunc or (ext_trunc if include_external_cli else False)
 
     result.sort(key=lambda x: float(x.get("updatedAt") or 0), reverse=True)
 
@@ -8101,17 +8646,36 @@ def list_all_conversations(
                 if disp_cid in existing_ids or run_cid in existing_ids or cid in existing_ids or run_cid in aliased_cli_set:
                     continue
                 existing_ids.add(disp_cid)
+                run_model_str = str(run.get("model") or "gemini-4-neon-medium")
+                run_provider = str(
+                    run.get("provider")
+                    or ("gemini_web" if _is_gemini_web_model(run_model_str) else ("deepseek" if _is_deepseek_model(run_model_str) else "antigravity"))
+                )
                 result.insert(0, {
                     "id": disp_cid,
                     "shortId": disp_cid[:8],
                     "title": str(run.get("prompt") or "新对话")[:42],
                     "source": "mobile",
+                    "provider": run_provider,
                     "status": "running",
-                    "model": str(run.get("model") or "gemini-4-neon-medium"),
-                    "preview": "正在思考与执行...",
+                    "model": run_model_str,
+                    "orchestratorPlanner": str(run.get("orchestrator_planner") or ""),
+                    "orchestratorExecutor": str(run.get("orchestrator_executor") or ""),
+                    "preview": str(run.get("stage_label") or "正在思考与执行..."),
                     "updatedAt": float(run.get("started_at") or time.time()),
                     "stepCount": 1,
                 })
+
+    active_runs_by_cid: dict[str, dict[str, Any]] = {}
+    with _ACTIVE_RUNS_LOCK:
+        for ak, av in _ACTIVE_RUNS.items():
+            if av and av.get("running"):
+                active_runs_by_cid[ak] = {
+                    "running": True,
+                    "model": str(av.get("model") or ""),
+                    "orchestrator_planner": str(av.get("orchestrator_planner") or ""),
+                    "orchestrator_executor": str(av.get("orchestrator_executor") or ""),
+                }
 
     waiting_cids = _get_waiting_interaction_cids()
     for r in result:
@@ -8123,6 +8687,24 @@ def list_all_conversations(
         is_pin = (not is_arch) and (rcid in pinned_set or (bool(ralias) and ralias in pinned_set))
         r["pinned"] = bool(is_pin)
         r["archived"] = bool(is_arch)
+        ct_val = str(custom_titles.get(rcid) or (ralias and custom_titles.get(ralias)) or "").strip()
+        if ct_val:
+            r["title"] = ct_val[:64]
+        row_turn_models = r.pop("_lastTurnModels", None)
+        row_ar = active_runs_by_cid.get(rcid) or (ralias and active_runs_by_cid.get(ralias)) or None
+        eff_row_m, eff_row_p, eff_row_e = _resolve_conv_effective_model(
+            rcid,
+            str(r.get("model") or ""),
+            active_run=row_ar,
+            transcript_mtime=float(r.get("updatedAt") or 0.0),
+            aliased_cid=ralias,
+            cfg=cfg,
+            last_turn_models=row_turn_models if isinstance(row_turn_models, list) else None,
+        )
+        if eff_row_m:
+            r["model"] = eff_row_m
+        r["orchestratorPlanner"] = eff_row_p
+        r["orchestratorExecutor"] = eff_row_e
 
     result.sort(
         key=lambda x: (
@@ -8197,7 +8779,7 @@ def _is_excluded_deliverable_path(p: pathlib.Path, raw_hint: str = "") -> bool:
     name_low = p.name.lower()
     if not name_low:
         return True
-    if name_low.endswith(".metadata.json"):
+    if name_low.endswith(".metadata.json") or name_low in ("gemini_web_meta.json", "deepseek_meta.json"):
         return True
     if ".resolved" in name_low:
         return True
@@ -8367,10 +8949,16 @@ def _parse_single_transcript_cached(
                 steps = hydrated_steps
 
     preview_roots = _get_preview_allowed_roots()
-    own_src = "desktop" if source == "desktop" else ("deepseek" if source == "deepseek" else "cli")
+    own_src = (
+        "desktop"
+        if source == "desktop"
+        else ("deepseek" if source == "deepseek" else ("gemini_web" if source == "gemini_web" else "cli"))
+    )
     own_messages: list[dict[str, Any]] = []
     deliverable_cands: list[str] = []
     last_model = ""
+    last_turn_step_models: list[str] = []
+    seen_turn_step_models: set[str] = set()
     first_user_title = ""
     pending_tools: list[dict[str, Any]] = []
     pending_deliverable_cands: list[str] = []
@@ -8463,6 +9051,8 @@ def _parse_single_transcript_cached(
         if st_t in ("EPHEMERAL_MESSAGE", "CHECKPOINT"):
             continue
         if st_t == "USER_INPUT" and s.get("source") == "USER_EXPLICIT":
+            last_turn_step_models.clear()
+            seen_turn_step_models.clear()
             msg_time = step_time or last_step_time
             if pending_tools or pending_deliverable_cands or pending_thinking_steps:
                 end_t = pending_tool_time or last_step_time or msg_time
@@ -8517,6 +9107,10 @@ def _parse_single_transcript_cached(
                 pending_start_time = msg_time
             if s.get("model"):
                 last_model = str(s["model"])
+                _sm_clean = last_model.strip()
+                if _sm_clean and _sm_clean not in seen_turn_step_models:
+                    seen_turn_step_models.add(_sm_clean)
+                    last_turn_step_models.append(_sm_clean)
             _s_in = max(0, _safe_int(s.get("input_tokens"), 0))
             _s_ca = max(0, _safe_int(s.get("cache_read_tokens"), 0))
             _s_out = max(0, _safe_int(s.get("output_tokens"), 0))
@@ -8806,6 +9400,7 @@ def _parse_single_transcript_cached(
         "own_messages": own_messages,
         "deliverable_cands": dedup_rev,
         "last_model": last_model,
+        "last_turn_step_models": list(last_turn_step_models),
     }
     # Never poison the cache with an empty parse of a non-empty file (e.g. concurrent write/truncate)
     if read_ok and (steps or st_tf.st_size == 0):
@@ -8827,19 +9422,29 @@ def load_conversation_detail(
 ) -> dict[str, Any]:
     tf, source = _locate_transcript(cid)
     ds_tf = DEEPSEEK_BRAIN / cid / ".system_generated" / "logs" / "transcript.jsonl" if _is_valid_cid(cid) else None
+    gw_tf = GEMINI_WEB_BRAIN / cid / ".system_generated" / "logs" / "transcript.jsonl" if _is_valid_cid(cid) else None
     is_standalone_deepseek = bool(tf is not None and ds_tf is not None and tf == ds_tf)
-    parse_src = "deepseek" if is_standalone_deepseek else source
+    is_standalone_gemini_web = bool(tf is not None and gw_tf is not None and tf == gw_tf)
+    gw_meta = _load_gemini_web_meta(cid) if _is_valid_cid(cid) else {}
+    if tf is None and gw_meta and str(gw_meta.get("provider") or "") == "gemini_web":
+        is_standalone_gemini_web = True
+    parse_src = "deepseek" if is_standalone_deepseek else ("gemini_web" if is_standalone_gemini_web else source)
     parsed = _parse_single_transcript_cached(cid, tf, parse_src, raise_on_read_error=_raise_on_read_error)
     title = str(parsed.get("pbtxt_title") or "")
+    cfg_ct = load_or_create_config().get("custom_titles")
+    if isinstance(cfg_ct, dict) and str(cfg_ct.get(cid) or "").strip():
+        title = str(cfg_ct.get(cid) or "").strip()[:64]
     if not title and is_standalone_deepseek:
         ds_meta = _load_deepseek_meta(cid)
         if ds_meta.get("title"):
             title = str(ds_meta["title"])[:64]
+    if not title and is_standalone_gemini_web and gw_meta.get("title"):
+        title = str(gw_meta["title"])[:64]
 
     parent_desk = ""
     parent_msgs: list[dict[str, Any]] = []
     # If this mobile CLI session branched off a Desktop conversation, load pure Desktop-only history
-    if _include_parent and source == "mobile" and not is_standalone_deepseek:
+    if _include_parent and source == "mobile" and not is_standalone_deepseek and not is_standalone_gemini_web:
         parent_desk = get_desktop_parent_for_cli(cid)
         if parent_desk and parent_desk != cid:
             parent_detail = load_conversation_detail(
@@ -8863,6 +9468,7 @@ def load_conversation_detail(
 
     # If opening a Desktop conversation that also has mobile CLI continuation turns, merge them chronologically
     child_msgs: list[dict[str, Any]] = []
+    child_turn_step_models: list[str] = []
     aliased_cli = get_desktop_cli_alias(cid) if (_include_cli_alias and (source == "desktop" or tf is None)) else ""
     if aliased_cli and aliased_cli != cid:
         child_detail = load_conversation_detail(
@@ -8876,6 +9482,9 @@ def load_conversation_detail(
         c_msgs = child_detail.get("messages") or []
         if c_msgs:
             child_msgs = list(c_msgs)
+        c_tsm = child_detail.get("_lastTurnStepModels")
+        if isinstance(c_tsm, list):
+            child_turn_step_models = [str(x).strip() for x in c_tsm if str(x).strip()]
 
     # If an Antigravity Desktop/CLI conversation also has DeepSeek turns under DEEPSEEK_BRAIN, merge chronologically
     ds_overlay_msgs: list[dict[str, Any]] = []
@@ -8884,6 +9493,14 @@ def load_conversation_detail(
         ds_overlay_msgs = list(ds_parsed.get("own_messages") or [])
         if not title and ds_parsed.get("first_user_title"):
             title = str(ds_parsed["first_user_title"])
+
+    # If a Desktop/CLI/DeepSeek conversation also has Gemini Web turns under GEMINI_WEB_BRAIN, merge chronologically
+    gw_overlay_msgs: list[dict[str, Any]] = []
+    if (_include_parent or _include_cli_alias) and not is_standalone_gemini_web and gw_tf is not None and gw_tf.is_file():
+        gw_parsed = _parse_single_transcript_cached(cid, gw_tf, "gemini_web", raise_on_read_error=False)
+        gw_overlay_msgs = list(gw_parsed.get("own_messages") or [])
+        if not title and gw_parsed.get("first_user_title"):
+            title = str(gw_parsed["first_user_title"])
 
     streams_to_merge: list[list[dict[str, Any]]] = []
     if parent_msgs:
@@ -8894,6 +9511,8 @@ def load_conversation_detail(
         streams_to_merge.append(child_msgs)
     if ds_overlay_msgs:
         streams_to_merge.append(ds_overlay_msgs)
+    if gw_overlay_msgs:
+        streams_to_merge.append(gw_overlay_msgs)
     if len(streams_to_merge) > 1:
         messages = _merge_messages_chronologically(*streams_to_merge)
     elif len(streams_to_merge) == 1:
@@ -8911,10 +9530,36 @@ def load_conversation_detail(
         messages = _enrich_messages_with_calibrated_turn_usage(messages, [parent_desk, cid, aliased_cli])
 
     last_model = ""
+    last_turn_models: list[str] = []
+    seen_last_turn_models: set[str] = set()
     for m in reversed(messages):
         if m.get("model"):
-            last_model = str(m["model"])
+            m_str = str(m["model"]).strip()
+            if not last_model and m_str:
+                last_model = m_str
+            if m_str and m_str not in seen_last_turn_models:
+                seen_last_turn_models.add(m_str)
+                last_turn_models.append(m_str)
+        if m.get("role") == "user":
             break
+    if not last_model:
+        for m in reversed(messages):
+            if m.get("model"):
+                last_model = str(m["model"]).strip()
+                break
+    last_turn_models.reverse()
+    own_step_models = [str(x).strip() for x in (parsed.get("last_turn_step_models") or []) if str(x).strip()]
+    # Prefer raw step-level models from the stream that produced the final turn (preserves Planner + Executor steps collapsed into 1 message)
+    last_msg_src = str(messages[-1].get("_src") or "") if messages else ""
+    step_models_for_last_turn: list[str] = []
+    if child_turn_step_models and (last_msg_src == "cli" or not own_step_models):
+        step_models_for_last_turn = child_turn_step_models
+    elif own_step_models and last_msg_src != "deepseek":
+        step_models_for_last_turn = own_step_models
+    for sm in step_models_for_last_turn:
+        if sm and sm not in seen_last_turn_models:
+            seen_last_turn_models.add(sm)
+            last_turn_models.append(sm)
 
     live_pending_ix = get_pending_interactions_for_cid(cid, aliased_cli)
     active_run_snap = None
@@ -8958,6 +9603,14 @@ def load_conversation_detail(
                 "pendingInteractions": live_pending_ix,
                 "userAlreadyInMessages": False,
             }
+            if ar.get("provider"):
+                active_run_snap["provider"] = str(ar.get("provider") or "")
+            if ar.get("stage"):
+                active_run_snap["stage"] = str(ar.get("stage") or "")
+            if ar.get("stage_label"):
+                active_run_snap["stageLabel"] = str(ar.get("stage_label") or "")
+            if ar.get("offload_task_id"):
+                active_run_snap["offloadTaskId"] = str(ar.get("offload_task_id") or "")
 
     out_slice = messages[-2000:] if _apply_revert_filter else messages
     if active_run_snap is not None and active_run_meta is not None:
@@ -9040,7 +9693,7 @@ def load_conversation_detail(
             if cs and _is_valid_cid(cs) and cs not in cid_pool:
                 cid_pool.append(cs)
         for cs in cid_pool:
-            for broot in (DESKTOP_BRAIN, CLI_BRAIN, DEEPSEEK_BRAIN):
+            for broot in (DESKTOP_BRAIN, CLI_BRAIN, DEEPSEEK_BRAIN, GEMINI_WEB_BRAIN):
                 if broot is None:
                     continue
                 bd = broot / cs
@@ -9151,12 +9804,34 @@ def load_conversation_detail(
                     if len(deliverables) >= 32:
                         break
 
+    latest_tf_mtime = _latest_conv_transcript_mtime([cid, aliased_cli, parent_desk]) if (_include_parent or _include_cli_alias) else 0.0
+    eff_conv_model, eff_conv_orch_p, eff_conv_orch_e = _resolve_conv_effective_model(
+        cid,
+        last_model,
+        active_run=active_run_snap,
+        transcript_mtime=latest_tf_mtime,
+        aliased_cid=aliased_cli,
+        parent_cid=parent_desk,
+        last_turn_models=last_turn_models,
+    )
+    if not eff_conv_model and is_standalone_gemini_web and gw_meta.get("model"):
+        eff_conv_model = str(gw_meta.get("model") or "").strip()
+    if not eff_conv_model:
+        eff_conv_model = str(load_or_create_config().get("default_model") or "gemini-4-neon-medium").strip()
+
+    detail_provider = (
+        "gemini_web"
+        if (is_standalone_gemini_web or _is_gemini_web_model(eff_conv_model))
+        else ("deepseek" if (is_standalone_deepseek or _is_deepseek_model(eff_conv_model)) else "antigravity")
+    )
     detail_out: dict[str, Any] = {
         "id": cid,
         "title": title or f"对话 {cid[:8]}",
         "source": source,
-        "provider": "deepseek" if (is_standalone_deepseek or _is_deepseek_model(last_model)) else "antigravity",
-        "model": last_model or load_or_create_config().get("default_model", "gemini-4-neon-medium"),
+        "provider": detail_provider,
+        "model": eff_conv_model,
+        "orchestratorPlanner": eff_conv_orch_p,
+        "orchestratorExecutor": eff_conv_orch_e,
         "status": "running" if active_run_snap else "idle",
         "messages": out_msgs,
         "deliverables": deliverables,
@@ -9165,10 +9840,16 @@ def load_conversation_detail(
         "activeRun": active_run_snap,
         "pendingInteractions": live_pending_ix,
     }
+    if gw_meta:
+        detail_out["remote_conv_url"] = str(gw_meta.get("remote_conv_url") or "")
+        detail_out["last_offload_task_id"] = str(gw_meta.get("last_offload_task_id") or "")
+        detail_out["mcp_enabled"] = bool(gw_meta.get("mcp_enabled", False))
     if _include_parent or _include_cli_alias:
         detail_out["queue"] = get_conv_queue_snapshot(cid)
         detail_out["context_window"] = compute_conversation_context_window(cid, allow_stale_live=True)
         detail_out["swarm_summary"] = load_conversation_swarm_summary(cid)
+    else:
+        detail_out["_lastTurnStepModels"] = list(parsed.get("last_turn_step_models") or [])
     return detail_out
 
 
@@ -9437,6 +10118,376 @@ def _find_active_run(cid: str) -> dict[str, Any] | None:
             if rec and rec.get("running"):
                 return rec
     return None
+
+
+def _cap_cancel_prompt(raw: Any) -> str:
+    txt = str(raw or "")
+    if len(txt) > _RUN_CANCELED_PROMPT_MAX_CHARS:
+        return txt[:_RUN_CANCELED_PROMPT_MAX_CHARS]
+    return txt
+
+
+def _normalize_cid_list(cids: Any) -> list[str]:
+    if isinstance(cids, str):
+        items = [cids]
+    elif isinstance(cids, (list, tuple, set)):
+        items = list(cids)
+    else:
+        items = []
+    out: list[str] = []
+    for raw in items:
+        s = str(raw or "").strip()
+        if s and s != "__new__" and s not in out:
+            out.append(s)
+    return out
+
+
+def _expand_cid_candidates_list(cids: Any) -> list[str]:
+    base = _normalize_cid_list(cids)
+    out: list[str] = []
+    for item in base:
+        _, _, al_cands = _get_cid_alias_candidates(item)
+        for k in (item, *al_cands):
+            ks = str(k or "").strip()
+            if ks and ks != "__new__" and ks not in out:
+                out.append(ks)
+    return out
+
+
+def _is_starting_entry_fresh(st_rec: Any, now_ts: float, max_age_sec: float = 60.0) -> bool:
+    if not isinstance(st_rec, dict):
+        return bool(st_rec)
+    st_at = st_rec.get("started_at")
+    if st_at is None:
+        return True
+    try:
+        return (now_ts - float(st_at)) < max_age_sec
+    except Exception:
+        return True
+
+
+def _is_cid_starting(cid: str, *, max_age_sec: float = 60.0) -> bool:
+    if not cid or cid == "__new__":
+        return False
+    _, _, cands = _get_cid_alias_candidates(cid)
+    now_ts = time.time()
+    with _ACTIVE_RUNS_LOCK:
+        for k in cands:
+            st_rec = _STARTING_CIDS.get(k)
+            if st_rec is not None and _is_starting_entry_fresh(st_rec, now_ts, max_age_sec=max_age_sec):
+                return True
+    return False
+
+
+def _is_starting_canceled_unlocked(cids: Any) -> bool:
+    keys = _normalize_cid_list(cids)
+    if not keys:
+        return False
+    now_ts = time.time()
+    for k in keys:
+        entry = _STARTING_CANCEL_CIDS.get(k)
+        if isinstance(entry, dict):
+            if (now_ts - float(entry.get("ts") or 0.0)) < 120.0:
+                return True
+            _STARTING_CANCEL_CIDS.pop(k, None)
+        elif entry:
+            return True
+        st_rec = _STARTING_CIDS.get(k)
+        if isinstance(st_rec, dict) and st_rec.get("canceled"):
+            return True
+    return False
+
+
+def _is_starting_canceled(cids: Any) -> bool:
+    keys = _normalize_cid_list(cids)
+    if not keys:
+        return False
+    with _ACTIVE_RUNS_LOCK:
+        return _is_starting_canceled_unlocked(keys)
+
+
+def _get_starting_cancel_reason(cids: Any) -> str:
+    keys = _normalize_cid_list(cids)
+    if not keys:
+        return "user"
+    with _ACTIVE_RUNS_LOCK:
+        for k in keys:
+            entry = _STARTING_CANCEL_CIDS.get(k)
+            if isinstance(entry, dict) and entry.get("reason"):
+                return str(entry["reason"])
+            st_rec = _STARTING_CIDS.get(k)
+            if isinstance(st_rec, dict) and st_rec.get("cancel_reason"):
+                return str(st_rec["cancel_reason"])
+    return "user"
+
+
+def _mark_starting_cancel(cids: Any, reason: str = "user") -> list[Any]:
+    """Mark one or more starting CIDs as canceled and return any tracked startup procs to abort."""
+    keys = _normalize_cid_list(cids)
+    if not keys:
+        return []
+    now_ts = time.time()
+    eff_reason = str(reason or "user")
+    procs_to_kill: list[Any] = []
+    with _ACTIVE_RUNS_LOCK:
+        for k in keys:
+            _STARTING_CANCEL_CIDS[k] = {"reason": eff_reason, "ts": now_ts}
+            st_rec = _STARTING_CIDS.get(k)
+            if isinstance(st_rec, dict):
+                st_rec["canceled"] = True
+                st_rec["cancel_reason"] = eff_reason
+                for p in list(st_rec.get("_procs") or []):
+                    if p is not None and p not in procs_to_kill:
+                        procs_to_kill.append(p)
+    return procs_to_kill
+
+
+def _clear_starting_cancel(cids: Any) -> None:
+    keys = _normalize_cid_list(cids)
+    if not keys:
+        return
+    with _ACTIVE_RUNS_LOCK:
+        for k in keys:
+            _STARTING_CANCEL_CIDS.pop(k, None)
+
+
+def _register_starting_proc(cids: Any, proc: Any) -> None:
+    keys = _normalize_cid_list(cids)
+    if not keys or proc is None:
+        return
+    with _ACTIVE_RUNS_LOCK:
+        for k in keys:
+            st_rec = _STARTING_CIDS.get(k)
+            if isinstance(st_rec, dict):
+                procs = st_rec.setdefault("_procs", [])
+                if proc not in procs:
+                    procs.append(proc)
+
+
+def _unregister_starting_proc(cids: Any, proc: Any) -> None:
+    keys = _normalize_cid_list(cids)
+    if not keys or proc is None:
+        return
+    with _ACTIVE_RUNS_LOCK:
+        for k in keys:
+            st_rec = _STARTING_CIDS.get(k)
+            if isinstance(st_rec, dict):
+                procs = st_rec.get("_procs")
+                if isinstance(procs, list) and proc in procs:
+                    try:
+                        procs.remove(proc)
+                    except ValueError:
+                        pass
+
+
+def _ensure_starting_entry_if_absent(
+    cids: Any,
+    primary_cid: str = "",
+    prompt_text: str = "",
+) -> tuple[str, float, bool]:
+    """Ensure a runner invoked directly has a `_STARTING_CIDS` entry while respecting live cancel flags.
+
+    Returns (owned_key, owned_started_at, already_canceled).
+    """
+    keys = _normalize_cid_list(cids)
+    if not keys:
+        return "", 0.0, False
+    now_ts = time.time()
+    p_key = str(primary_cid or "").strip()
+    if not p_key or p_key == "__new__":
+        p_key = keys[0]
+    with _ACTIVE_RUNS_LOCK:
+        if _is_starting_canceled_unlocked(keys):
+            return "", 0.0, True
+        for k in keys:
+            st_rec = _STARTING_CIDS.get(k)
+            if st_rec is not None and _is_starting_entry_fresh(st_rec, now_ts):
+                return "", 0.0, False
+        for k in keys:
+            _STARTING_CANCEL_CIDS.pop(k, None)
+        _STARTING_CIDS[p_key] = {
+            "prompt": str(prompt_text or "").strip(),
+            "attachments": (),
+            "client_msg_id": "",
+            "started_at": now_ts,
+            "canceled": False,
+            "cancel_reason": "",
+            "_procs": [],
+        }
+        return p_key, now_ts, False
+
+
+def _release_owned_starting_entry_unlocked(owned_key: str, owned_ts: float) -> None:
+    if not owned_key or owned_ts <= 0.0:
+        return
+    cur_st = _STARTING_CIDS.get(owned_key)
+    if isinstance(cur_st, dict) and cur_st.get("started_at") == owned_ts:
+        _STARTING_CIDS.pop(owned_key, None)
+
+
+def _release_owned_starting_entry(owned_key: str, owned_ts: float) -> None:
+    if not owned_key or owned_ts <= 0.0:
+        return
+    with _ACTIVE_RUNS_LOCK:
+        _release_owned_starting_entry_unlocked(owned_key, owned_ts)
+
+
+def _cancel_run_by_cid(cid: str, reason: str = "user") -> dict[str, Any]:
+    """Cancel an active or mid-startup run for `cid` (including desktop<->cli aliases)."""
+    canon, _, cands = _get_cid_alias_candidates(cid)
+    target_cid = canon or cid
+    proc = None
+    acp_cancel = None
+    matched_active = False
+    matched_starting = False
+    starting_procs: list[Any] = []
+    now_ts = time.time()
+    eff_reason = str(reason or "user")
+
+    with _ACTIVE_RUNS_LOCK:
+        for k in cands:
+            rec = _ACTIVE_RUNS.get(k)
+            if rec and rec.get("running"):
+                rec["canceled"] = True
+                rec["cancel_reason"] = eff_reason
+                proc = rec.get("proc")
+                acp_cancel = rec.get("acp_cancel")
+                matched_active = True
+                break
+        if not matched_active:
+            for k in cands:
+                st_rec = _STARTING_CIDS.get(k)
+                if st_rec is not None and _is_starting_entry_fresh(st_rec, now_ts):
+                    matched_starting = True
+                    break
+            if matched_starting:
+                for k in cands:
+                    _STARTING_CANCEL_CIDS[k] = {"reason": eff_reason, "ts": now_ts}
+                    st_rec = _STARTING_CIDS.get(k)
+                    if isinstance(st_rec, dict):
+                        st_rec["canceled"] = True
+                        st_rec["cancel_reason"] = eff_reason
+                        for p in list(st_rec.get("_procs") or []):
+                            if p is not None and p not in starting_procs:
+                                starting_procs.append(p)
+
+    did_cancel = False
+    if matched_active:
+        if callable(acp_cancel):
+            try:
+                acp_cancel()
+            except Exception:
+                pass
+        if proc is not None and proc.poll() is None:
+            _terminate_proc_safely(proc)
+        did_cancel = True
+    elif matched_starting:
+        for sp in starting_procs:
+            try:
+                if sp.poll() is None:
+                    _terminate_proc_safely(sp)
+            except Exception:
+                pass
+        did_cancel = True
+
+    return {
+        "target_cid": target_cid,
+        "cands": cands,
+        "canceled": did_cancel,
+        "starting": bool(matched_starting and not matched_active),
+        "active": bool(matched_active),
+    }
+
+
+def _abort_starting_run(
+    *,
+    start_cids: list[str],
+    disp_cid: str,
+    run_id: str,
+    queue_id: str,
+    trigger_mode: str,
+    eff_model: str,
+    prompt: str,
+    display_text: str,
+    started_iso: str,
+    proc: Any = None,
+    close_session_fn: Any = None,
+    run_rec: dict[str, Any] | None = None,
+    provider: str = "",
+    engine: str = "",
+    aliased_cid: str = "",
+) -> dict[str, Any]:
+    """Cleanly abort a run canceled during startup before prompt dispatch."""
+    all_keys = _normalize_cid_list([*start_cids, disp_cid, aliased_cid])
+    cancel_reason = _get_starting_cancel_reason(all_keys)
+    if callable(close_session_fn):
+        try:
+            close_session_fn()
+        except Exception:
+            pass
+    if proc is not None:
+        _unregister_starting_proc(all_keys, proc)
+        _terminate_proc_safely(proc)
+        try:
+            proc.wait(timeout=1.5)
+        except Exception:
+            pass
+    if isinstance(run_rec, dict):
+        run_rec["running"] = False
+        run_rec["canceled"] = True
+        run_rec["cancel_reason"] = cancel_reason or "user"
+    with _ACTIVE_RUNS_LOCK:
+        for k in all_keys:
+            if run_rec is not None and _ACTIVE_RUNS.get(k) is run_rec:
+                _ACTIVE_RUNS.pop(k, None)
+            _STARTING_CIDS.pop(k, None)
+            _STARTING_CANCEL_CIDS.pop(k, None)
+    end_iso = _utc_now_iso_ms()
+    target_cid = disp_cid or (all_keys[0] if all_keys else "")
+    end_q_snap = get_conv_queue_snapshot(target_cid) if target_cid else []
+    ev_c: dict[str, Any] = {
+        "type": "run_canceled",
+        "conversation_id": target_cid,
+        "run_id": run_id,
+        "queue_id": str(queue_id or ""),
+        "reason": cancel_reason or "user",
+        "interrupted": (cancel_reason == "interrupt"),
+        "response": "",
+        "tools": [],
+        "thinking": "",
+        "thinking_truncated": False,
+        "thinking_steps": [],
+        "thinking_duration_ms": 0,
+        "started_at": started_iso,
+        "completed_at": end_iso,
+        "duration_ms": _calc_duration_ms(started_iso, end_iso),
+        "model": eff_model,
+        "timestamp": end_iso,
+        "has_partial": False,
+        "had_output": False,
+        "persisted": False,
+        "prompt": _cap_cancel_prompt(display_text or prompt),
+        "queue": end_q_snap,
+    }
+    if aliased_cid and aliased_cid != target_cid:
+        ev_c["aliased_cid"] = aliased_cid
+    _broadcast_ws(ev_c)
+    out: dict[str, Any] = {
+        "ok": True,
+        "canceled": True,
+        "starting_canceled": True,
+        "conversation_id": target_cid,
+        "run_id": run_id,
+        "queue_id": str(queue_id or ""),
+        "mode": str(trigger_mode or "normal"),
+        "model": eff_model,
+        "queue": end_q_snap,
+    }
+    if provider:
+        out["provider"] = provider
+    if engine:
+        out["engine"] = engine
+    return out
 
 
 def _clone_queue_item(item: dict[str, Any]) -> dict[str, Any]:
@@ -9947,6 +10998,7 @@ def _build_queue_item(
     orchestrator_planner: str = "",
     orchestrator_executor: str = "",
     offload_mode: str = "auto",
+    gemini_web_use_mcp: bool | None = None,
 ) -> dict[str, Any]:
     pm = str(permission_mode or "").strip().lower()
     om = str(offload_mode or "auto").strip().lower()
@@ -9954,7 +11006,7 @@ def _build_queue_item(
         om = "auto"
     is_steering = bool(steering)
     eff_mode = "interrupt" if (is_steering or str(mode or "").strip().lower() == "interrupt") else "queue"
-    return {
+    out_item: dict[str, Any] = {
         "id": f"q_{secrets.token_hex(5)}",
         "prompt": str(prompt or "").strip(),
         "model": str(model or "").strip(),
@@ -9971,6 +11023,9 @@ def _build_queue_item(
         "permission_mode": pm if pm in _VALID_PERMISSION_MODES else "",
         "created_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
     }
+    if gemini_web_use_mcp is not None:
+        out_item["gemini_web_use_mcp"] = bool(gemini_web_use_mcp)
+    return out_item
 
 
 def _drain_next_queued_run(cid: str) -> dict[str, Any] | None:
@@ -9999,22 +11054,48 @@ def _drain_next_queued_run(cid: str) -> dict[str, Any] | None:
         trig_mode = "interrupt" if (item.get("steering") or str(item.get("mode") or "") == "interrupt") else "queue"
         q_orch_p = str(item.get("orchestrator_planner") or "").strip()
         q_orch_e = str(item.get("orchestrator_executor") or "").strip()
-        res = start_cli_chat_run(
-            canon,
-            str(item.get("prompt") or ""),
-            str(item.get("model") or ""),
-            list(item.get("attachments") or []),
-            bool(item.get("swarm_mode", False)),
-            permission_mode=str(item.get("permission_mode") or "") or None,
-            queue_id=item_id,
-            trigger_mode=trig_mode,
-            orchestrator_planner=q_orch_p,
-            orchestrator_executor=q_orch_e,
-            offload_mode=str(item.get("offload_mode") or "auto"),
-        )
+        drain_start_ts = time.time()
+        with _ACTIVE_RUNS_LOCK:
+            for k in cands:
+                _STARTING_CANCEL_CIDS.pop(k, None)
+            if canon not in _STARTING_CIDS:
+                _STARTING_CIDS[canon] = {
+                    "prompt": str(item.get("prompt") or "").strip(),
+                    "attachments": tuple(item.get("attachments") or ()),
+                    "client_msg_id": "",
+                    "started_at": drain_start_ts,
+                    "canceled": False,
+                    "cancel_reason": "",
+                    "_procs": [],
+                }
+        try:
+            res = start_cli_chat_run(
+                canon,
+                str(item.get("prompt") or ""),
+                str(item.get("model") or ""),
+                list(item.get("attachments") or []),
+                bool(item.get("swarm_mode", False)),
+                permission_mode=str(item.get("permission_mode") or "") or None,
+                queue_id=item_id,
+                trigger_mode=trig_mode,
+                orchestrator_planner=q_orch_p,
+                orchestrator_executor=q_orch_e,
+                offload_mode=str(item.get("offload_mode") or "auto"),
+                gemini_web_use_mcp=item.get("gemini_web_use_mcp") if "gemini_web_use_mcp" in item else None,
+            )
+        finally:
+            with _ACTIVE_RUNS_LOCK:
+                cur_st = _STARTING_CIDS.get(canon)
+                if isinstance(cur_st, dict) and cur_st.get("started_at") == drain_start_ts:
+                    _STARTING_CIDS.pop(canon, None)
         if res.get("ok"):
             with _CONV_QUEUES_LOCK:
-                _record_started_qid_unlocked(item_id, canon, run_id=str(res.get("run_id") or ""), status="running")
+                _record_started_qid_unlocked(
+                    item_id,
+                    canon,
+                    run_id=str(res.get("run_id") or ""),
+                    status="canceled" if res.get("canceled") else "running",
+                )
         else:
             # Re-insert at index 0 so the user's queued message is never silently lost
             item["steering"] = False
@@ -10801,9 +11882,51 @@ def _start_dsh_acp_run(
     trigger_mode: str = "normal",
 ) -> dict[str, Any] | None:
     """Launch a live interactive DeepSeek Harness (`dsh acp`) subprocess with tools, thinking, vision & permissions."""
+    run_id = uuid.uuid4().hex[:10]
+    eff_model = str(ds_spec["id"])
+    wire_model = str(ds_spec["wire_model"])
+    effort = str(ds_spec["effort"])
+    supports_vision = bool(ds_spec.get("supports_vision", False))
+    started_ts = time.time()
+    started_iso = datetime.fromtimestamp(started_ts, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    display_text = prompt.strip()
+
+    start_cids = _expand_cid_candidates_list([disp_cid]) if (not is_new and disp_cid) else []
+    owned_st_key, owned_st_ts, already_canceled = _ensure_starting_entry_if_absent(start_cids, disp_cid, display_text)
+    if already_canceled:
+        return _abort_starting_run(
+            start_cids=start_cids,
+            disp_cid=disp_cid,
+            run_id=run_id,
+            queue_id=queue_id,
+            trigger_mode=trigger_mode,
+            eff_model=eff_model,
+            prompt=prompt,
+            display_text=display_text,
+            started_iso=started_iso,
+            provider="deepseek",
+            engine="dsh_acp",
+        )
+
     patch_file = _ensure_dsh_acp_patch_file()
     acp_cmd = [*launcher_cmd, "acp", "--patch", str(patch_file)]
     run_cwd = str(WORKSPACE_ROOT)
+
+    if _is_starting_canceled(start_cids):
+        _release_owned_starting_entry(owned_st_key, owned_st_ts)
+        return _abort_starting_run(
+            start_cids=start_cids,
+            disp_cid=disp_cid,
+            run_id=run_id,
+            queue_id=queue_id,
+            trigger_mode=trigger_mode,
+            eff_model=eff_model,
+            prompt=prompt,
+            display_text=display_text,
+            started_iso=started_iso,
+            provider="deepseek",
+            engine="dsh_acp",
+        )
 
     try:
         proc = subprocess.Popen(
@@ -10820,27 +11943,37 @@ def _start_dsh_acp_run(
             creationflags=_NO_WINDOW,
         )
     except Exception:
+        _release_owned_starting_entry(owned_st_key, owned_st_ts)
         return None
+
+    _register_starting_proc(start_cids, proc)
+    if _is_starting_canceled(start_cids):
+        _release_owned_starting_entry(owned_st_key, owned_st_ts)
+        return _abort_starting_run(
+            start_cids=start_cids,
+            disp_cid=disp_cid,
+            run_id=run_id,
+            queue_id=queue_id,
+            trigger_mode=trigger_mode,
+            eff_model=eff_model,
+            prompt=prompt,
+            display_text=display_text,
+            started_iso=started_iso,
+            proc=proc,
+            provider="deepseek",
+            engine="dsh_acp",
+        )
 
     write_lock = threading.Lock()
     rpc_lock = threading.Lock()
     rpc_seq = 0
     rpc_pending: dict[int, queue.Queue[dict[str, Any]]] = {}
-    run_id = uuid.uuid4().hex[:10]
     delta_coalescer = _DeltaCoalescer(run_id)
     stderr_lines: collections.deque[str] = collections.deque(maxlen=40)
     tool_idx_by_id: dict[str, int] = {}
     raw_tool_calls: list[dict[str, Any]] = []
     raw_tool_idx_by_id: dict[str, int] = {}
 
-    eff_model = str(ds_spec["id"])
-    wire_model = str(ds_spec["wire_model"])
-    effort = str(ds_spec["effort"])
-    supports_vision = bool(ds_spec.get("supports_vision", False))
-
-    started_ts = time.time()
-    started_iso = datetime.fromtimestamp(started_ts, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-    display_text = prompt.strip()
     img_metas = [dict(a) for a in att_metas if isinstance(a, dict) and a.get("is_image")]
 
     run_rec: dict[str, Any] = {
@@ -11210,7 +12343,26 @@ def _start_dsh_acp_run(
         },
         timeout=30.0,
     )
+    if _is_starting_canceled(start_cids):
+        _release_owned_starting_entry(owned_st_key, owned_st_ts)
+        return _abort_starting_run(
+            start_cids=start_cids,
+            disp_cid=disp_cid,
+            run_id=run_id,
+            queue_id=queue_id,
+            trigger_mode=trigger_mode,
+            eff_model=eff_model,
+            prompt=prompt,
+            display_text=display_text,
+            started_iso=started_iso,
+            proc=proc,
+            run_rec=run_rec,
+            provider="deepseek",
+            engine="dsh_acp",
+        )
     if not isinstance(init_resp, dict) or "error" in init_resp:
+        _unregister_starting_proc(start_cids, proc)
+        _release_owned_starting_entry(owned_st_key, owned_st_ts)
         _terminate_proc_safely(proc)
         return None
 
@@ -11223,6 +12375,23 @@ def _start_dsh_acp_run(
     sess_resp: dict[str, Any] | None = None
     if prev_dsh_sid and prev_dsh_cwd == run_cwd:
         sess_resp = _acp_rpc("session/resume", {"sessionId": prev_dsh_sid, **sess_params}, timeout=25.0)
+        if _is_starting_canceled(start_cids):
+            _release_owned_starting_entry(owned_st_key, owned_st_ts)
+            return _abort_starting_run(
+                start_cids=start_cids,
+                disp_cid=disp_cid,
+                run_id=run_id,
+                queue_id=queue_id,
+                trigger_mode=trigger_mode,
+                eff_model=eff_model,
+                prompt=prompt,
+                display_text=display_text,
+                started_iso=started_iso,
+                proc=proc,
+                run_rec=run_rec,
+                provider="deepseek",
+                engine="dsh_acp",
+            )
         if not isinstance(sess_resp, dict) or "error" in sess_resp or not isinstance(sess_resp.get("result"), dict):
             sess_resp = None
     if sess_resp is None:
@@ -11230,15 +12399,45 @@ def _start_dsh_acp_run(
         if not is_new:
             needs_history_bridge = True
 
+    if _is_starting_canceled(start_cids):
+        _cand_sid = ""
+        if isinstance(sess_resp, dict) and isinstance(sess_resp.get("result"), dict):
+            _cand_sid = str(sess_resp["result"].get("sessionId") or "").strip()
+        _release_owned_starting_entry(owned_st_key, owned_st_ts)
+        return _abort_starting_run(
+            start_cids=start_cids,
+            disp_cid=disp_cid,
+            run_id=run_id,
+            queue_id=queue_id,
+            trigger_mode=trigger_mode,
+            eff_model=eff_model,
+            prompt=prompt,
+            display_text=display_text,
+            started_iso=started_iso,
+            proc=proc,
+            close_session_fn=(lambda: _acp_rpc("session/close", {"sessionId": _cand_sid}, timeout=1.5)) if (_cand_sid and proc.poll() is None) else None,
+            run_rec=run_rec,
+            provider="deepseek",
+            engine="dsh_acp",
+        )
+
     if not isinstance(sess_resp, dict) or "error" in sess_resp or not isinstance(sess_resp.get("result"), dict):
+        _unregister_starting_proc(start_cids, proc)
+        _release_owned_starting_entry(owned_st_key, owned_st_ts)
         _terminate_proc_safely(proc)
         return None
 
     bound_dsh_sid = str(sess_resp["result"].get("sessionId") or prev_dsh_sid).strip()
     if not bound_dsh_sid:
+        _unregister_starting_proc(start_cids, proc)
+        _release_owned_starting_entry(owned_st_key, owned_st_ts)
         _terminate_proc_safely(proc)
         return None
     run_rec["dsh_session_id"] = bound_dsh_sid
+
+    def _close_dsh_session_safely() -> None:
+        if proc.poll() is None and bound_dsh_sid:
+            _acp_rpc("session/close", {"sessionId": bound_dsh_sid}, timeout=1.5)
 
     # CRITICAL: DSH ACP uses session/set_config_option with compact JSON (no space after comma)
     model_opt_val = json.dumps(["deepseek-official", wire_model], separators=(",", ":"))
@@ -11247,11 +12446,31 @@ def _start_dsh_acp_run(
         {"sessionId": bound_dsh_sid, "configId": "model", "value": model_opt_val},
         timeout=15.0,
     )
+    if _is_starting_canceled(start_cids):
+        _release_owned_starting_entry(owned_st_key, owned_st_ts)
+        return _abort_starting_run(
+            start_cids=start_cids,
+            disp_cid=disp_cid,
+            run_id=run_id,
+            queue_id=queue_id,
+            trigger_mode=trigger_mode,
+            eff_model=eff_model,
+            prompt=prompt,
+            display_text=display_text,
+            started_iso=started_iso,
+            proc=proc,
+            close_session_fn=_close_dsh_session_safely,
+            run_rec=run_rec,
+            provider="deepseek",
+            engine="dsh_acp",
+        )
     if not isinstance(set_m, dict) or "error" in set_m:
         try:
             _acp_rpc("session/close", {"sessionId": bound_dsh_sid}, timeout=4.0)
         except Exception:
             pass
+        _unregister_starting_proc(start_cids, proc)
+        _release_owned_starting_entry(owned_st_key, owned_st_ts)
         _terminate_proc_safely(proc)
         return None
 
@@ -11260,6 +12479,24 @@ def _start_dsh_acp_run(
         {"sessionId": bound_dsh_sid, "configId": "reasoning_effort", "value": effort},
         timeout=15.0,
     )
+    if _is_starting_canceled(start_cids):
+        _release_owned_starting_entry(owned_st_key, owned_st_ts)
+        return _abort_starting_run(
+            start_cids=start_cids,
+            disp_cid=disp_cid,
+            run_id=run_id,
+            queue_id=queue_id,
+            trigger_mode=trigger_mode,
+            eff_model=eff_model,
+            prompt=prompt,
+            display_text=display_text,
+            started_iso=started_iso,
+            proc=proc,
+            close_session_fn=_close_dsh_session_safely,
+            run_rec=run_rec,
+            provider="deepseek",
+            engine="dsh_acp",
+        )
 
     # Persist session metadata and register standalone mobile cid
     meta_out = dict(meta) if isinstance(meta, dict) else {}
@@ -11278,6 +12515,7 @@ def _start_dsh_acp_run(
     _save_deepseek_meta(disp_cid, meta_out)
     if is_new:
         register_mobile_own_cid(disp_cid)
+    set_conv_model_selection(disp_cid, eff_model)
 
     # Build prompt content blocks (text + optional native image blocks for deepseek-flash)
     text_parts: list[str] = []
@@ -11313,8 +12551,33 @@ def _start_dsh_acp_run(
     prompt_text = "\n\n".join(text_parts).strip() or "请查看以上附件。"
     prompt_blocks: list[dict[str, Any]] = [{"type": "text", "text": prompt_text}, *image_blocks]
 
+    aborted_dsh_start = False
     with _ACTIVE_RUNS_LOCK:
-        _ACTIVE_RUNS[disp_cid] = run_rec
+        if _is_starting_canceled_unlocked(start_cids):
+            aborted_dsh_start = True
+        else:
+            _ACTIVE_RUNS[disp_cid] = run_rec
+            for k_st in start_cids:
+                _STARTING_CIDS.pop(k_st, None)
+    _unregister_starting_proc(start_cids, proc)
+    _release_owned_starting_entry(owned_st_key, owned_st_ts)
+    if aborted_dsh_start:
+        return _abort_starting_run(
+            start_cids=start_cids,
+            disp_cid=disp_cid,
+            run_id=run_id,
+            queue_id=queue_id,
+            trigger_mode=trigger_mode,
+            eff_model=eff_model,
+            prompt=prompt,
+            display_text=display_text,
+            started_iso=started_iso,
+            proc=proc,
+            close_session_fn=_close_dsh_session_safely,
+            run_rec=run_rec,
+            provider="deepseek",
+            engine="dsh_acp",
+        )
 
     start_q_snap = get_conv_queue_snapshot(disp_cid)
     _broadcast_ws({
@@ -11339,18 +12602,19 @@ def _start_dsh_acp_run(
         prompt_err = ""
         activity_mon.touch()
         try:
-            pr = _acp_rpc(
-                "session/prompt",
-                {"sessionId": bound_dsh_sid, "prompt": prompt_blocks},
-                activity_monitor=activity_mon,
-            )
-            if isinstance(pr, dict) and "error" in pr:
-                err_o = pr.get("error") if isinstance(pr.get("error"), dict) else {}
-                prompt_err = str(err_o.get("message") or pr["error"] or "DSH ACP execution error")
-            elif isinstance(pr, dict) and isinstance(pr.get("result"), dict):
-                if str(pr["result"].get("stopReason") or "").lower() == "cancelled" and not run_rec.get("canceled"):
-                    run_rec["canceled"] = True
-                    run_rec["cancel_reason"] = "user"
+            if not run_rec.get("canceled"):
+                pr = _acp_rpc(
+                    "session/prompt",
+                    {"sessionId": bound_dsh_sid, "prompt": prompt_blocks},
+                    activity_monitor=activity_mon,
+                )
+                if isinstance(pr, dict) and "error" in pr:
+                    err_o = pr.get("error") if isinstance(pr.get("error"), dict) else {}
+                    prompt_err = str(err_o.get("message") or pr["error"] or "DSH ACP execution error")
+                elif isinstance(pr, dict) and isinstance(pr.get("result"), dict):
+                    if str(pr["result"].get("stopReason") or "").lower() == "cancelled" and not run_rec.get("canceled"):
+                        run_rec["canceled"] = True
+                        run_rec["cancel_reason"] = "user"
         except Exception as exc:
             prompt_err = str(exc)
         finally:
@@ -11422,6 +12686,12 @@ def _start_dsh_acp_run(
                     )
                 except Exception:
                     pass
+            if str(run_rec.get("cancel_reason") or "") != "delete":
+                set_conv_model_selection(
+                    disp_cid,
+                    eff_model,
+                    transcript_mtime=_latest_conv_transcript_mtime([disp_cid]),
+                )
 
             with _ACTIVE_RUNS_LOCK:
                 if _ACTIVE_RUNS.get(disp_cid) is run_rec:
@@ -11439,6 +12709,8 @@ def _start_dsh_acp_run(
                     fallback_tools=norm_dsh_tools,
                     fallback_thinking=final_thinking,
                 )
+                dsh_had_output = bool(final_resp or norm_dsh_tools or th_out or final_thinking or raw_tool_calls)
+                dsh_persisted = bool((final_resp or final_thinking or raw_tool_calls) and cancel_reason != "delete")
                 ev_dsh_c: dict[str, Any] = {
                     "type": "run_canceled",
                     "conversation_id": disp_cid,
@@ -11458,6 +12730,9 @@ def _start_dsh_acp_run(
                     "model": eff_model,
                     "timestamp": end_iso,
                     "has_partial": bool(final_resp or norm_dsh_tools or th_out),
+                    "had_output": dsh_had_output,
+                    "persisted": dsh_persisted,
+                    "prompt": _cap_cancel_prompt(display_text or prompt),
                     "queue": end_q_snap,
                 }
                 if dsh_segs:
@@ -11567,12 +12842,44 @@ def _start_deepseek_direct_run(
     display_text = prompt.strip()
     img_metas = [dict(a) for a in att_metas if isinstance(a, dict) and a.get("is_image")]
 
+    start_cids = _expand_cid_candidates_list([disp_cid]) if (not is_new and disp_cid) else []
+    owned_st_key, owned_st_ts, already_canceled = _ensure_starting_entry_if_absent(start_cids, disp_cid, display_text)
+    if already_canceled:
+        return _abort_starting_run(
+            start_cids=start_cids,
+            disp_cid=disp_cid,
+            run_id=run_id,
+            queue_id=queue_id,
+            trigger_mode=trigger_mode,
+            eff_model=eff_model,
+            prompt=prompt,
+            display_text=display_text,
+            started_iso=started_iso,
+            provider="deepseek",
+            engine="direct_api",
+        )
+
     api_messages = _build_deepseek_api_messages(
         cid="" if is_new else disp_cid,
         prompt=display_text,
         valid_att_paths=valid_att_paths,
         supports_vision=supports_vision,
     )
+    if _is_starting_canceled(start_cids):
+        _release_owned_starting_entry(owned_st_key, owned_st_ts)
+        return _abort_starting_run(
+            start_cids=start_cids,
+            disp_cid=disp_cid,
+            run_id=run_id,
+            queue_id=queue_id,
+            trigger_mode=trigger_mode,
+            eff_model=eff_model,
+            prompt=prompt,
+            display_text=display_text,
+            started_iso=started_iso,
+            provider="deepseek",
+            engine="direct_api",
+        )
 
     meta = _load_deepseek_meta(disp_cid)
     meta_out = dict(meta) if isinstance(meta, dict) else {}
@@ -11589,6 +12896,7 @@ def _start_deepseek_direct_run(
     _save_deepseek_meta(disp_cid, meta_out)
     if is_new:
         register_mobile_own_cid(disp_cid)
+    set_conv_model_selection(disp_cid, eff_model)
 
     cancel_evt = threading.Event()
     resp_lock = threading.Lock()
@@ -11630,8 +12938,30 @@ def _start_deepseek_direct_run(
         "started_at_iso": started_iso,
         "stderr": "",
     }
+    aborted_dir_start = False
     with _ACTIVE_RUNS_LOCK:
-        _ACTIVE_RUNS[disp_cid] = run_rec
+        if _is_starting_canceled_unlocked(start_cids):
+            aborted_dir_start = True
+        else:
+            _ACTIVE_RUNS[disp_cid] = run_rec
+            for k_st in start_cids:
+                _STARTING_CIDS.pop(k_st, None)
+    _release_owned_starting_entry(owned_st_key, owned_st_ts)
+    if aborted_dir_start:
+        return _abort_starting_run(
+            start_cids=start_cids,
+            disp_cid=disp_cid,
+            run_id=run_id,
+            queue_id=queue_id,
+            trigger_mode=trigger_mode,
+            eff_model=eff_model,
+            prompt=prompt,
+            display_text=display_text,
+            started_iso=started_iso,
+            run_rec=run_rec,
+            provider="deepseek",
+            engine="direct_api",
+        )
 
     start_q_snap = get_conv_queue_snapshot(disp_cid)
     _broadcast_ws({
@@ -11800,6 +13130,12 @@ def _start_deepseek_direct_run(
                     )
                 except Exception:
                     pass
+            if str(run_rec.get("cancel_reason") or "") != "delete":
+                set_conv_model_selection(
+                    disp_cid,
+                    eff_model,
+                    transcript_mtime=_latest_conv_transcript_mtime([disp_cid]),
+                )
 
             with _ACTIVE_RUNS_LOCK:
                 if _ACTIVE_RUNS.get(disp_cid) is run_rec:
@@ -11820,6 +13156,8 @@ def _start_deepseek_direct_run(
                     fallback_tools=[],
                     fallback_thinking=final_thinking,
                 )
+                dir_had_output = bool(final_resp or dir_th_out or final_thinking)
+                dir_persisted = bool((final_resp or final_thinking) and cancel_reason != "delete")
                 ev_dir_c: dict[str, Any] = {
                     "type": "run_canceled",
                     "conversation_id": disp_cid,
@@ -11839,6 +13177,9 @@ def _start_deepseek_direct_run(
                     "model": eff_model,
                     "timestamp": end_iso,
                     "has_partial": bool(final_resp or dir_th_out),
+                    "had_output": dir_had_output,
+                    "persisted": dir_persisted,
+                    "prompt": _cap_cancel_prompt(display_text or prompt),
                     "queue": end_q_snap,
                 }
                 if dir_segs:
@@ -11981,6 +13322,1246 @@ def _start_deepseek_chat_run(
             _PENDING_SPAWNS = max(0, _PENDING_SPAWNS - 1)
 
 
+# ---------------------------------------------------------------------------
+# Gemini Web Chat Provider (`gemini-web:*`, backed by local 18796 daemon)
+# ---------------------------------------------------------------------------
+
+_GEMINI_WEB_TRANSCRIPT_WRITE_LOCK = threading.Lock()
+_GEMINI_WEB_POLL_INTERVAL_SEC = 0.8
+_GEMINI_WEB_POLL_MAX_SEC = 3660.0
+_GEMINI_WEB_DEFAULT_MODEL = "gemini-web:task:4-neon"
+_GEMINI_WEB_VALID_MODES: tuple[str, ...] = ("task", "chat")
+_GEMINI_WEB_VALID_THINKING: tuple[str, ...] = ("low", "medium", "high")
+_GEMINI_WEB_CONV_URL_RE = re.compile(
+    r"^https://gemini\.google\.com/(?:u/\d+/)?app/[A-Za-z0-9_-]{6,128}(?:[/?#].*)?$"
+)
+
+
+def _is_valid_gemini_web_conv_url(url: Any) -> bool:
+    """Return True only when `url` points to a real Gemini conversation containing a `<conv_id>` (not bare `/app`)."""
+    s = str(url or "").strip()
+    return bool(s and _GEMINI_WEB_CONV_URL_RE.match(s))
+_GEMINI_WEB_SLUG_TO_MODEL: dict[str, str] = {
+    "4-neon": "4 Neon",
+    "4-hydrogen": "4 Hydrogen",
+    "4-carbon": "4 Carbon",
+    "auto": "Auto",
+}
+_GEMINI_WEB_STAGE_LABELS: dict[str, str] = {
+    "queued": "排队等待浏览器窗口…",
+    "starting": "正在启动 Gemini 网页会话…",
+    "navigating": "正在打开 Gemini 网页端…",
+    "switching_mode": "正在切换模式与模型…",
+    "attaching_mcp": "正在挂载官方 MCP 工具…",
+    "uploading": "正在上传附件…",
+    "sending": "正在发送提示词…",
+    "running": "Gemini 网页端正在思考与生成…",
+    "generating": "Gemini 网页端正在生成回复…",
+    "tool_running": "Gemini 网页端正在调用官方 MCP 工具…",
+    "extracting": "正在提取完整回复与产物…",
+    "downloading": "正在下载导出产物…",
+    "done": "已完成",
+}
+_GEMINI_WEB_ERROR_HINTS: dict[str, tuple[str, str, str]] = {
+    "DAEMON_OFFLINE": (
+        "Gemini 网页版守护进程 (18796) 未运行",
+        "请先在外包控制台中启动 18796 服务后重试。",
+        "network",
+    ),
+    "APPROVAL_REQUIRED": (
+        "Gemini 网页端弹出 MCP 工具审批卡片，任务已安全中止（零扣额）",
+        "请前往电脑浏览器点击「允许」，或在 Gemini 关联应用设置中将工具设为「始终允许」后重试。",
+        "approval",
+    ),
+    "LOGIN_REQUIRED": (
+        "Gemini 网页端尚未登录或登录态已过期",
+        "请打开外包控制台点击「打开浏览器登录」，完成 Google 账号登录后重试。",
+        "auth",
+    ),
+    "LOGIN_IN_PROGRESS": (
+        "Gemini 网页端正在进行登录流程",
+        "请先在电脑浏览器完成登录并在控制台点击「完成登录」后再发送。",
+        "auth",
+    ),
+    "CHALLENGE_REQUIRED": (
+        "Gemini 网页端触发安全检查或人机验证",
+        "请前往电脑浏览器手动完成安全验证后重试（系统绝不会自动绕过人机验证）。",
+        "auth",
+    ),
+    "PAUSED": (
+        "Gemini 网页版算力服务当前处于暂停状态",
+        "请在外包控制台中开启总开关后再发送。",
+        "paused",
+    ),
+    "OFFLOAD_PAUSED": (
+        "Gemini 网页版算力服务当前处于暂停状态",
+        "请在外包控制台中开启总开关后再发送。",
+        "paused",
+    ),
+    "CIRCUIT_OPEN": (
+        "Gemini 网页版滑动窗口额度已触发保护熔断",
+        "请等待窗口额度恢复或在控制台检查状态，或切回本地 Antigravity 模型继续。",
+        "quota",
+    ),
+    "MODEL_LOCKED": (
+        "当前所选 Gemini 网页版模型已被账号权限或限额锁定",
+        "请切换为其他可用模型（如 4 Hydrogen / 4 Carbon）后重试。",
+        "model",
+    ),
+    "UPSTREAM_REFUSAL": (
+        "Gemini 网页端上游模板拒答（零扣额）",
+        "若当前为 Chat + 4 Neon，建议切换为「任务模式 Task」或改用 4 Hydrogen 后重试。",
+        "model",
+    ),
+    "UPSTREAM_ERROR": (
+        "Gemini 网页端上游返回临时异常（零扣额）",
+        "请稍后重试或切换其他模型。",
+        "network",
+    ),
+    "DOM_LIMIT_HIT": (
+        "Gemini 网页端提示达到临时用量上限",
+        "请稍后重试，或切换回本地 Antigravity 模型继续。",
+        "quota",
+    ),
+    "CONTINUE_URL_MISSING": (
+        "原 Gemini 网页端会话链接缺失或已失效，无法继续续聊",
+        "请新建一个 Gemini 网页版对话，或切回本地 Antigravity 模型继续。",
+        "network",
+    ),
+    "TASK_TIMEOUT": (
+        "Gemini 网页端任务执行超时",
+        "可在外包控制台检查任务状态或产物，或缩小任务范围后重试。",
+        "timeout",
+    ),
+}
+
+
+def _is_gemini_web_model(model_id: str) -> bool:
+    return str(model_id or "").strip().lower().startswith("gemini-web:")
+
+
+def _parse_gemini_web_model(model_id: str) -> dict[str, Any] | None:
+    """Parse `gemini-web:<mode>:<model_slug>[:<thinking>]` with strict Task-mode guardrails."""
+    raw = str(model_id or "").strip()
+    if not raw or not raw.lower().startswith("gemini-web:"):
+        return None
+    parts = [p.strip().lower() for p in raw.split(":")]
+    if len(parts) < 3 or len(parts) > 4 or parts[0] != "gemini-web":
+        return None
+    mode = parts[1]
+    if mode not in _GEMINI_WEB_VALID_MODES:
+        return None
+    slug = parts[2]
+    if slug not in _GEMINI_WEB_SLUG_TO_MODEL:
+        return None
+    thinking = ""
+    if len(parts) == 4:
+        raw_tl = parts[3]
+        if raw_tl:
+            if raw_tl not in _GEMINI_WEB_VALID_THINKING:
+                return None
+            thinking = raw_tl
+    # Strict Task-mode guardrail: never allow Auto or thinking_level in Task mode
+    if mode == "task":
+        if slug == "auto":
+            slug = "4-neon"
+        thinking = ""
+    model_name = _GEMINI_WEB_SLUG_TO_MODEL[slug]
+    canonical_id = f"gemini-web:{mode}:{slug}" + (f":{thinking}" if (mode == "chat" and thinking) else "")
+    return {
+        "id": canonical_id,
+        "raw_id": raw,
+        "mode": mode,
+        "model_slug": slug,
+        "model_name": model_name,
+        "preferred_model": model_name,
+        "thinking_level": thinking,
+        "chat_warning": bool(mode == "chat" and slug == "4-neon"),
+    }
+
+
+def _gemini_web_conv_dir(cid: str) -> pathlib.Path:
+    return GEMINI_WEB_BRAIN / cid
+
+
+def _gemini_web_transcript_path(cid: str) -> pathlib.Path:
+    return GEMINI_WEB_BRAIN / cid / ".system_generated" / "logs" / "transcript.jsonl"
+
+
+def _load_gemini_web_meta(cid: str) -> dict[str, Any]:
+    if not _is_valid_cid(cid):
+        return {}
+    mp = _gemini_web_conv_dir(cid) / "gemini_web_meta.json"
+    return _read_json_file_safe(mp)
+
+
+def _save_gemini_web_meta(cid: str, meta: dict[str, Any]) -> None:
+    if not _is_valid_cid(cid):
+        return
+    cdir = _gemini_web_conv_dir(cid)
+    cdir.mkdir(parents=True, exist_ok=True)
+    mp = cdir / "gemini_web_meta.json"
+    tmp = cdir / f".gemini_web_meta.json.tmp.{secrets.token_hex(4)}"
+    try:
+        tmp.write_text(json.dumps(meta, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        os.replace(tmp, mp)
+    except OSError:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+
+def _append_gemini_web_turn_to_transcript(
+    cid: str,
+    user_prompt: str,
+    att_paths: list[pathlib.Path],
+    model_id: str,
+    assistant_text: str,
+    user_time_iso: str,
+    assistant_time_iso: str,
+    *,
+    remote_conv_url: str = "",
+    offload_task_id: str = "",
+    mcp_enabled: bool = False,
+    downloaded_files: list[Any] | None = None,
+    interrupted: bool = False,
+) -> None:
+    if not _is_valid_cid(cid):
+        return
+    tf = _gemini_web_transcript_path(cid)
+    tf.parent.mkdir(parents=True, exist_ok=True)
+
+    user_parts: list[str] = []
+    if att_paths:
+        att_lines = "\n".join(f"- {ap.as_posix()}" for ap in att_paths)
+        user_parts.append(f"【用户从手机上传的原始附件】\n{att_lines}")
+    if user_prompt.strip():
+        user_parts.append(user_prompt.strip())
+    user_content = "\n\n".join(user_parts).strip()
+
+    media_list = []
+    for ap in att_paths:
+        ext = ap.suffix.lower()
+        mime = _PREVIEW_IMAGE_MIMES.get(ext) or (mimetypes.guess_type(ap.as_posix())[0] or "application/octet-stream")
+        media_list.append({"uri": ap.as_posix(), "mime_type": mime})
+
+    with _GEMINI_WEB_TRANSCRIPT_WRITE_LOCK:
+        next_idx = 1
+        if tf.is_file():
+            try:
+                with tf.open("r", encoding="utf-8", errors="replace") as fh:
+                    for ln in fh:
+                        if ln.strip():
+                            next_idx += 1
+            except OSError:
+                pass
+        u_step: dict[str, Any] = {
+            "step_index": next_idx,
+            "type": "USER_INPUT",
+            "source": "USER_EXPLICIT",
+            "created_at": user_time_iso,
+            "content": user_content,
+            "provider": "gemini_web",
+        }
+        if media_list:
+            u_step["media"] = media_list
+
+        a_step: dict[str, Any] = {
+            "step_index": next_idx + 1,
+            "type": "PLANNER_RESPONSE",
+            "status": "DONE",
+            "created_at": assistant_time_iso,
+            "model": model_id,
+            "content": assistant_text,
+            "provider": "gemini_web",
+            "engine": "gemini_web",
+            "remote_conv_url": str(remote_conv_url or ""),
+            "offload_task_id": str(offload_task_id or ""),
+            "mcp_enabled": bool(mcp_enabled),
+        }
+        if downloaded_files:
+            a_step["downloaded_files"] = list(downloaded_files)
+        if interrupted:
+            a_step["interrupted"] = True
+
+        lines_to_write = json.dumps(u_step, ensure_ascii=False) + "\n" + json.dumps(a_step, ensure_ascii=False) + "\n"
+        with tf.open("a", encoding="utf-8") as fh:
+            fh.write(lines_to_write)
+
+
+def _truncate_gemini_web_transcript_from(
+    cid: str,
+    cut_user_msg: dict[str, Any] | None,
+    cut_after_iso: str = "",
+    truncate_all: bool = False,
+) -> tuple[bool, int]:
+    if not _is_valid_cid(cid):
+        return False, 0
+    tf = _gemini_web_transcript_path(cid)
+    if not tf.is_file():
+        return False, 0
+    with _GEMINI_WEB_TRANSCRIPT_WRITE_LOCK:
+        try:
+            raw_lines = [ln for ln in tf.read_text(encoding="utf-8", errors="replace").splitlines() if ln.strip()]
+        except OSError:
+            return False, 0
+        if not raw_lines:
+            return False, 0
+        cut_line_idx: int | None = 0 if truncate_all else None
+        if cut_line_idx is None:
+            parsed: list[dict[str, Any]] = []
+            for ln in raw_lines:
+                try:
+                    o = json.loads(ln)
+                except Exception:
+                    o = {}
+                parsed.append(o if isinstance(o, dict) else {})
+            target_time = str((cut_user_msg or {}).get("time") or "").strip()
+            target_sha = _msg_text_sha16(str((cut_user_msg or {}).get("text") or ""))
+
+            def _norm_gw_u_text(st: dict[str, Any]) -> str:
+                raw_u = str(st.get("content") or "")
+                atts = _extract_user_attachments(raw_u, st.get("media"))
+                return _clean_user_text(raw_u, strip_att_note=bool(atts))
+
+            for i in range(len(parsed) - 1, -1, -1):
+                st = parsed[i]
+                if st.get("type") == "USER_INPUT" and st.get("source") == "USER_EXPLICIT":
+                    st_time = str(st.get("created_at") or "").strip()
+                    if target_time and st_time == target_time and _msg_text_sha16(_norm_gw_u_text(st)) == target_sha:
+                        cut_line_idx = i
+                        break
+            if cut_line_idx is None and cut_user_msg is not None:
+                for i in range(len(parsed) - 1, -1, -1):
+                    st = parsed[i]
+                    if st.get("type") == "USER_INPUT" and st.get("source") == "USER_EXPLICIT":
+                        if _msg_text_sha16(_norm_gw_u_text(st)) == target_sha:
+                            cut_line_idx = i
+                            break
+            if cut_line_idx is None and cut_after_iso:
+                cut_ts = _parse_iso_ts(cut_after_iso)
+                if cut_ts > 0.0:
+                    for i, st in enumerate(parsed):
+                        st_ts = _parse_iso_ts(str(st.get("created_at") or "").strip())
+                        if st_ts >= cut_ts:
+                            cut_line_idx = i
+                            break
+            if cut_line_idx is None:
+                return False, 0
+
+        keep_lines = raw_lines[:cut_line_idx]
+        removed_count = len(raw_lines) - len(keep_lines)
+        if removed_count <= 0:
+            return False, 0
+        ts_tag = int(time.time())
+        try:
+            tf.with_name(f"transcript.jsonl.bak.{ts_tag}").write_bytes(tf.read_bytes())
+            tmp = tf.with_name(f".transcript.jsonl.tmp.{ts_tag}")
+            tmp.write_text(("\n".join(keep_lines) + "\n") if keep_lines else "", encoding="utf-8")
+            os.replace(tmp, tf)
+        except OSError:
+            return False, 0
+
+    meta = _load_gemini_web_meta(cid)
+    if meta:
+        if not keep_lines:
+            meta["remote_conv_url"] = ""
+            meta["last_offload_task_id"] = ""
+        meta["updated_at"] = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        _save_gemini_web_meta(cid, meta)
+    return True, removed_count
+
+
+def _ensure_offload_daemon_running(wait_timeout_sec: float = 8.0) -> tuple[bool, str]:
+    """Ensure local 18796 offload daemon is reachable; auto-start when allowed and installed."""
+    if _probe_offload_health_once(timeout_sec=1.5):
+        return True, ""
+    allow_autostart = str(os.environ.get("AGY_AUTOSTART_OFFLOAD", "1")).strip().lower() not in (
+        "0", "false", "no", "off",
+    )
+    if not allow_autostart:
+        return False, "Gemini 网页版守护进程 (18796) 未运行且已禁用自动启动"
+    if not _detect_offload_installed():
+        return False, "未检测到本机 Gemini 网页版守护进程 (agent-app-offload)"
+    st_code, data = _start_offload_daemon_sync(wait_timeout_sec=wait_timeout_sec)
+    if 200 <= st_code < 300 and isinstance(data, dict) and data.get("ok"):
+        return True, ""
+    detail = ""
+    if isinstance(data, dict):
+        detail = str(data.get("error") or data.get("detail") or "").strip()
+    return False, detail or "无法自动拉起 Gemini 网页版守护进程 (18796)"
+
+
+def _normalize_gemini_web_error(error_code: str, raw_error: str) -> tuple[str, str, str, str]:
+    """Return `(norm_code, display_error, hint, error_category)` for Gemini Web chat failures."""
+    code = str(error_code or "").strip().upper()
+    raw = str(raw_error or "").strip()
+    if code == "OFFLOAD_PAUSED":
+        code = "PAUSED"
+    if not code and raw:
+        raw_u = raw.upper()
+        for cand in (
+            "APPROVAL_REQUIRED",
+            "LOGIN_REQUIRED",
+            "LOGIN_IN_PROGRESS",
+            "CHALLENGE_REQUIRED",
+            "PAUSED",
+            "CIRCUIT_OPEN",
+            "MODEL_LOCKED",
+            "UPSTREAM_REFUSAL",
+            "UPSTREAM_ERROR",
+            "DOM_LIMIT_HIT",
+            "DAEMON_OFFLINE",
+            "CONTINUE_URL_MISSING",
+            "TASK_TIMEOUT",
+        ):
+            if cand in raw_u:
+                code = cand
+                break
+    info = _GEMINI_WEB_ERROR_HINTS.get(code)
+    if info is not None:
+        title, hint, cat = info
+        if raw and raw != title and title not in raw and len(raw) <= 220:
+            full_err = f"{title}：{raw}。{hint}"
+        else:
+            full_err = f"{title}。{hint}"
+        return code, _sanitize_error_text(full_err), hint, cat
+    clean_raw = _sanitize_error_text(raw) or "Gemini 网页端任务执行失败，请稍后重试。"
+    return (code or "GEMINI_WEB_ERROR"), clean_raw, "请在外包控制台检查 18796 状态后重试。", _classify_run_error(clean_raw)
+
+
+def _build_gemini_web_models_payload(bridge: Any = None) -> dict[str, Any]:
+    """Lightly probe local 18796 daemon (<=2s) and MCP bridge to populate `GET /api/models -> gemini_web`."""
+    daemon_online = False
+    paused = False
+    circuit_tripped = False
+    quota_remaining_pct: float | None = None
+    try:
+        st_code, data = _offload_request_json("GET", "/api/status", None, timeout=2.0)
+        if 200 <= st_code < 300 and isinstance(data, dict):
+            daemon_online = True
+            paused = not bool(data.get("enabled", True))
+            q_obj = data.get("quota") if isinstance(data.get("quota"), dict) else {}
+            circuit_tripped = bool(q_obj.get("circuit_breaker_tripped", False))
+            raw_rem = q_obj.get("remaining_pct")
+            if raw_rem is not None and not isinstance(raw_rem, bool):
+                try:
+                    quota_remaining_pct = round(float(raw_rem), 1)
+                except (TypeError, ValueError):
+                    quota_remaining_pct = None
+    except Exception:
+        daemon_online = False
+
+    mcp_enabled = False
+    mcp_app_name = "AntigravityLocal"
+    mcp_url_fixed = False
+    b = bridge if bridge is not None else _get_gemini_mcp_bridge(create=False)
+    if b is not None:
+        try:
+            mst = b.get_status()
+            if isinstance(mst, dict):
+                mcp_enabled = bool(mst.get("enabled", False))
+                mcp_app_name = str(mst.get("app_name") or "AntigravityLocal").strip() or "AntigravityLocal"
+                mcp_url_fixed = bool(mst.get("public_url_fixed", False))
+        except Exception:
+            pass
+
+    return {
+        "available": bool(daemon_online and not paused and not circuit_tripped),
+        "daemon_online": bool(daemon_online),
+        "paused": bool(paused),
+        "quota_remaining_pct": quota_remaining_pct,
+        "default_model": _GEMINI_WEB_DEFAULT_MODEL,
+        "mcp_enabled": bool(mcp_enabled),
+        "mcp_app_name": mcp_app_name,
+        "mcp_url_fixed": bool(mcp_url_fixed),
+        "mcp_attach_default": bool(mcp_enabled),
+        "modes": [
+            {
+                "id": "task",
+                "label": "任务模式 (Task)",
+                "recommended": True,
+                "supports_auto": False,
+                "supports_thinking": False,
+            },
+            {
+                "id": "chat",
+                "label": "对话模式 (Chat)",
+                "recommended": False,
+                "supports_auto": True,
+                "supports_thinking": True,
+            },
+        ],
+        "models": [
+            {
+                "slug": "4-neon",
+                "name": "4 Neon",
+                "desc": "旗舰深度推理与工程交付（推荐任务模式）",
+                "modes": ["task", "chat"],
+                "chat_warning": True,
+            },
+            {
+                "slug": "4-hydrogen",
+                "name": "4 Hydrogen",
+                "desc": "轻量高速日常对话与分析",
+                "modes": ["task", "chat"],
+                "chat_warning": False,
+            },
+            {
+                "slug": "4-carbon",
+                "name": "4 Carbon",
+                "desc": "高智均衡推理与代码设计",
+                "modes": ["task", "chat"],
+                "chat_warning": False,
+            },
+            {
+                "slug": "auto",
+                "name": "Auto",
+                "desc": "网页端自动路由（仅对话模式支持）",
+                "modes": ["chat"],
+                "chat_warning": False,
+            },
+        ],
+        "thinking_levels": list(_GEMINI_WEB_VALID_THINKING),
+    }
+
+
+def _common_prefix_len(a: str, b: str) -> int:
+    n = min(len(a), len(b))
+    i = 0
+    while i < n and a[i] == b[i]:
+        i += 1
+    return i
+
+
+async def _run_gemini_web_chat(
+    *,
+    run_rec: dict[str, Any],
+    disp_cid: str,
+    run_id: str,
+    is_new: bool,
+    gw_spec: dict[str, Any],
+    prompt: str,
+    display_text: str,
+    valid_att_paths: list[pathlib.Path],
+    use_mcp: bool,
+    mcp_app_name: str,
+    prev_task_id: str,
+    prev_conv_url: str,
+    started_ts: float,
+    started_iso: str,
+    queue_id: str,
+    cancel_evt: threading.Event,
+    async_cancel_evt: asyncio.Event,
+    remote_cancel_sent: list[bool],
+) -> None:
+    """Async non-blocking executor for `gemini-web:*` chats via local 18796 offload daemon."""
+    eff_model = str(gw_spec["id"])
+    err_code = ""
+    err_msg = ""
+    final_resp = ""
+    valid_prev_conv_url = prev_conv_url if _is_valid_gemini_web_conv_url(prev_conv_url) else ""
+    final_conv_url = valid_prev_conv_url
+    turn_got_valid_conv_url = False
+    offload_task_id = ""
+    downloaded_files: list[Any] = []
+    sent_partial = ""
+    last_stage = ""
+    last_progress_broadcast_ts = 0.0
+
+    def _emit_progress(stage_raw: str, elapsed_s: float, partial_text: str = "", output_len: int = 0) -> None:
+        nonlocal last_stage, last_progress_broadcast_ts
+        st_key = str(stage_raw or "running").strip().lower()
+        st_lbl = _GEMINI_WEB_STAGE_LABELS.get(st_key, f"处理中 ({st_key})…" if st_key else "处理中…")
+        run_rec["stage"] = st_key
+        run_rec["stage_label"] = st_lbl
+        now_t = time.monotonic()
+        if st_key == last_stage and (now_t - last_progress_broadcast_ts) < 1.8:
+            return
+        last_stage = st_key
+        last_progress_broadcast_ts = now_t
+        _broadcast_ws({
+            "type": "run_progress",
+            "conversation_id": disp_cid,
+            "run_id": run_id,
+            "stage": st_key,
+            "stage_label": st_lbl,
+            "elapsed_s": round(max(0.0, float(elapsed_s)), 1),
+            "partial_text": partial_text,
+            "output_len": int(output_len or len(partial_text)),
+            "offload_task_id": offload_task_id,
+            "model": eff_model,
+            "provider": "gemini_web",
+        })
+
+    def _emit_partial(partial_text: str, stage_raw: str, elapsed_s: float) -> None:
+        nonlocal sent_partial
+        if not partial_text or partial_text == sent_partial:
+            return
+        st_key = str(stage_raw or "generating").strip().lower()
+        st_lbl = _GEMINI_WEB_STAGE_LABELS.get(st_key, "Gemini 网页端正在生成回复…")
+        run_rec["stage"] = st_key
+        run_rec["stage_label"] = st_lbl
+        if partial_text.startswith(sent_partial):
+            delta = partial_text[len(sent_partial):]
+            replace_flag = False
+            if delta:
+                run_rec["chunks"].append(delta)
+        else:
+            cp = _common_prefix_len(sent_partial, partial_text)
+            delta = partial_text[cp:]
+            replace_flag = True
+            run_rec["chunks"] = [partial_text]
+        sent_partial = partial_text
+        ev_d: dict[str, Any] = {
+            "type": "run_delta",
+            "conversation_id": disp_cid,
+            "run_id": run_id,
+            "delta": delta,
+            "partial_text": partial_text,
+            "stage": st_key,
+            "stage_label": st_lbl,
+            "elapsed_s": round(max(0.0, float(elapsed_s)), 1),
+            "offload_task_id": offload_task_id,
+            "model": eff_model,
+            "provider": "gemini_web",
+        }
+        if replace_flag:
+            ev_d["replace"] = True
+        _broadcast_ws(ev_d)
+
+    async def _send_remote_cancel_if_needed(tid: str) -> None:
+        if not tid or remote_cancel_sent[0]:
+            return
+        remote_cancel_sent[0] = True
+        try:
+            await asyncio.to_thread(_offload_request_json, "POST", f"/api/tasks/{tid}/cancel", {}, timeout=5.0)
+        except Exception:
+            pass
+
+    try:
+        if cancel_evt.is_set() or run_rec.get("canceled"):
+            return
+
+        _emit_progress("starting", 0.0)
+        daemon_ok, daemon_detail = await asyncio.to_thread(_ensure_offload_daemon_running, 8.0)
+        if cancel_evt.is_set() or run_rec.get("canceled"):
+            return
+        if not daemon_ok:
+            err_code = "DAEMON_OFFLINE"
+            err_msg = daemon_detail or "Gemini 网页版守护进程 (18796) 未运行"
+            return
+
+        # Re-validate attachments strictly before forwarding absolute paths to 18796
+        allowed_roots = _get_allowed_file_roots()
+        safe_att_paths: list[str] = []
+        for ap in valid_att_paths:
+            try:
+                rp = ap.resolve()
+            except Exception:
+                continue
+            if rp.is_file() and _is_within_allowed_roots(rp, allowed_roots) and not _is_sensitive_path(rp):
+                safe_att_paths.append(rp.as_posix())
+
+        prompt_text = display_text or ("请查看并分析我上传的附件。" if safe_att_paths else "")
+        first_line = prompt_text.splitlines()[0].strip() if prompt_text.splitlines() else "手机网页版对话"
+        dispatch_payload: dict[str, Any] = {
+            "prompt": prompt_text,
+            "mode": str(gw_spec["mode"]),
+            "model": str(gw_spec["model_name"]),
+            "preferred_model": str(gw_spec["model_name"]),
+            "wait": False,
+            "keep_conversation": True,
+            "source": "mobile_web_chat",
+            "task_summary": first_line[:64] or "手机网页版对话",
+        }
+        if gw_spec["mode"] == "chat" and gw_spec.get("thinking_level"):
+            dispatch_payload["thinking_level"] = str(gw_spec["thinking_level"])
+        if (not is_new) and valid_prev_conv_url:
+            dispatch_payload["conversation_policy"] = "continue"
+            if prev_task_id:
+                dispatch_payload["continue_task_id"] = prev_task_id
+            dispatch_payload["continue_conv_url"] = valid_prev_conv_url
+            dispatch_payload["conv_url"] = valid_prev_conv_url
+        else:
+            dispatch_payload["conversation_policy"] = "fresh"
+        if use_mcp and mcp_app_name:
+            dispatch_payload["mcp_app_name"] = mcp_app_name
+        if safe_att_paths:
+            dispatch_payload["attachment_paths"] = safe_att_paths
+        # REMOTE SECURITY GUARD: never pass target_file_path from mobile web chat
+        dispatch_payload.pop("target_file_path", None)
+
+        st_code, disp_data = await asyncio.to_thread(
+            _offload_request_json,
+            "POST",
+            "/api/tasks/run",
+            dispatch_payload,
+            timeout=15.0,
+        )
+        if st_code == 404:
+            # Backward-compatible fallback if an older 18796 daemon only exposes /api/tasks/dispatch
+            st_code, disp_data = await asyncio.to_thread(
+                _offload_request_json,
+                "POST",
+                "/api/tasks/dispatch",
+                dispatch_payload,
+                timeout=15.0,
+            )
+
+        if st_code == 503 or not isinstance(disp_data, dict):
+            err_code = "DAEMON_OFFLINE"
+            err_msg = str((disp_data or {}).get("error") or "无法连接本机 18796 服务") if isinstance(disp_data, dict) else "无法连接本机 18796 服务"
+            return
+
+        if st_code >= 400 or disp_data.get("ok") is False:
+            err_code = str(disp_data.get("error_code") or disp_data.get("status") or "").strip().upper()
+            err_msg = str(disp_data.get("error_message") or disp_data.get("error") or f"HTTP {st_code}").strip()
+            return
+
+        task_obj = disp_data.get("task") if isinstance(disp_data.get("task"), dict) else {}
+        offload_task_id = str(
+            disp_data.get("task_id")
+            or disp_data.get("id")
+            or task_obj.get("task_id")
+            or task_obj.get("id")
+            or ""
+        ).strip()
+        run_rec["offload_task_id"] = offload_task_id
+
+        if cancel_evt.is_set() or run_rec.get("canceled"):
+            await _send_remote_cancel_if_needed(offload_task_id)
+            return
+
+        if not offload_task_id:
+            # Handle rare synchronous completion payload if returned inline
+            inline_reply = str(disp_data.get("reply") or "").strip()
+            if inline_reply:
+                final_resp = inline_reply
+                cand_inline_url = str(disp_data.get("conv_url") or "").strip()
+                if _is_valid_gemini_web_conv_url(cand_inline_url):
+                    final_conv_url = cand_inline_url
+                    run_rec["remote_conv_url"] = cand_inline_url
+                    turn_got_valid_conv_url = True
+                if isinstance(disp_data.get("downloaded_files"), list):
+                    downloaded_files = list(disp_data.get("downloaded_files") or [])
+                return
+            err_code = "GEMINI_WEB_ERROR"
+            err_msg = "18796 未返回有效的 task_id"
+            return
+
+        # Poll GET /api/tasks/{task_id} asynchronously without blocking the event loop
+        poll_deadline = time.monotonic() + _GEMINI_WEB_POLL_MAX_SEC
+        consec_503 = 0
+        while True:
+            if cancel_evt.is_set() or run_rec.get("canceled"):
+                await _send_remote_cancel_if_needed(offload_task_id)
+                return
+            if time.monotonic() > poll_deadline:
+                await _send_remote_cancel_if_needed(offload_task_id)
+                err_code = "TASK_TIMEOUT"
+                err_msg = "等待 Gemini 网页端响应超时"
+                return
+
+            p_code, p_data = await asyncio.to_thread(
+                _offload_request_json,
+                "GET",
+                f"/api/tasks/{offload_task_id}",
+                None,
+                timeout=8.0,
+            )
+            if cancel_evt.is_set() or run_rec.get("canceled"):
+                await _send_remote_cancel_if_needed(offload_task_id)
+                return
+
+            if p_code == 503 or not isinstance(p_data, dict):
+                consec_503 += 1
+                if consec_503 >= 5:
+                    err_code = "DAEMON_OFFLINE"
+                    err_msg = "轮询期间与本机 18796 服务断开连接"
+                    return
+            else:
+                consec_503 = 0
+                t_info = p_data.get("task") if isinstance(p_data.get("task"), dict) else {}
+                t_status = str(p_data.get("status") or t_info.get("status") or "").strip().lower()
+                t_stage = str(p_data.get("stage") or t_info.get("stage") or t_status or "running").strip()
+                t_elapsed = float(
+                    p_data.get("elapsed_s")
+                    if p_data.get("elapsed_s") is not None
+                    else (t_info.get("elapsed_s") if t_info.get("elapsed_s") is not None else (time.time() - started_ts))
+                )
+                t_partial = str(p_data.get("partial_text") or t_info.get("partial_text") or "")
+                t_out_len = int(p_data.get("output_len") or t_info.get("output_len") or len(t_partial) or 0)
+                t_conv_url = str(p_data.get("conv_url") or t_info.get("conv_url") or "").strip()
+                if _is_valid_gemini_web_conv_url(t_conv_url):
+                    final_conv_url = t_conv_url
+                    run_rec["remote_conv_url"] = t_conv_url
+                    turn_got_valid_conv_url = True
+
+                if t_partial:
+                    _emit_partial(t_partial, t_stage, t_elapsed)
+                if t_status in ("ok", "done", "completed", "success"):
+                    raw_reply = str(
+                        p_data.get("reply")
+                        or t_info.get("reply")
+                        or p_data.get("output_preview")
+                        or t_info.get("output_preview")
+                        or t_partial
+                        or "".join(run_rec.get("chunks") or [])
+                    )
+                    final_resp = _clean_assistant_text(raw_reply)
+                    raw_dls = p_data.get("downloaded_files")
+                    if not isinstance(raw_dls, list):
+                        raw_dls = t_info.get("downloaded_files")
+                    if isinstance(raw_dls, list):
+                        downloaded_files = list(raw_dls)
+                    if final_resp and final_resp != sent_partial:
+                        _emit_partial(final_resp, "done", t_elapsed)
+                    return
+                if t_status in ("cancelled", "canceled"):
+                    run_rec["canceled"] = True
+                    if not run_rec.get("cancel_reason"):
+                        run_rec["cancel_reason"] = "user"
+                    return
+                if t_status in ("error", "failed", "circuit_open", "paused", "approval_required", "login_required", "challenge_required", "model_locked", "upstream_refusal"):
+                    err_code = str(
+                        p_data.get("error_code")
+                        or t_info.get("error_code")
+                        or (t_status.upper() if t_status not in ("error", "failed") else "")
+                    ).strip().upper()
+                    err_msg = str(
+                        p_data.get("error_message")
+                        or t_info.get("error_message")
+                        or p_data.get("error")
+                        or t_info.get("error")
+                        or "Gemini 网页端任务执行失败"
+                    ).strip()
+                    return
+
+                _emit_progress(t_stage, t_elapsed, t_partial, t_out_len)
+
+            poll_iv = float(_GEMINI_WEB_POLL_INTERVAL_SEC)
+            if (time.time() - started_ts) > 12.0 and poll_iv >= 0.5:
+                poll_iv = min(1.5, poll_iv * 1.4)
+            try:
+                await asyncio.wait_for(async_cancel_evt.wait(), timeout=max(0.01, poll_iv))
+            except asyncio.TimeoutError:
+                pass
+    except asyncio.CancelledError:
+        run_rec["canceled"] = True
+        await _send_remote_cancel_if_needed(offload_task_id)
+        raise
+    except Exception as exc:
+        if not cancel_evt.is_set() and not run_rec.get("canceled"):
+            err_code = "GEMINI_WEB_ERROR"
+            err_msg = str(exc)
+    finally:
+        run_rec["running"] = False
+        if not final_resp:
+            final_resp = _clean_assistant_text("".join(run_rec.get("chunks") or []))
+        end_iso = _utc_now_iso_ms()
+        is_canceled_gw = bool(run_rec.get("canceled") or cancel_evt.is_set())
+        cancel_reason = str(run_rec.get("cancel_reason") or ("user" if is_canceled_gw else ""))
+
+        if cancel_reason != "delete":
+            meta_cur = _load_gemini_web_meta(disp_cid)
+            meta_upd = dict(meta_cur) if isinstance(meta_cur, dict) else {}
+            meta_upd["cid"] = disp_cid
+            meta_upd["provider"] = "gemini_web"
+            meta_upd["model"] = eff_model
+            meta_upd["mcp_enabled"] = bool(use_mcp)
+            has_valid_conv = _is_valid_gemini_web_conv_url(final_conv_url)
+            turn_succeeded = (not is_canceled_gw) and (not err_code) and (not err_msg)
+            if has_valid_conv:
+                meta_upd["remote_conv_url"] = final_conv_url
+                if offload_task_id and (turn_succeeded or turn_got_valid_conv_url):
+                    meta_upd["last_offload_task_id"] = offload_task_id
+            else:
+                if not _is_valid_gemini_web_conv_url(meta_upd.get("remote_conv_url") or ""):
+                    meta_upd["remote_conv_url"] = ""
+                    meta_upd["last_offload_task_id"] = ""
+            if not meta_upd.get("created_at"):
+                meta_upd["created_at"] = started_iso
+            if not meta_upd.get("title") and display_text:
+                meta_upd["title"] = display_text.splitlines()[0].strip()[:48]
+            meta_upd["updated_at"] = end_iso
+            await asyncio.to_thread(_save_gemini_web_meta, disp_cid, meta_upd)
+
+            if final_resp and (not err_code or is_canceled_gw):
+                try:
+                    await asyncio.to_thread(
+                        _append_gemini_web_turn_to_transcript,
+                        disp_cid,
+                        display_text,
+                        valid_att_paths,
+                        eff_model,
+                        final_resp,
+                        started_iso,
+                        end_iso,
+                        remote_conv_url=final_conv_url,
+                        offload_task_id=offload_task_id,
+                        mcp_enabled=use_mcp,
+                        downloaded_files=downloaded_files,
+                        interrupted=is_canceled_gw,
+                    )
+                except Exception:
+                    pass
+            try:
+                tm_latest = await asyncio.to_thread(_latest_conv_transcript_mtime, [disp_cid])
+                set_conv_model_selection(disp_cid, eff_model, transcript_mtime=tm_latest)
+            except Exception:
+                pass
+
+        with _ACTIVE_RUNS_LOCK:
+            if _ACTIVE_RUNS.get(disp_cid) is run_rec:
+                _ACTIVE_RUNS.pop(disp_cid, None)
+
+        turn_dur_ms = _calc_duration_ms(started_iso, end_iso)
+        end_q_snap = get_conv_queue_snapshot(disp_cid)
+        should_drain = False
+
+        if is_canceled_gw:
+            gw_persisted = bool(final_resp and cancel_reason != "delete")
+            _broadcast_ws({
+                "type": "run_canceled",
+                "conversation_id": disp_cid,
+                "run_id": run_id,
+                "queue_id": str(queue_id or ""),
+                "reason": cancel_reason or "user",
+                "interrupted": (cancel_reason == "interrupt"),
+                "response": final_resp,
+                "tools": [],
+                "thinking": "",
+                "started_at": started_iso,
+                "completed_at": end_iso,
+                "duration_ms": turn_dur_ms,
+                "model": eff_model,
+                "provider": "gemini_web",
+                "offload_task_id": offload_task_id,
+                "remote_conv_url": final_conv_url,
+                "timestamp": end_iso,
+                "has_partial": bool(final_resp),
+                "had_output": bool(final_resp),
+                "persisted": gw_persisted,
+                "prompt": _cap_cancel_prompt(display_text or prompt),
+                "queue": end_q_snap,
+            })
+            if cancel_reason == "interrupt":
+                should_drain = True
+        elif err_code or err_msg:
+            norm_code, norm_err, norm_hint, norm_cat = _normalize_gemini_web_error(err_code, err_msg)
+            _broadcast_ws({
+                "type": "run_error",
+                "conversation_id": disp_cid,
+                "run_id": run_id,
+                "queue_id": str(queue_id or ""),
+                "error": norm_err,
+                "error_code": norm_code,
+                "hint": norm_hint,
+                "error_category": norm_cat,
+                "prompt": str(run_rec.get("prompt") or ""),
+                "attachments": [str(ap.as_posix()) for ap in valid_att_paths],
+                "model": eff_model,
+                "provider": "gemini_web",
+                "offload_task_id": offload_task_id,
+                "remote_conv_url": final_conv_url,
+                "swarm_mode": False,
+                "queue": end_q_snap,
+            })
+            should_drain = norm_code not in (
+                "APPROVAL_REQUIRED",
+                "LOGIN_REQUIRED",
+                "LOGIN_IN_PROGRESS",
+                "CHALLENGE_REQUIRED",
+                "PAUSED",
+                "CIRCUIT_OPEN",
+                "MODEL_LOCKED",
+                "DAEMON_OFFLINE",
+            )
+        else:
+            _broadcast_ws({
+                "type": "run_done",
+                "conversation_id": disp_cid,
+                "run_id": run_id,
+                "queue_id": str(queue_id or ""),
+                "response": final_resp,
+                "tools": [],
+                "thinking": "",
+                "started_at": started_iso,
+                "completed_at": end_iso,
+                "duration_ms": turn_dur_ms,
+                "model": eff_model,
+                "provider": "gemini_web",
+                "engine": "gemini_web",
+                "remote_conv_url": final_conv_url,
+                "offload_task_id": offload_task_id,
+                "mcp_enabled": bool(use_mcp),
+                "downloaded_files": downloaded_files,
+                "has_pending_question": False,
+                "timestamp": end_iso,
+                "queue": end_q_snap,
+            })
+            should_drain = True
+
+        if should_drain and get_conv_queue_snapshot(disp_cid):
+            threading.Thread(
+                target=_drain_next_queued_run,
+                args=(disp_cid,),
+                name=f"queue-drain-{disp_cid[:8]}",
+                daemon=True,
+            ).start()
+
+
+def _start_gemini_web_chat_run(
+    requested_cid: str,
+    prompt: str,
+    model: str,
+    valid_att_paths: list[pathlib.Path],
+    queue_id: str = "",
+    trigger_mode: str = "normal",
+    gemini_web_use_mcp: bool | None = None,
+) -> dict[str, Any]:
+    """Start an asynchronous `gemini-web:*` chat turn backed by local 18796 daemon."""
+    global _PENDING_SPAWNS
+    gw_spec = _parse_gemini_web_model(model)
+    if gw_spec is None:
+        return {"ok": False, "error": f"无效的 Gemini 网页版模型 ID: {model}"}
+
+    eff_model = str(gw_spec["id"])
+    req_cid = str(requested_cid or "").strip()
+    is_new = (not req_cid) or req_cid == "__new__" or req_cid.startswith("pending-")
+    disp_cid = str(uuid.uuid4()) if is_new else req_cid
+    display_text = prompt.strip()
+    if not display_text and not valid_att_paths:
+        return {"ok": False, "error": "消息内容不能为空"}
+
+    att_metas = [_build_attachment_meta(ap) for ap in valid_att_paths]
+    img_metas = [dict(a) for a in att_metas if isinstance(a, dict) and a.get("is_image")]
+
+    # Determine MCP attachment setting (explicit request flag overrides bridge default)
+    bridge = _get_gemini_mcp_bridge(create=False)
+    mcp_status: dict[str, Any] = {}
+    if bridge is not None:
+        try:
+            st_obj = bridge.get_status()
+            if isinstance(st_obj, dict):
+                mcp_status = st_obj
+        except Exception:
+            mcp_status = {}
+    default_mcp_enabled = bool(mcp_status.get("enabled", False))
+    mcp_app_name = str(mcp_status.get("app_name") or "AntigravityLocal").strip() or "AntigravityLocal"
+    use_mcp = default_mcp_enabled if gemini_web_use_mcp is None else bool(gemini_web_use_mcp)
+
+    run_id = uuid.uuid4().hex[:10]
+    started_ts = time.time()
+    started_iso = datetime.fromtimestamp(started_ts, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+    with _ACTIVE_RUNS_LOCK:
+        active_cnt = len({id(v) for v in _ACTIVE_RUNS.values() if v.get("running")}) + _PENDING_SPAWNS
+        if active_cnt >= _MAX_CONCURRENT_RUNS:
+            return {"ok": False, "error": f"当前并发任务数已达上限（{_MAX_CONCURRENT_RUNS}），请等待任务完成或停止后再试"}
+        _PENDING_SPAWNS += 1
+
+    try:
+        start_cids = _expand_cid_candidates_list([disp_cid]) if (not is_new and disp_cid) else []
+        owned_st_key, owned_st_ts, already_canceled = _ensure_starting_entry_if_absent(start_cids, disp_cid, display_text)
+        if already_canceled:
+            return _abort_starting_run(
+                start_cids=start_cids,
+                disp_cid=disp_cid,
+                run_id=run_id,
+                queue_id=queue_id,
+                trigger_mode=trigger_mode,
+                eff_model=eff_model,
+                prompt=prompt,
+                display_text=display_text,
+                started_iso=started_iso,
+                provider="gemini_web",
+                engine="gemini_web",
+            )
+
+        prev_meta = _load_gemini_web_meta(disp_cid) if not is_new else {}
+        raw_prev_conv_url = str(prev_meta.get("remote_conv_url") or "").strip()
+        prev_conv_url = raw_prev_conv_url if _is_valid_gemini_web_conv_url(raw_prev_conv_url) else ""
+        prev_task_id = str(prev_meta.get("last_offload_task_id") or "").strip() if prev_conv_url else ""
+
+        meta_out = dict(prev_meta) if isinstance(prev_meta, dict) else {}
+        meta_out.update({
+            "cid": disp_cid,
+            "provider": "gemini_web",
+            "model": eff_model,
+            "mcp_enabled": bool(use_mcp),
+            "updated_at": started_iso,
+        })
+        if not meta_out.get("created_at"):
+            meta_out["created_at"] = started_iso
+        if not meta_out.get("title") and display_text:
+            meta_out["title"] = display_text.splitlines()[0].strip()[:48]
+        meta_out.setdefault("remote_conv_url", prev_conv_url)
+        meta_out.setdefault("last_offload_task_id", prev_task_id)
+        _save_gemini_web_meta(disp_cid, meta_out)
+        if is_new:
+            register_mobile_own_cid(disp_cid)
+        set_conv_model_selection(disp_cid, eff_model)
+
+        cancel_evt = threading.Event()
+        remote_cancel_sent = [False]
+        async_evt_box: list[tuple[asyncio.AbstractEventLoop, asyncio.Event] | None] = [None]
+
+        run_rec: dict[str, Any] = {
+            "run_id": run_id,
+            "queue_id": str(queue_id or ""),
+            "trigger_mode": str(trigger_mode or "normal"),
+            "cid": disp_cid,
+            "display_cid": disp_cid,
+            "proc": None,
+            "prompt": prompt,
+            "display_text": display_text,
+            "attachments": att_metas,
+            "images": img_metas,
+            "model": eff_model,
+            "provider": "gemini_web",
+            "engine": "gemini_web",
+            "mcp_enabled": bool(use_mcp),
+            "offload_task_id": "",
+            "remote_conv_url": prev_conv_url,
+            "stage": "starting",
+            "stage_label": _GEMINI_WEB_STAGE_LABELS["starting"],
+            "swarm_mode": False,
+            "tools": [],
+            "chunks": [],
+            "thinking_chunks": [],
+            "running": True,
+            "canceled": False,
+            "cancel_reason": "",
+            "started_at": started_ts,
+            "started_at_iso": started_iso,
+            "stderr": "",
+        }
+
+        def _gw_cancel() -> None:
+            cancel_evt.set()
+            pair = async_evt_box[0]
+            if pair is not None:
+                lp, ev = pair
+                try:
+                    lp.call_soon_threadsafe(ev.set)
+                except Exception:
+                    pass
+            tid = str(run_rec.get("offload_task_id") or "").strip()
+            if tid and not remote_cancel_sent[0]:
+                remote_cancel_sent[0] = True
+                threading.Thread(
+                    target=_offload_request_json,
+                    args=("POST", f"/api/tasks/{tid}/cancel", {}),
+                    kwargs={"timeout": 5.0},
+                    name=f"gw-cancel-{run_id}",
+                    daemon=True,
+                ).start()
+
+        run_rec["acp_cancel"] = _gw_cancel
+
+        aborted_gw_start = False
+        with _ACTIVE_RUNS_LOCK:
+            if _is_starting_canceled_unlocked(start_cids):
+                aborted_gw_start = True
+            else:
+                _ACTIVE_RUNS[disp_cid] = run_rec
+                for k_st in start_cids:
+                    _STARTING_CIDS.pop(k_st, None)
+        _release_owned_starting_entry(owned_st_key, owned_st_ts)
+        if aborted_gw_start:
+            return _abort_starting_run(
+                start_cids=start_cids,
+                disp_cid=disp_cid,
+                run_id=run_id,
+                queue_id=queue_id,
+                trigger_mode=trigger_mode,
+                eff_model=eff_model,
+                prompt=prompt,
+                display_text=display_text,
+                started_iso=started_iso,
+                run_rec=run_rec,
+                provider="gemini_web",
+                engine="gemini_web",
+            )
+
+        start_q_snap = get_conv_queue_snapshot(disp_cid)
+        _broadcast_ws({
+            "type": "run_init" if is_new else "run_start",
+            "conversation_id": disp_cid,
+            "run_id": run_id,
+            "queue_id": str(queue_id or ""),
+            "mode": str(trigger_mode or "normal"),
+            "prompt": prompt,
+            "display_text": display_text,
+            "attachments": att_metas,
+            "images": img_metas,
+            "swarm_mode": False,
+            "model": eff_model,
+            "provider": "gemini_web",
+            "engine": "gemini_web",
+            "mcp_enabled": bool(use_mcp),
+            "timestamp": started_iso,
+            "queue": start_q_snap,
+        })
+
+        async def _launch_coro() -> None:
+            a_evt = asyncio.Event()
+            async_evt_box[0] = (asyncio.get_running_loop(), a_evt)
+            if cancel_evt.is_set() or run_rec.get("canceled"):
+                a_evt.set()
+            await _run_gemini_web_chat(
+                run_rec=run_rec,
+                disp_cid=disp_cid,
+                run_id=run_id,
+                is_new=is_new,
+                gw_spec=gw_spec,
+                prompt=prompt,
+                display_text=display_text,
+                valid_att_paths=valid_att_paths,
+                use_mcp=use_mcp,
+                mcp_app_name=mcp_app_name,
+                prev_task_id=prev_task_id,
+                prev_conv_url=prev_conv_url,
+                started_ts=started_ts,
+                started_iso=started_iso,
+                queue_id=queue_id,
+                cancel_evt=cancel_evt,
+                async_cancel_evt=a_evt,
+                remote_cancel_sent=remote_cancel_sent,
+            )
+
+        target_loop = _LOOP
+        if target_loop is not None and target_loop.is_running():
+            asyncio.run_coroutine_threadsafe(_launch_coro(), target_loop)
+        else:
+            def _fallback_runner() -> None:
+                try:
+                    asyncio.run(_launch_coro())
+                except Exception:
+                    pass
+            threading.Thread(target=_fallback_runner, name=f"gweb-chat-{run_id}", daemon=True).start()
+
+        return {
+            "ok": True,
+            "conversation_id": disp_cid,
+            "run_id": run_id,
+            "queue_id": str(queue_id or ""),
+            "mode": str(trigger_mode or "normal"),
+            "created_new": bool(is_new),
+            "model": eff_model,
+            "provider": "gemini_web",
+            "engine": "gemini_web",
+            "mcp_enabled": bool(use_mcp),
+            "queue": start_q_snap,
+        }
+    finally:
+        with _ACTIVE_RUNS_LOCK:
+            _PENDING_SPAWNS = max(0, _PENDING_SPAWNS - 1)
+
+
 _ACP_MODEL_ALIASES: dict[str, str] = {
     "gemini-pro-orchestrator-g1-pro": "gemini-pro-orchestrator",
     "claude-opus-5-5-thinking": "claude-opus-5-5-high",
@@ -12049,11 +14630,48 @@ def _start_acp_chat_run(
     """
     import queue as _q
 
+    run_id = uuid.uuid4().hex[:10]
+    pending_key = f"pending-{run_id}"
+    canonical_disp = source_desktop_cid or resume_cli_cid
+    started_ts = time.time()
+    started_iso = datetime.fromtimestamp(started_ts, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    display_text = prompt.strip()
+    start_cids = _expand_cid_candidates_list([source_desktop_cid, resume_cli_cid])
+    owned_st_key, owned_st_ts, already_canceled = _ensure_starting_entry_if_absent(start_cids, canonical_disp, display_text)
+    if already_canceled:
+        return _abort_starting_run(
+            start_cids=start_cids,
+            disp_cid=canonical_disp,
+            run_id=run_id,
+            queue_id=queue_id,
+            trigger_mode=trigger_mode,
+            eff_model=eff_model,
+            prompt=prompt,
+            display_text=display_text,
+            started_iso=started_iso,
+            aliased_cid=resume_cli_cid,
+        )
+
     acp_cmd = [agy_bin, "acp"]
     if eff_perm_mode == "bypass":
         acp_cmd.append("--dangerously-skip-permissions")
     elif eff_perm_mode == "ask":
         acp_cmd.extend(["--cli_dir_name", _ensure_mobile_ask_profile()])
+
+    if _is_starting_canceled(start_cids):
+        _release_owned_starting_entry(owned_st_key, owned_st_ts)
+        return _abort_starting_run(
+            start_cids=start_cids,
+            disp_cid=canonical_disp,
+            run_id=run_id,
+            queue_id=queue_id,
+            trigger_mode=trigger_mode,
+            eff_model=eff_model,
+            prompt=prompt,
+            display_text=display_text,
+            started_iso=started_iso,
+            aliased_cid=resume_cli_cid,
+        )
 
     try:
         proc = subprocess.Popen(
@@ -12070,22 +14688,34 @@ def _start_acp_chat_run(
             creationflags=_NO_WINDOW,
         )
     except Exception:
+        _release_owned_starting_entry(owned_st_key, owned_st_ts)
         return None
+
+    _register_starting_proc(start_cids, proc)
+    if _is_starting_canceled(start_cids):
+        _release_owned_starting_entry(owned_st_key, owned_st_ts)
+        return _abort_starting_run(
+            start_cids=start_cids,
+            disp_cid=canonical_disp,
+            run_id=run_id,
+            queue_id=queue_id,
+            trigger_mode=trigger_mode,
+            eff_model=eff_model,
+            prompt=prompt,
+            display_text=display_text,
+            started_iso=started_iso,
+            proc=proc,
+            aliased_cid=resume_cli_cid,
+        )
 
     write_lock = threading.Lock()
     rpc_lock = threading.Lock()
     rpc_seq = 0
     rpc_pending: dict[int, _q.Queue[dict[str, Any]]] = {}
-    run_id = uuid.uuid4().hex[:10]
     delta_coalescer = _DeltaCoalescer(run_id)
-    pending_key = f"pending-{run_id}"
-    canonical_disp = source_desktop_cid or resume_cli_cid
     stderr_lines: collections.deque[str] = collections.deque(maxlen=40)
     tool_idx_by_id: dict[str, int] = {}
 
-    started_ts = time.time()
-    started_iso = datetime.fromtimestamp(started_ts, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-    display_text = prompt.strip()
     img_metas = [dict(a) for a in att_metas if isinstance(a, dict) and a.get("is_image")]
     run_rec: dict[str, Any] = {
         "run_id": run_id,
@@ -12454,7 +15084,25 @@ def _start_acp_chat_run(
         },
         timeout=25.0,
     )
+    if _is_starting_canceled(start_cids):
+        _release_owned_starting_entry(owned_st_key, owned_st_ts)
+        return _abort_starting_run(
+            start_cids=start_cids,
+            disp_cid=canonical_disp,
+            run_id=run_id,
+            queue_id=queue_id,
+            trigger_mode=trigger_mode,
+            eff_model=eff_model,
+            prompt=prompt,
+            display_text=display_text,
+            started_iso=started_iso,
+            proc=proc,
+            run_rec=run_rec,
+            aliased_cid=resume_cli_cid,
+        )
     if not isinstance(init_resp, dict) or "error" in init_resp:
+        _unregister_starting_proc(start_cids, proc)
+        _release_owned_starting_entry(owned_st_key, owned_st_ts)
         _terminate_proc_safely(proc)
         return None
 
@@ -12468,19 +15116,50 @@ def _start_acp_chat_run(
     else:
         sess_resp = _acp_rpc("session/new", sess_params, timeout=20.0)
 
+    if _is_starting_canceled(start_cids):
+        _cand_acp_sid = resume_cli_cid
+        if isinstance(sess_resp, dict) and isinstance(sess_resp.get("result"), dict):
+            _cand_acp_sid = str(sess_resp["result"].get("sessionId") or resume_cli_cid).strip()
+        _release_owned_starting_entry(owned_st_key, owned_st_ts)
+        return _abort_starting_run(
+            start_cids=start_cids,
+            disp_cid=source_desktop_cid or _cand_acp_sid or canonical_disp,
+            run_id=run_id,
+            queue_id=queue_id,
+            trigger_mode=trigger_mode,
+            eff_model=eff_model,
+            prompt=prompt,
+            display_text=display_text,
+            started_iso=started_iso,
+            proc=proc,
+            close_session_fn=(lambda: _acp_rpc("session/close", {"sessionId": _cand_acp_sid}, timeout=1.5)) if (_cand_acp_sid and proc.poll() is None) else None,
+            run_rec=run_rec,
+            aliased_cid=_cand_acp_sid,
+        )
+
     if not isinstance(sess_resp, dict) or "error" in sess_resp or not isinstance(sess_resp.get("result"), dict):
+        _unregister_starting_proc(start_cids, proc)
+        _release_owned_starting_entry(owned_st_key, owned_st_ts)
         _terminate_proc_safely(proc)
         return None
 
     s_res = sess_resp["result"]
     bound_cid = str(s_res.get("sessionId") or resume_cli_cid).strip()
     if not bound_cid:
+        _unregister_starting_proc(start_cids, proc)
+        _release_owned_starting_entry(owned_st_key, owned_st_ts)
         _terminate_proc_safely(proc)
         return None
 
     disp_cid = source_desktop_cid or bound_cid
     run_rec["cid"] = bound_cid
     run_rec["display_cid"] = disp_cid
+    start_cids = _normalize_cid_list([*start_cids, bound_cid, disp_cid])
+    _register_starting_proc(start_cids, proc)
+
+    def _close_acp_session_safely() -> None:
+        if proc.poll() is None and bound_cid:
+            _acp_rpc("session/close", {"sessionId": bound_cid}, timeout=1.5)
 
     models_obj = s_res.get("models") if isinstance(s_res.get("models"), dict) else {}
     avail_model_ids = {
@@ -12491,6 +15170,23 @@ def _start_acp_chat_run(
     acp_current_model = str(models_obj.get("currentModelId") or "").strip()
     acp_model = _resolve_acp_model_id(eff_model, avail_model_ids)
     set_model_resp = _acp_rpc("session/set_model", {"sessionId": bound_cid, "modelId": acp_model}, timeout=12.0)
+    if _is_starting_canceled(start_cids):
+        _release_owned_starting_entry(owned_st_key, owned_st_ts)
+        return _abort_starting_run(
+            start_cids=start_cids,
+            disp_cid=disp_cid,
+            run_id=run_id,
+            queue_id=queue_id,
+            trigger_mode=trigger_mode,
+            eff_model=eff_model,
+            prompt=prompt,
+            display_text=display_text,
+            started_iso=started_iso,
+            proc=proc,
+            close_session_fn=_close_acp_session_safely,
+            run_rec=run_rec,
+            aliased_cid=bound_cid,
+        )
     set_model_err = ""
     if not isinstance(set_model_resp, dict):
         set_model_err = "invalid set_model response"
@@ -12506,14 +15202,18 @@ def _start_acp_chat_run(
             _acp_rpc("session/close", {"sessionId": bound_cid}, timeout=3.0)
         except Exception:
             pass
+        _unregister_starting_proc(start_cids, proc)
+        _release_owned_starting_entry(owned_st_key, owned_st_ts)
         _terminate_proc_safely(proc)
         hub_info = discover_desktop_hub_status(timeout=1.2)
         hub_has_model = acp_model in set(hub_info.get("available_model_ids") or [])
         if hub_info.get("ok") and hub_has_model:
+            hub_email = str(hub_info.get("email") or "").strip()
+            hub_email_hint = f"（桌面端账号：{hub_email}）" if hub_email else ""
             err_msg = (
-                f"模型 {acp_model} 在当前 agy CLI 系统凭据中不可用（桌面端 Antigravity 支持该模型，"
-                f"但共享凭据可能已被 Antigravity IDE 切换为其他账号，当前默认回退为 {acp_current_model or 'unknown'}）。"
-                "已阻止自动降级调用以免误耗免费额度，请先在 Antigravity Desktop / IDE 保持同一主账号登录。"
+                f"模型 {acp_model} 在当前 agy CLI 系统凭据中不可用（桌面端 Antigravity 支持该模型{hub_email_hint}，"
+                f"但 agy CLI 共享凭据当前登录了其他账号，仅可用 {acp_current_model or 'unknown'} 等基础模型）。"
+                "已阻止自动降级调用，请在终端运行 agy 切换登录同一主账号，或保持桌面端与 CLI 登录账号一致。"
             )
         else:
             detail_part = f"（{set_model_err}）" if set_model_err else ""
@@ -12548,6 +15248,23 @@ def _start_acp_chat_run(
                 break
     if target_mode:
         _acp_rpc("session/set_mode", {"sessionId": bound_cid, "modeId": target_mode}, timeout=10.0)
+        if _is_starting_canceled(start_cids):
+            _release_owned_starting_entry(owned_st_key, owned_st_ts)
+            return _abort_starting_run(
+                start_cids=start_cids,
+                disp_cid=disp_cid,
+                run_id=run_id,
+                queue_id=queue_id,
+                trigger_mode=trigger_mode,
+                eff_model=eff_model,
+                prompt=prompt,
+                display_text=display_text,
+                started_iso=started_iso,
+                proc=proc,
+                close_session_fn=_close_acp_session_safely,
+                run_rec=run_rec,
+                aliased_cid=bound_cid,
+            )
 
     if source_desktop_cid and source_desktop_cid != bound_cid:
         set_desktop_cli_alias(source_desktop_cid, bound_cid)
@@ -12556,10 +15273,41 @@ def _start_acp_chat_run(
             set_desktop_bridge_watermark(bound_cid, pending_watermark)
     elif is_new or not source_desktop_cid:
         register_mobile_own_cid(bound_cid)
+    set_conv_model_selection(
+        disp_cid,
+        eff_model,
+        str(orchestrator_planner or ""),
+        str(orchestrator_executor or ""),
+        aliased_cid=bound_cid,
+    )
 
+    aborted_acp_start = False
     with _ACTIVE_RUNS_LOCK:
-        _ACTIVE_RUNS[bound_cid] = run_rec
-        _ACTIVE_RUNS[disp_cid] = run_rec
+        if _is_starting_canceled_unlocked(start_cids):
+            aborted_acp_start = True
+        else:
+            _ACTIVE_RUNS[bound_cid] = run_rec
+            _ACTIVE_RUNS[disp_cid] = run_rec
+            for k_st in start_cids:
+                _STARTING_CIDS.pop(k_st, None)
+    _unregister_starting_proc(start_cids, proc)
+    _release_owned_starting_entry(owned_st_key, owned_st_ts)
+    if aborted_acp_start:
+        return _abort_starting_run(
+            start_cids=start_cids,
+            disp_cid=disp_cid,
+            run_id=run_id,
+            queue_id=queue_id,
+            trigger_mode=trigger_mode,
+            eff_model=eff_model,
+            prompt=prompt,
+            display_text=display_text,
+            started_iso=started_iso,
+            proc=proc,
+            close_session_fn=_close_acp_session_safely,
+            run_rec=run_rec,
+            aliased_cid=bound_cid,
+        )
     _migrate_conv_queue(pending_key, disp_cid)
 
     start_q_snap = get_conv_queue_snapshot(disp_cid)
@@ -12588,23 +15336,26 @@ def _start_acp_chat_run(
         final_resp = ""
         usage: dict[str, Any] = {}
         prompt_err = ""
+        prompt_dispatched = False
         activity_mon.touch()
         try:
-            pr = _acp_rpc(
-                "session/prompt",
-                {"sessionId": bound_cid, "prompt": [{"type": "text", "text": full_prompt}]},
-                activity_monitor=activity_mon,
-            )
-            if isinstance(pr, dict) and "error" in pr:
-                err_o = pr.get("error") if isinstance(pr.get("error"), dict) else {}
-                prompt_err = str(err_o.get("message") or pr["error"] or "ACP execution error")
-            elif isinstance(pr, dict) and isinstance(pr.get("result"), dict):
-                raw_u = pr["result"].get("usage")
-                if isinstance(raw_u, dict):
-                    usage = dict(raw_u)
-                if str(pr["result"].get("stopReason") or "").lower() == "cancelled" and not run_rec.get("canceled"):
-                    run_rec["canceled"] = True
-                    run_rec["cancel_reason"] = "user"
+            if not run_rec.get("canceled"):
+                prompt_dispatched = True
+                pr = _acp_rpc(
+                    "session/prompt",
+                    {"sessionId": bound_cid, "prompt": [{"type": "text", "text": full_prompt}]},
+                    activity_monitor=activity_mon,
+                )
+                if isinstance(pr, dict) and "error" in pr:
+                    err_o = pr.get("error") if isinstance(pr.get("error"), dict) else {}
+                    prompt_err = str(err_o.get("message") or pr["error"] or "ACP execution error")
+                elif isinstance(pr, dict) and isinstance(pr.get("result"), dict):
+                    raw_u = pr["result"].get("usage")
+                    if isinstance(raw_u, dict):
+                        usage = dict(raw_u)
+                    if str(pr["result"].get("stopReason") or "").lower() == "cancelled" and not run_rec.get("canceled"):
+                        run_rec["canceled"] = True
+                        run_rec["cancel_reason"] = "user"
         except Exception as exc:
             prompt_err = str(exc)
         finally:
@@ -12644,6 +15395,15 @@ def _start_acp_chat_run(
 
             delta_coalescer.flush(close=True)
             cancel_reason = str(run_rec.get("cancel_reason") or ("user" if is_canceled_acp else ""))
+            if cancel_reason != "delete" and cid_end != pending_key:
+                set_conv_model_selection(
+                    cid_end,
+                    eff_model,
+                    str(orchestrator_planner or ""),
+                    str(orchestrator_executor or ""),
+                    aliased_cid=bound_cid,
+                    transcript_mtime=_latest_conv_transcript_mtime([cid_end, bound_cid]),
+                )
             end_q_snap = get_conv_queue_snapshot(cid_end)
             alias_end = bound_cid if (bound_cid and bound_cid != cid_end) else ""
             should_drain = False
@@ -12667,6 +15427,7 @@ def _start_acp_chat_run(
                         cancel_reason=cancel_reason or "user",
                         segments=acp_segs,
                     )
+                acp_had_output = bool(final_resp or norm_acp_tools or final_acp_thinking)
                 ev_c: dict[str, Any] = {
                     "type": "run_canceled",
                     "conversation_id": cid_end,
@@ -12685,9 +15446,13 @@ def _start_acp_chat_run(
                     "duration_ms": acp_turn_dur_ms,
                     "model": eff_model,
                     "timestamp": end_iso,
-                    "has_partial": bool(final_resp or norm_acp_tools or final_acp_thinking),
+                    "has_partial": acp_had_output,
+                    "had_output": acp_had_output,
+                    "prompt": _cap_cancel_prompt(display_text or prompt),
                     "queue": end_q_snap,
                 }
+                if not prompt_dispatched:
+                    ev_c["persisted"] = False
                 if acp_segs:
                     ev_c["segments"] = acp_segs
                 if alias_end:
@@ -12815,6 +15580,7 @@ def start_cli_chat_run(
     orchestrator_planner: str | None = None,
     orchestrator_executor: str | None = None,
     offload_mode: str = "auto",
+    gemini_web_use_mcp: bool | None = None,
 ) -> dict[str, Any]:
     global _PENDING_SPAWNS
 
@@ -12852,6 +15618,18 @@ def start_cli_chat_run(
     valid_att_paths, att_err = _validate_chat_attachments(attachments)
     if valid_att_paths is None:
         return {"ok": False, "error": att_err}
+
+    # Route Gemini Web (`gemini-web:*`) models directly to local 18796 async provider
+    if _is_gemini_web_model(eff_model):
+        return _start_gemini_web_chat_run(
+            requested_cid=req_cid,
+            prompt=prompt,
+            model=eff_model,
+            valid_att_paths=valid_att_paths,
+            queue_id=queue_id,
+            trigger_mode=trigger_mode,
+            gemini_web_use_mcp=gemini_web_use_mcp,
+        )
 
     # Route DeepSeek models directly to DeepSeek Harness (dsh acp) / Direct DeepSeek API (no agy CLI required)
     if _is_deepseek_model(eff_model):
@@ -12891,6 +15669,10 @@ def start_cli_chat_run(
                 desktop_ctx, pending_watermark = _build_desktop_initial_bridge(req_cid)
             elif (DEEPSEEK_BRAIN / req_cid / ".system_generated" / "logs" / "transcript.jsonl").is_file():
                 # Switching from a DeepSeek conversation to an Antigravity model: preserve history context
+                source_desktop_cid = req_cid
+                desktop_ctx = _build_deepseek_history_bridge(req_cid)
+            elif (GEMINI_WEB_BRAIN / req_cid / ".system_generated" / "logs" / "transcript.jsonl").is_file():
+                # Switching from a Gemini Web conversation to an Antigravity model: preserve history context
                 source_desktop_cid = req_cid
                 desktop_ctx = _build_deepseek_history_bridge(req_cid)
 
@@ -12936,6 +15718,26 @@ def start_cli_chat_run(
         full_prompt = full_prompt[-24000:]
 
     att_metas_acp: list[dict[str, Any]] = [_build_attachment_meta(ap) for ap in valid_att_paths]
+    cli_start_cids = _expand_cid_candidates_list([req_cid, source_desktop_cid, resume_cli_cid]) if not is_new else []
+    cli_primary_disp = source_desktop_cid or resume_cli_cid or ("" if is_new else req_cid)
+    cli_owned_key, cli_owned_ts, cli_pre_canceled = _ensure_starting_entry_if_absent(
+        cli_start_cids,
+        cli_primary_disp,
+        prompt.strip(),
+    )
+    if cli_pre_canceled:
+        return _abort_starting_run(
+            start_cids=cli_start_cids,
+            disp_cid=cli_primary_disp,
+            run_id=uuid.uuid4().hex[:10],
+            queue_id=queue_id,
+            trigger_mode=trigger_mode,
+            eff_model=eff_model,
+            prompt=prompt,
+            display_text=prompt.strip(),
+            started_iso=_utc_now_iso_ms(),
+            aliased_cid=resume_cli_cid,
+        )
 
     # For standard interactive chat (non-swarm & no custom Orchestrator pairing), prefer live ACP driver.
     # Custom Orchestrator planner/executor pairing MUST bypass `agy acp` (which rejects `--settings` and
@@ -12944,6 +15746,7 @@ def start_cli_chat_run(
         with _ACTIVE_RUNS_LOCK:
             active_cnt = len({id(v) for v in _ACTIVE_RUNS.values() if v.get("running")}) + _PENDING_SPAWNS
             if active_cnt >= _MAX_CONCURRENT_RUNS:
+                _release_owned_starting_entry_unlocked(cli_owned_key, cli_owned_ts)
                 return {"ok": False, "error": f"当前并发任务数已达上限（{_MAX_CONCURRENT_RUNS}），请等待任务完成或停止后再试"}
             _PENDING_SPAWNS += 1
         try:
@@ -12965,10 +15768,26 @@ def start_cli_chat_run(
                 orchestrator_executor=resolved_orch_executor,
             )
             if acp_res is not None:
+                _release_owned_starting_entry(cli_owned_key, cli_owned_ts)
                 return acp_res
         finally:
             with _ACTIVE_RUNS_LOCK:
                 _PENDING_SPAWNS = max(0, _PENDING_SPAWNS - 1)
+
+    if _is_starting_canceled(cli_start_cids):
+        _release_owned_starting_entry(cli_owned_key, cli_owned_ts)
+        return _abort_starting_run(
+            start_cids=cli_start_cids,
+            disp_cid=cli_primary_disp,
+            run_id=uuid.uuid4().hex[:10],
+            queue_id=queue_id,
+            trigger_mode=trigger_mode,
+            eff_model=eff_model,
+            prompt=prompt,
+            display_text=prompt.strip(),
+            started_iso=_utc_now_iso_ms(),
+            aliased_cid=resume_cli_cid,
+        )
 
     cmd = _build_cli_chat_cmd(
         agy_bin=agy_bin,
@@ -12981,8 +15800,26 @@ def start_cli_chat_run(
     with _ACTIVE_RUNS_LOCK:
         active_cnt = len({id(v) for v in _ACTIVE_RUNS.values() if v.get("running")}) + _PENDING_SPAWNS
         if active_cnt >= _MAX_CONCURRENT_RUNS:
+            _release_owned_starting_entry_unlocked(cli_owned_key, cli_owned_ts)
             return {"ok": False, "error": f"当前并发任务数已达上限（{_MAX_CONCURRENT_RUNS}），请等待任务完成或停止后再试"}
         _PENDING_SPAWNS += 1
+
+    if _is_starting_canceled(cli_start_cids):
+        with _ACTIVE_RUNS_LOCK:
+            _PENDING_SPAWNS = max(0, _PENDING_SPAWNS - 1)
+        _release_owned_starting_entry(cli_owned_key, cli_owned_ts)
+        return _abort_starting_run(
+            start_cids=cli_start_cids,
+            disp_cid=cli_primary_disp,
+            run_id=uuid.uuid4().hex[:10],
+            queue_id=queue_id,
+            trigger_mode=trigger_mode,
+            eff_model=eff_model,
+            prompt=prompt,
+            display_text=prompt.strip(),
+            started_iso=_utc_now_iso_ms(),
+            aliased_cid=resume_cli_cid,
+        )
 
     try:
         proc = subprocess.Popen(
@@ -12999,10 +15836,12 @@ def start_cli_chat_run(
     except Exception as exc:
         with _ACTIVE_RUNS_LOCK:
             _PENDING_SPAWNS = max(0, _PENDING_SPAWNS - 1)
+        _release_owned_starting_entry(cli_owned_key, cli_owned_ts)
         return {"ok": False, "error": f"启动 agy CLI 失败: {exc}"}
 
+    _register_starting_proc(cli_start_cids, proc)
     watermark_saved = False
-    if resume_cli_cid and pending_watermark:
+    if resume_cli_cid and pending_watermark and not _is_starting_canceled(cli_start_cids):
         set_desktop_bridge_watermark(resume_cli_cid, pending_watermark)
         watermark_saved = True
 
@@ -13055,14 +15894,44 @@ def start_cli_chat_run(
         disk_probe_fn=lambda: _probe_run_disk_activity_sig(run_rec),
         pending_interaction_fn=lambda: _has_pending_interaction_for_run(run_id),
     )
+    aborted_cli_start = False
     with _ACTIVE_RUNS_LOCK:
         _PENDING_SPAWNS = max(0, _PENDING_SPAWNS - 1)
-        _ACTIVE_RUNS[pending_key] = run_rec
-        if resume_cli_cid:
-            _ACTIVE_RUNS[resume_cli_cid] = run_rec
-        if canonical_disp:
-            _ACTIVE_RUNS[canonical_disp] = run_rec
+        if _is_starting_canceled_unlocked(cli_start_cids):
+            aborted_cli_start = True
+        else:
+            _ACTIVE_RUNS[pending_key] = run_rec
+            if resume_cli_cid:
+                _ACTIVE_RUNS[resume_cli_cid] = run_rec
+            if canonical_disp:
+                _ACTIVE_RUNS[canonical_disp] = run_rec
+            for k_st in cli_start_cids:
+                _STARTING_CIDS.pop(k_st, None)
+    _unregister_starting_proc(cli_start_cids, proc)
+    _release_owned_starting_entry(cli_owned_key, cli_owned_ts)
+    if aborted_cli_start:
+        return _abort_starting_run(
+            start_cids=cli_start_cids,
+            disp_cid=canonical_disp or cli_primary_disp,
+            run_id=run_id,
+            queue_id=queue_id,
+            trigger_mode=trigger_mode,
+            eff_model=eff_model,
+            prompt=prompt,
+            display_text=display_text,
+            started_iso=started_iso,
+            proc=proc,
+            run_rec=run_rec,
+            aliased_cid=resume_cli_cid,
+        )
     if canonical_disp:
+        set_conv_model_selection(
+            canonical_disp,
+            eff_model,
+            resolved_orch_planner,
+            resolved_orch_executor,
+            aliased_cid=resume_cli_cid,
+        )
         cli_start_ev: dict[str, Any] = {
             "type": "run_start",
             "conversation_id": canonical_disp,
@@ -13136,6 +16005,13 @@ def start_cli_chat_run(
                     wm_persisted = True
             elif is_new or not source_desktop_cid:
                 register_mobile_own_cid(cli_id)
+            set_conv_model_selection(
+                source_desktop_cid or cli_id,
+                eff_model,
+                resolved_orch_planner,
+                resolved_orch_executor,
+                aliased_cid=cli_id,
+            )
 
         try:
             if proc.stdout is not None:
@@ -13336,6 +16212,15 @@ def start_cli_chat_run(
             init_evt.set()
             delta_coalescer.flush(close=True)
             cancel_reason = str(run_rec.get("cancel_reason") or ("user" if is_canceled_cli else ""))
+            if cancel_reason != "delete" and cid_end != pending_key:
+                set_conv_model_selection(
+                    cid_end,
+                    eff_model,
+                    resolved_orch_planner,
+                    resolved_orch_executor,
+                    aliased_cid=bound_cid,
+                    transcript_mtime=_latest_conv_transcript_mtime([cid_end, bound_cid]),
+                )
             end_q_snap = get_conv_queue_snapshot(cid_end)
             alias_end = bound_cid if (bound_cid and bound_cid != cid_end) else ""
             should_drain = False
@@ -13359,6 +16244,7 @@ def start_cli_chat_run(
                         cancel_reason=cancel_reason or "user",
                         segments=cli_segs,
                     )
+                cli_had_output = bool(final_resp or norm_cli_tools or final_cli_thinking)
                 ev_c: dict[str, Any] = {
                     "type": "run_canceled",
                     "conversation_id": cid_end,
@@ -13377,7 +16263,9 @@ def start_cli_chat_run(
                     "duration_ms": cli_turn_dur_ms,
                     "model": eff_model,
                     "timestamp": end_iso,
-                    "has_partial": bool(final_resp or norm_cli_tools or final_cli_thinking),
+                    "has_partial": cli_had_output,
+                    "had_output": cli_had_output,
+                    "prompt": _cap_cancel_prompt(display_text or prompt),
                     "queue": end_q_snap,
                 }
                 if cli_segs:
@@ -13793,6 +16681,25 @@ async def _json_response_with_etag_async(
 
 @web.middleware
 async def cors_and_auth_middleware(request: web.Request, handler):
+    bridge = request.app.get(_APP_KEY_GEMINI_MCP_BRIDGE)
+    if bridge is None:
+        bridge = _get_gemini_mcp_bridge(create=False)
+    is_mcp_path = False
+    if bridge is not None:
+        try:
+            is_mcp_path = bool(bridge.is_mcp_or_oauth_path(request.path))
+        except Exception:
+            is_mcp_path = False
+    else:
+        is_mcp_path = _is_mcp_or_oauth_path_fallback(request.path)
+    if is_mcp_path:
+        # Strict security isolation: bypass wildcard CORS and mobile_config.json Bearer auth;
+        # GeminiMcpBridge handles its own Origin allowlist, OAuth 2.1, and 256-bit path secret.
+        try:
+            return await handler(request)
+        except web.HTTPException as ex:
+            return ex
+
     norm_path = request.path.rstrip("/") or "/"
     is_no_cors = norm_path in _NO_CORS_PATHS
     if request.method == "OPTIONS":
@@ -14696,6 +17603,31 @@ async def handle_set_orchestrator_config(request: web.Request) -> web.Response:
         if new_m:
             cfg["default_model"] = new_m
 
+    conv_cid = str(body.get("conversation_id") or "").strip()
+    if conv_cid and conv_cid != "__new__" and not conv_cid.startswith("pending-") and _is_valid_cid(conv_cid):
+        eff_conv_m = new_m or _resolve_orchestrator_base_model("gemini-pro-orchestrator-neon", new_p)
+        canon_c, alias_c, _ = _get_cid_alias_candidates(conv_cid)
+        norm_cm, norm_cp, norm_ce = _normalize_conv_model_selection(eff_conv_m, new_p, new_e)
+        if norm_cm:
+            set_conv_model_selection(
+                canon_c or conv_cid,
+                norm_cm,
+                norm_cp,
+                norm_ce,
+                aliased_cid=alias_c,
+                transcript_mtime=_latest_conv_transcript_mtime([conv_cid, canon_c, alias_c]),
+            )
+            cm_ev: dict[str, Any] = {
+                "type": "conv_model_updated",
+                "conversation_id": canon_c or conv_cid,
+                "model": norm_cm,
+                "orchestrator_planner": norm_cp,
+                "orchestrator_executor": norm_ce,
+            }
+            if alias_c and alias_c != (canon_c or conv_cid):
+                cm_ev["aliased_cid"] = alias_c
+            _broadcast_ws(cm_ev)
+
     updated_cfg = _update_config(_mut)
     _broadcast_ws({
         "type": "settings_updated",
@@ -14710,6 +17642,68 @@ async def handle_set_orchestrator_config(request: web.Request) -> web.Response:
         "orchestrator_executor": str(updated_cfg.get("orchestrator_executor") or ""),
         "default_planner": _ORCHESTRATOR_DEFAULT_PLANNER,
         "default_executor": _ORCHESTRATOR_DEFAULT_EXECUTOR,
+    })
+
+
+async def handle_conversation_set_model(request: web.Request) -> web.Response:
+    """Persist a user's manual model / Orchestrator selection for an existing conversation immediately."""
+    cid = str(request.match_info.get("cid") or "").strip()
+    if not cid or cid == "__new__" or cid.startswith("pending-") or not _is_valid_cid(cid):
+        return web.json_response({"ok": False, "error": "invalid cid"}, status=400)
+    try:
+        body = await request.json()
+    except Exception:
+        return web.json_response({"ok": False, "error": "invalid json"}, status=400)
+    if not isinstance(body, dict):
+        return web.json_response({"ok": False, "error": "invalid payload"}, status=400)
+
+    model = str(body.get("model") or "").strip()
+    if not model or not _is_valid_model_id(model):
+        return web.json_response({"ok": False, "error": f"invalid model: {model}"}, status=400)
+    raw_p = str(body.get("orchestrator_planner") if "orchestrator_planner" in body else body.get("planner") or "").strip()
+    raw_e = str(body.get("orchestrator_executor") if "orchestrator_executor" in body else body.get("executor") or "").strip()
+    if raw_p and not _is_valid_orchestrator_role_model(raw_p, "planner"):
+        return web.json_response({"ok": False, "error": f"invalid orchestrator_planner: {raw_p}"}, status=400)
+    if raw_e and not _is_valid_orchestrator_role_model(raw_e, "executor"):
+        return web.json_response({"ok": False, "error": f"invalid orchestrator_executor: {raw_e}"}, status=400)
+
+    norm_m, norm_p, norm_e = _normalize_conv_model_selection(model, raw_p, raw_e)
+    if not norm_m:
+        return web.json_response({"ok": False, "error": "invalid model selection"}, status=400)
+
+    canon, alias, _ = _get_cid_alias_candidates(cid)
+    target_cid = canon or cid
+    tm_now = _latest_conv_transcript_mtime([cid, target_cid, alias])
+    set_conv_model_selection(
+        target_cid,
+        norm_m,
+        norm_p,
+        norm_e,
+        aliased_cid=alias,
+        transcript_mtime=tm_now,
+    )
+    if (_gemini_web_conv_dir(target_cid) / "gemini_web_meta.json").is_file():
+        gw_m = _load_gemini_web_meta(target_cid)
+        if isinstance(gw_m, dict) and gw_m:
+            gw_m["model"] = norm_m
+            gw_m["updated_at"] = _utc_now_iso_ms()
+            await asyncio.to_thread(_save_gemini_web_meta, target_cid, gw_m)
+    ev: dict[str, Any] = {
+        "type": "conv_model_updated",
+        "conversation_id": target_cid,
+        "model": norm_m,
+        "orchestrator_planner": norm_p,
+        "orchestrator_executor": norm_e,
+    }
+    if alias and alias != target_cid:
+        ev["aliased_cid"] = alias
+    _broadcast_ws(ev)
+    return web.json_response({
+        "ok": True,
+        "conversation_id": target_cid,
+        "model": norm_m,
+        "orchestratorPlanner": norm_p,
+        "orchestratorExecutor": norm_e,
     })
 
 
@@ -14898,9 +17892,11 @@ async def handle_pair_info(_request: web.Request) -> web.Response:
 
 async def handle_models(request: web.Request) -> web.Response:
     cfg = load_or_create_config()
-    hub, ds_status = await asyncio.gather(
+    bridge = request.app.get(_APP_KEY_GEMINI_MCP_BRIDGE)
+    hub, ds_status, gw_payload = await asyncio.gather(
         asyncio.to_thread(discover_desktop_hub_status, 1.5, False),
         asyncio.to_thread(_get_deepseek_engine_status),
+        asyncio.to_thread(_build_gemini_web_models_payload, bridge),
     )
     ds_avail, ds_engine = ds_status
     avail_ids = list(hub.get("available_model_ids") or [])
@@ -14976,6 +17972,7 @@ async def handle_models(request: web.Request) -> web.Response:
         "neon_available": bool(hub.get("neon_available")),
         "available_model_ids": avail_ids,
         "desktop_hub": _build_public_desktop_hub_summary(hub, include_email=True),
+        "gemini_web": gw_payload,
     }
     return await _json_response_with_etag_async(request, payload, inject_revision=False)
 
@@ -15182,17 +18179,22 @@ async def handle_conversation_meta(request: web.Request) -> web.Response:
 
     has_pin = "pinned" in body and isinstance(body.get("pinned"), bool)
     has_arch = "archived" in body and isinstance(body.get("archived"), bool)
-    if not has_pin and not has_arch:
-        return web.json_response({"ok": False, "error": "missing pinned or archived boolean"}, status=400)
+    has_title = "title" in body and isinstance(body.get("title"), str)
+    if not has_pin and not has_arch and not has_title:
+        return web.json_response({"ok": False, "error": "missing pinned, archived, or title"}, status=400)
 
     canon, _, cands = _get_cid_alias_candidates(cid)
     target_cid = canon or cid
     all_keys = {target_cid, cid} | {str(x).strip() for x in cands if str(x).strip()}
+    clean_title = str(body.get("title") or "").strip()[:64] if has_title else ""
 
     with _CONFIG_LOCK:
         cfg = _load_config_unlocked()
         pinned = [str(x).strip() for x in (cfg.get("pinned_cids") or []) if str(x).strip()]
         archived = [str(x).strip() for x in (cfg.get("archived_cids") or []) if str(x).strip()]
+        ct_map = cfg.get("custom_titles")
+        if not isinstance(ct_map, dict):
+            ct_map = {}
 
         if has_arch:
             if body["archived"]:
@@ -15210,25 +18212,62 @@ async def handle_conversation_meta(request: web.Request) -> web.Response:
             else:
                 pinned = [x for x in pinned if x not in all_keys]
 
+        if has_title:
+            if clean_title:
+                ct_map[target_cid] = clean_title
+                if len(ct_map) > 1000:
+                    for old_k in list(ct_map.keys())[:-1000]:
+                        ct_map.pop(old_k, None)
+            else:
+                for k in list(all_keys):
+                    ct_map.pop(k, None)
+            cfg["custom_titles"] = ct_map
+
         cfg["pinned_cids"] = pinned[-300:]
         cfg["archived_cids"] = archived[-500:]
         _save_config_unlocked(cfg)
         final_pinned = target_cid in cfg["pinned_cids"]
         final_archived = target_cid in cfg["archived_cids"]
+        final_title = str((cfg.get("custom_titles") or {}).get(target_cid) or "")
 
-    await asyncio.to_thread(
-        _sync_desktop_conv_action,
-        target_cid,
-        pinned=final_pinned,
-        archived=final_archived,
-        delete=False,
+    if has_title:
+        if (_gemini_web_conv_dir(target_cid) / "gemini_web_meta.json").is_file() or _gemini_web_conv_dir(target_cid).is_dir():
+            gw_m = _load_gemini_web_meta(target_cid)
+            if isinstance(gw_m, dict):
+                gw_m["cid"] = target_cid
+                gw_m.setdefault("provider", "gemini_web")
+                gw_m["title"] = clean_title
+                gw_m["updated_at"] = _utc_now_iso_ms()
+                await asyncio.to_thread(_save_gemini_web_meta, target_cid, gw_m)
+        if (_deepseek_conv_dir(target_cid) / "deepseek_meta.json").is_file():
+            ds_m = _load_deepseek_meta(target_cid)
+            if isinstance(ds_m, dict):
+                ds_m["title"] = clean_title
+                ds_m["updated_at"] = _utc_now_iso_ms()
+                await asyncio.to_thread(_save_deepseek_meta, target_cid, ds_m)
+
+    is_standalone_gw = (
+        _gemini_web_conv_dir(target_cid).is_dir()
+        and not (DESKTOP_BRAIN / target_cid).is_dir()
+        and not (CLI_BRAIN / target_cid).is_dir()
     )
-    return web.json_response({
+    if (has_pin or has_arch) and not is_standalone_gw:
+        await asyncio.to_thread(
+            _sync_desktop_conv_action,
+            target_cid,
+            pinned=final_pinned,
+            archived=final_archived,
+            delete=False,
+        )
+    resp_meta: dict[str, Any] = {
         "ok": True,
         "id": target_cid,
         "pinned": final_pinned,
         "archived": final_archived,
-    })
+    }
+    if has_title:
+        resp_meta["title"] = final_title
+    return web.json_response(resp_meta)
 
 
 async def handle_conversation_delete(request: web.Request) -> web.Response:
@@ -15241,24 +18280,14 @@ async def handle_conversation_delete(request: web.Request) -> web.Response:
     target_cid = canon or cid
     all_keys = {target_cid, cid} | {str(x).strip() for x in cands if str(x).strip()}
 
-    # 1. Stop any running process on this conversation first
-    proc = None
-    acp_cancel = None
-    with _ACTIVE_RUNS_LOCK:
-        for k in list(all_keys):
-            rec = _ACTIVE_RUNS.get(k)
-            if rec and rec.get("running"):
-                rec["canceled"] = True
-                rec["cancel_reason"] = "delete"
-                proc = rec.get("proc")
-                acp_cancel = rec.get("acp_cancel")
-    if callable(acp_cancel):
+    # 1. Stop any running or starting process on this conversation first
+    _cancel_run_by_cid(target_cid, reason="delete")
+    for _sp in _mark_starting_cancel(list(all_keys), reason="delete"):
         try:
-            acp_cancel()
+            if _sp.poll() is None:
+                _terminate_proc_safely(_sp)
         except Exception:
             pass
-    if proc is not None and proc.poll() is None:
-        _terminate_proc_safely(proc)
 
     # 2. Clear any queued prompts for this conversation
     with _CONV_QUEUES_LOCK:
@@ -15287,6 +18316,16 @@ async def handle_conversation_delete(request: web.Request) -> web.Response:
             for k in list(all_keys):
                 reverts.pop(k, None)
             cfg["conv_reverts"] = reverts
+        conv_models = cfg.get("conv_models") or {}
+        if isinstance(conv_models, dict):
+            for k in list(all_keys):
+                conv_models.pop(k, None)
+            cfg["conv_models"] = conv_models
+        custom_titles = cfg.get("custom_titles") or {}
+        if isinstance(custom_titles, dict):
+            for k in list(all_keys):
+                custom_titles.pop(k, None)
+            cfg["custom_titles"] = custom_titles
         _save_config_unlocked(cfg)
     _prune_preserved_replies_for_cids(all_keys)
 
@@ -15294,8 +18333,14 @@ async def handle_conversation_delete(request: web.Request) -> web.Response:
     def _do_delete_disk() -> list[str]:
         removed: list[str] = []
         for k in list(all_keys):
-            _sync_desktop_conv_action(k, delete=True)
-            for root_dir in (CLI_BRAIN, DEEPSEEK_BRAIN, DESKTOP_BRAIN):
+            is_standalone_gw = (
+                (GEMINI_WEB_BRAIN / k).is_dir()
+                and not (DESKTOP_BRAIN / k).is_dir()
+                and not (CLI_BRAIN / k).is_dir()
+            )
+            if not is_standalone_gw:
+                _sync_desktop_conv_action(k, delete=True)
+            for root_dir in (CLI_BRAIN, DEEPSEEK_BRAIN, GEMINI_WEB_BRAIN, DESKTOP_BRAIN):
                 if _safe_remove_brain_dir(root_dir, k):
                     removed.append(f"{root_dir.name}/{k}")
         return removed
@@ -15333,6 +18378,30 @@ async def handle_conversation_revert(request: web.Request) -> web.Response:
     text_sha16 = str(body.get("text_sha16") or "").strip()
     if not text_sha16 and isinstance(body.get("text"), str) and body.get("text"):
         text_sha16 = _msg_text_sha16(body["text"])
+    cancel_active = bool(body.get("cancel_active", False))
+    allow_unpersisted = bool(body.get("allow_unpersisted", False))
+    raw_pt = body.get("prompt_text")
+    if isinstance(raw_pt, str) and raw_pt != "":
+        prompt_text = raw_pt
+    elif isinstance(body.get("text"), str):
+        prompt_text = body.get("text") or ""
+    else:
+        prompt_text = str(raw_pt or "")
+
+    if cancel_active and (_find_active_run(cid) is not None or _is_cid_starting(cid)):
+        _cancel_run_by_cid(cid, reason="user")
+        deadline = time.monotonic() + 6.0
+        while time.monotonic() < deadline:
+            cur_ar = _find_active_run(cid)
+            cur_st = _is_cid_starting(cid)
+            if cur_ar is None and not cur_st:
+                break
+            if cur_ar is not None and not cur_ar.get("canceled"):
+                _cancel_run_by_cid(cid, reason="user")
+            elif cur_st and not _is_starting_canceled(_get_cid_alias_candidates(cid)[2]):
+                _cancel_run_by_cid(cid, reason="user")
+            await asyncio.sleep(0.1)
+
     res = await asyncio.to_thread(
         _revert_conversation_sync,
         cid,
@@ -15340,6 +18409,8 @@ async def handle_conversation_revert(request: web.Request) -> web.Response:
         msg_time,
         text_sha16,
         user_index,
+        allow_unpersisted,
+        prompt_text,
     )
     if not res.get("ok"):
         status = int(res.pop("status", 400))
@@ -15352,6 +18423,7 @@ async def handle_conversation_revert(request: web.Request) -> web.Response:
         "conversation_id": cid,
         "canonical_cid": str(res.get("canonical_cid") or cid),
         "reverted_count": int(res.get("reverted_count") or 0),
+        "unpersisted": bool(res.get("unpersisted", False)),
     })
     return web.json_response(res)
 
@@ -15381,6 +18453,8 @@ async def handle_chat_send(request: web.Request) -> web.Response:
         return web.json_response({"ok": False, "error": f"invalid orchestrator_executor: {req_orch_executor}"}, status=400)
     attachments = body.get("attachments") if isinstance(body.get("attachments"), list) else []
     swarm_mode = bool(body.get("swarm_mode", False))
+    has_gw_mcp = "gemini_web_use_mcp" in body
+    gemini_web_use_mcp = bool(body.get("gemini_web_use_mcp")) if has_gw_mcp else None
     offload_mode = str(body.get("offload_mode") or "auto").strip().lower()
     if offload_mode not in ("auto", "on", "off"):
         offload_mode = "auto"
@@ -15399,9 +18473,17 @@ async def handle_chat_send(request: web.Request) -> web.Response:
     if not prompt.strip() and not norm_atts:
         return web.json_response({"ok": False, "error": "消息内容不能为空"}, status=400)
 
-    if model or has_orch_planner or has_orch_executor:
+    is_new = (not cid) or cid == "__new__"
+    canon = ""
+    cands: list[str] = []
+    active_rec: dict[str, Any] | None = None
+    if not is_new:
+        canon, _, cands = _get_cid_alias_candidates(cid)
+        active_rec = _find_active_run(canon or cid)
+
+    if is_new and ((model and not _is_gemini_web_model(model)) or has_orch_planner or has_orch_executor):
         def _mut_send_prefs(cfg: dict[str, Any]) -> None:
-            if model:
+            if model and not _is_gemini_web_model(model):
                 cfg["default_model"] = model
             if has_orch_planner:
                 cfg["orchestrator_planner"] = req_orch_planner or ""
@@ -15410,19 +18492,16 @@ async def handle_chat_send(request: web.Request) -> web.Response:
         _update_config(_mut_send_prefs)
     eff_model = model or str(load_or_create_config().get("default_model") or "gemini-4-neon-medium").strip()
     saved_orch_p, saved_orch_e = get_orchestrator_pairing()
+    if (not is_new) and (not has_orch_planner or not has_orch_executor) and _is_orchestrator_model(eff_model):
+        conv_saved = get_conv_model_selection(canon or cid)
+        if conv_saved and _is_orchestrator_model(conv_saved.get("model", "")):
+            saved_orch_p = str(conv_saved.get("orchestrator_planner") or "")
+            saved_orch_e = str(conv_saved.get("orchestrator_executor") or "")
     eff_orch_planner = (req_orch_planner or "") if has_orch_planner else saved_orch_p
     eff_orch_executor = (req_orch_executor or "") if has_orch_executor else saved_orch_e
     if not _is_orchestrator_model(eff_model):
         eff_orch_planner = ""
         eff_orch_executor = ""
-
-    is_new = (not cid) or cid == "__new__"
-    canon = ""
-    cands: list[str] = []
-    active_rec: dict[str, Any] | None = None
-    if not is_new:
-        canon, _, cands = _get_cid_alias_candidates(cid)
-        active_rec = _find_active_run(canon or cid)
 
     now_send_ts = time.time()
     norm_prompt_key = prompt.strip()
@@ -15456,19 +18535,24 @@ async def handle_chat_send(request: web.Request) -> web.Response:
         with _ACTIVE_RUNS_LOCK:
             for k in cands:
                 st_rec = _STARTING_CIDS.get(k)
-                if st_rec and (now_send_ts - float(st_rec.get("started_at") or 0.0)) < 60.0:
+                if st_rec is not None and _is_starting_entry_fresh(st_rec, now_send_ts):
                     starting_hit = dict(st_rec)
                     break
             if starting_hit is None:
+                for k in cands:
+                    _STARTING_CANCEL_CIDS.pop(k, None)
                 _STARTING_CIDS[start_key] = {
                     "prompt": norm_prompt_key,
                     "attachments": norm_atts_tuple,
                     "client_msg_id": client_msg_id,
                     "started_at": now_send_ts,
+                    "canceled": False,
+                    "cancel_reason": "",
+                    "_procs": [],
                 }
 
     if starting_hit is not None:
-        if mode == "normal" and (
+        if mode == "normal" and not starting_hit.get("canceled") and (
             (client_msg_id and client_msg_id == str(starting_hit.get("client_msg_id") or ""))
             or (
                 norm_prompt_key == str(starting_hit.get("prompt") or "")
@@ -15502,13 +18586,21 @@ async def handle_chat_send(request: web.Request) -> web.Response:
                 eff_orch_planner,
                 eff_orch_executor,
                 offload_mode,
+                gemini_web_use_mcp,
             )
         finally:
             if not is_new and start_key:
                 with _ACTIVE_RUNS_LOCK:
                     cur_st = _STARTING_CIDS.get(start_key)
-                    if cur_st and cur_st.get("started_at") == now_send_ts:
+                    if isinstance(cur_st, dict) and cur_st.get("started_at") == now_send_ts:
                         _STARTING_CIDS.pop(start_key, None)
+                    has_active_now = any(
+                        (_ACTIVE_RUNS.get(k) or {}).get("running")
+                        for k in cands
+                    )
+                    if not has_active_now:
+                        for k in cands:
+                            _STARTING_CANCEL_CIDS.pop(k, None)
         if res.get("ok"):
             res["queued"] = False
             if client_msg_id:
@@ -15561,6 +18653,7 @@ async def handle_chat_send(request: web.Request) -> web.Response:
         orchestrator_planner=eff_orch_planner,
         orchestrator_executor=eff_orch_executor,
         offload_mode=offload_mode,
+        gemini_web_use_mcp=gemini_web_use_mcp,
     )
     with _CONV_QUEUES_LOCK:
         q = _consolidate_queue_unlocked(target_cid, cands)
@@ -16000,28 +19093,19 @@ async def handle_chat_queue_resume(request: web.Request) -> web.Response:
 
 async def handle_chat_cancel(request: web.Request) -> web.Response:
     cid = str(request.match_info.get("cid") or "").strip()
+    if not cid:
+        try:
+            body_c = await request.json()
+            if isinstance(body_c, dict):
+                cid = str(body_c.get("conversation_id") or body_c.get("cid") or "").strip()
+        except Exception:
+            cid = ""
     if not _is_valid_cid(cid):
         return web.json_response({"ok": False, "error": "invalid cid"}, status=400)
-    canon, _, cands = _get_cid_alias_candidates(cid)
-    target_cid = canon or cid
-    proc = None
-    acp_cancel = None
-    with _ACTIVE_RUNS_LOCK:
-        for k in cands:
-            rec = _ACTIVE_RUNS.get(k)
-            if rec and rec.get("running"):
-                rec["canceled"] = True
-                rec["cancel_reason"] = "user"
-                proc = rec.get("proc")
-                acp_cancel = rec.get("acp_cancel")
-                break
-    did_cancel = False
-    if callable(acp_cancel):
-        try:
-            acp_cancel()
-            did_cancel = True
-        except Exception:
-            pass
+    cancel_res = _cancel_run_by_cid(cid, reason="user")
+    target_cid = str(cancel_res.get("target_cid") or cid)
+    cands = list(cancel_res.get("cands") or [cid])
+
     steering_cleared = False
     with _CONV_QUEUES_LOCK:
         q_cur = _consolidate_queue_unlocked(target_cid, cands)
@@ -16033,11 +19117,16 @@ async def handle_chat_cancel(request: web.Request) -> web.Response:
         q_snap = [_clone_queue_item(x) for x in q_cur]
     if steering_cleared:
         _broadcast_queue_updated(target_cid, q_snap)
-    if proc is not None and proc.poll() is None:
-        _terminate_proc_safely(proc)
-        did_cancel = True
-    if did_cancel:
-        return web.json_response({"ok": True, "conversation_id": target_cid, "canceled": True, "queue": q_snap})
+    if cancel_res.get("canceled"):
+        resp_body: dict[str, Any] = {
+            "ok": True,
+            "conversation_id": target_cid,
+            "canceled": True,
+            "queue": q_snap,
+        }
+        if cancel_res.get("starting"):
+            resp_body["starting"] = True
+        return web.json_response(resp_body)
     return web.json_response({"ok": True, "conversation_id": target_cid, "canceled": False, "note": "无正在运行的手机端任务", "queue": q_snap})
 
 
@@ -16768,30 +19857,243 @@ _TRANSLATE_CACHE_LOCK = threading.Lock()
 _TRANSLATE_CACHE: collections.OrderedDict[str, str] = collections.OrderedDict()
 _TRANSLATE_CACHE_MAX = 512
 _TRANSLATE_CHUNK_CHARS = 1350
+_TRANSLATE_C5_COOLDOWN_UNTIL = 0.0
 _TRANSLATE_GTX_COOLDOWN_UNTIL = 0.0
+_TRANSLATE_BING_COOLDOWN_UNTIL = 0.0
+_TRANSLATE_BING_SESSION_LOCK = threading.Lock()
+_TRANSLATE_BING_SESSION: dict[str, Any] = {}
+_TRANSLATE_PROXY_CACHE_LOCK = threading.Lock()
+_TRANSLATE_PROXY_CACHE: tuple[float, str] = (0.0, "")
 _TRANSLATE_PROTECT_RE = re.compile(
     r"(```[\s\S]*?```|`[^`\n]{1,220}`|(?:[A-Za-z]:[/\\]|/(?:Users|home|etc|var|opt|usr)/)[^\s`'\"<>|),;，。；）]{2,200}|#L\d+(?:-L?\d+)?)"
 )
 _TRANSLATE_CJK_RE = re.compile(r"[\u4e00-\u9fff]")
+_TRANSLATE_LATIN_WORD_RE = re.compile(r"[A-Za-z]{2,}")
 
 
-def _resolve_translate_target(sample_text: str, raw_target: str) -> str:
+def _normalize_translate_lang(raw_target: str) -> str:
     t_norm = str(raw_target or "").strip().lower()
     if t_norm in ("zh", "zh-cn", "zh_cn", "zh-hans"):
-        cjk = len(_TRANSLATE_CJK_RE.findall(sample_text))
-        non_ws = max(1, len(re.sub(r"\s+", "", sample_text)))
+        return "zh-CN"
+    if t_norm in ("en", "en-us", "en-gb"):
+        return "en"
+    return ""
+
+
+def _strip_code_tokens_for_lang_detect(text: str) -> str:
+    stripped = _TRANSLATE_PROTECT_RE.sub(" ", str(text or ""))
+    return re.sub(r"https?://\S+", " ", stripped)
+
+
+def _text_already_in_target_lang(text: str, target_lang: str) -> bool:
+    prose = _strip_code_tokens_for_lang_detect(text)
+    if not prose.strip():
+        return True
+    cjk = len(_TRANSLATE_CJK_RE.findall(prose))
+    latin_words = len(_TRANSLATE_LATIN_WORD_RE.findall(prose))
+    non_ws = max(1, len(re.sub(r"\s+", "", prose)))
+    tl = _normalize_translate_lang(target_lang)
+    if tl == "zh-CN":
+        if latin_words == 0:
+            return True
+        return bool(cjk >= 4 and (cjk / non_ws >= 0.45) and latin_words <= max(2, cjk // 6))
+    if tl == "en":
+        return cjk == 0
+    return False
+
+
+def _resolve_translate_target(sample_text: str, raw_target: str, *, strict_target: bool = False) -> str:
+    norm = _normalize_translate_lang(raw_target)
+    if strict_target and norm:
+        return norm
+    prose = _strip_code_tokens_for_lang_detect(sample_text)
+    cjk = len(_TRANSLATE_CJK_RE.findall(prose))
+    non_ws = max(1, len(re.sub(r"\s+", "", prose)))
+    if norm == "zh-CN":
         if cjk / non_ws >= 0.45:
             return "en"
         return "zh-CN"
-    if t_norm in ("en", "en-us", "en-gb"):
-        cjk = len(_TRANSLATE_CJK_RE.findall(sample_text))
-        non_ws = max(1, len(re.sub(r"\s+", "", sample_text)))
+    if norm == "en":
         if cjk / non_ws < 0.08:
             return "zh-CN"
         return "en"
-    cjk = len(_TRANSLATE_CJK_RE.findall(sample_text))
-    non_ws = max(1, len(re.sub(r"\s+", "", sample_text)))
     return "en" if (cjk / non_ws >= 0.35) else "zh-CN"
+
+
+def _resolve_translate_proxy_cached() -> str:
+    global _TRANSLATE_PROXY_CACHE
+    now = time.time()
+    with _TRANSLATE_PROXY_CACHE_LOCK:
+        ts, cached_px = _TRANSLATE_PROXY_CACHE
+        if now - ts < 15.0:
+            return cached_px
+    cands: list[str] = []
+    for k in ("HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy"):
+        v = str(os.environ.get(k) or "").strip()
+        if v and v not in cands:
+            cands.append(v)
+    try:
+        sys_proxies = urllib.request.getproxies() or {}
+        for k in ("https", "http", "all"):
+            v = str(sys_proxies.get(k) or "").strip()
+            if v and v not in cands:
+                cands.append(v)
+    except Exception:
+        pass
+    chosen = ""
+    for px in cands:
+        if _is_proxy_reachable(px, timeout=0.12):
+            chosen = px
+            break
+    if not chosen:
+        for port in (7890, 7898, 7897, 10809):
+            px = f"http://127.0.0.1:{port}"
+            if _is_proxy_reachable(px, timeout=0.06):
+                chosen = px
+                break
+    with _TRANSLATE_PROXY_CACHE_LOCK:
+        _TRANSLATE_PROXY_CACHE = (now, chosen)
+    return chosen
+
+
+def _build_translate_openers(*, prefer_direct: bool = False) -> list[tuple[str, urllib.request.OpenerDirector]]:
+    openers: list[tuple[str, urllib.request.OpenerDirector]] = []
+    px = _resolve_translate_proxy_cached()
+    px_entry = ("proxy", urllib.request.build_opener(urllib.request.ProxyHandler({"http": px, "https": px}))) if px else None
+    direct_entry = ("direct", _DIRECT_OPENER)
+    if prefer_direct:
+        openers.append(direct_entry)
+        if px_entry is not None:
+            openers.append(px_entry)
+    else:
+        if px_entry is not None:
+            openers.append(px_entry)
+        openers.append(direct_entry)
+    return openers
+
+
+def _open_translate_json(url: str, hdrs: dict[str, str], timeout_sec: float, *, prefer_direct: bool = False) -> Any:
+    openers = _build_translate_openers(prefer_direct=prefer_direct)
+    last_exc: Exception | None = None
+    for idx, (kind, opener) in enumerate(openers):
+        try:
+            req = urllib.request.Request(url, method="GET", headers=hdrs)
+            with opener.open(req, timeout=timeout_sec) as resp:
+                return json.loads(resp.read().decode("utf-8", errors="replace"))
+        except urllib.error.HTTPError as exc:
+            last_exc = exc
+            # Shared proxy exit IPs frequently hit HTTP 429/403 while direct IP is clean:
+            # allow falling through from proxy -> direct (or vice versa) on 429/403.
+            if exc.code == 400 or (exc.code in (403, 429) and idx + 1 >= len(openers)):
+                break
+        except Exception as exc:
+            last_exc = exc
+            if idx + 1 < len(openers):
+                continue
+    if last_exc is not None:
+        raise last_exc
+    raise RuntimeError("translate opener failed")
+
+
+def _get_bing_translate_session_sync(timeout_sec: float = 8.0, *, force_refresh: bool = False) -> dict[str, Any]:
+    now = time.time()
+    with _TRANSLATE_BING_SESSION_LOCK:
+        if not force_refresh and _TRANSLATE_BING_SESSION:
+            if now < float(_TRANSLATE_BING_SESSION.get("expires_at") or 0.0):
+                return dict(_TRANSLATE_BING_SESSION)
+    hdrs = {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+        "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8",
+    }
+    last_exc: Exception | None = None
+    # Prefer direct connection for cn.bing.com (fast in CN & immune to shared-proxy 429), fallback to proxy
+    routes: list[tuple[str, str]] = [("direct", "")]
+    px = _resolve_translate_proxy_cached()
+    if px:
+        routes.append(("proxy", px))
+    for route_kind, px_url in routes:
+        try:
+            cj = http.cookiejar.CookieJar()
+            handlers: list[Any] = [
+                urllib.request.ProxyHandler({"http": px_url, "https": px_url} if px_url else {}),
+                urllib.request.HTTPCookieProcessor(cj),
+            ]
+            op = urllib.request.build_opener(*handlers)
+            base_host = "https://cn.bing.com" if route_kind == "direct" else "https://www.bing.com"
+            req = urllib.request.Request(f"{base_host}/translator", headers=hdrs, method="GET")
+            with op.open(req, timeout=timeout_sec) as resp:
+                html = resp.read().decode("utf-8", errors="ignore")
+            ig_m = re.search(r'IG:"([^"]+)"', html)
+            iid_m = re.search(r'data-iid="([^"]+)"', html)
+            hp_m = re.search(r'params_AbusePreventionHelper\s*=\s*\[(\d+),"([^"]+)",(\d+)\]', html)
+            if not (ig_m and iid_m and hp_m):
+                raise ValueError("bing translator tokens missing in page")
+            ttl_ms = int(hp_m.group(3))
+            ttl_sec = max(120.0, min(900.0, (ttl_ms / 1000.0) - 60.0))
+            sess = {
+                "opener": op,
+                "base_host": base_host,
+                "ig": ig_m.group(1),
+                "iid": iid_m.group(1),
+                "key": hp_m.group(1),
+                "token": hp_m.group(2),
+                "seq": 0,
+                "expires_at": time.time() + ttl_sec,
+            }
+            with _TRANSLATE_BING_SESSION_LOCK:
+                _TRANSLATE_BING_SESSION.clear()
+                _TRANSLATE_BING_SESSION.update(sess)
+            return dict(sess)
+        except Exception as exc:
+            last_exc = exc
+            continue
+    raise last_exc or RuntimeError("bing translate session init failed")
+
+
+def _bing_translate_chunk_sync(chunk: str, target_lang: str, timeout_sec: float = 10.0) -> str:
+    to_code = "zh-Hans" if target_lang.lower().startswith("zh") else "en"
+    hdrs = {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+        "Content-Type": "application/x-www-form-urlencoded",
+        "Accept": "application/json,text/plain,*/*",
+    }
+    last_exc: Exception | None = None
+    for attempt in range(2):
+        try:
+            sess = _get_bing_translate_session_sync(timeout_sec=min(8.0, timeout_sec), force_refresh=(attempt > 0))
+            with _TRANSLATE_BING_SESSION_LOCK:
+                seq = int(_TRANSLATE_BING_SESSION.get("seq") or 0) + 1
+                _TRANSLATE_BING_SESSION["seq"] = seq
+            url = f"{sess['base_host']}/ttranslatev3?isVertical=1&IG={urllib.parse.quote(sess['ig'])}&IID={urllib.parse.quote(sess['iid'])}.{seq}"
+            form = urllib.parse.urlencode({
+                "fromLang": "auto-detect",
+                "text": chunk,
+                "to": to_code,
+                "token": sess["token"],
+                "key": sess["key"],
+                "tryFetchingGenderDebiasedTranslations": "true",
+            }).encode("utf-8")
+            req = urllib.request.Request(
+                url,
+                data=form,
+                headers={**hdrs, "Referer": f"{sess['base_host']}/translator"},
+                method="POST",
+            )
+            with sess["opener"].open(req, timeout=timeout_sec) as resp:
+                parsed = json.loads(resp.read().decode("utf-8", errors="replace"))
+            if isinstance(parsed, dict) and parsed.get("statusCode"):
+                raise ValueError(f"bing statusCode {parsed.get('statusCode')}")
+            if isinstance(parsed, list) and parsed:
+                trs = (parsed[0] or {}).get("translations") if isinstance(parsed[0], dict) else None
+                if isinstance(trs, list) and trs and isinstance(trs[0], dict):
+                    out = str(trs[0].get("text") or "")
+                    if out.strip():
+                        return out
+            raise ValueError(f"unexpected bing response: {str(parsed)[:120]}")
+        except Exception as exc:
+            last_exc = exc
+            continue
+    raise last_exc or RuntimeError("bing translate failed")
 
 
 def _protect_code_tokens_for_translate(text: str) -> tuple[str, list[str]]:
@@ -16862,8 +20164,8 @@ def _split_translate_chunks(text: str, max_chars: int = _TRANSLATE_CHUNK_CHARS) 
     return chunks
 
 
-def _google_translate_chunk_sync(chunk: str, target_lang: str, timeout_sec: float = 12.0) -> str:
-    global _TRANSLATE_GTX_COOLDOWN_UNTIL
+def _google_translate_chunk_sync(chunk: str, target_lang: str, timeout_sec: float = 10.0) -> str:
+    global _TRANSLATE_C5_COOLDOWN_UNTIL, _TRANSLATE_GTX_COOLDOWN_UNTIL, _TRANSLATE_BING_COOLDOWN_UNTIL
     if not chunk.strip():
         return chunk
     q_enc = urllib.parse.quote(chunk)
@@ -16875,29 +20177,41 @@ def _google_translate_chunk_sync(chunk: str, target_lang: str, timeout_sec: floa
     errors: list[str] = []
     now_ts = time.time()
 
-    # 1. Primary A: clients5.google.com (high reliability, Google neural quality, low rate-limit sensitivity)
-    try:
-        url_c5 = f"https://clients5.google.com/translate_a/t?client=dict-chrome-ex&sl=auto&tl={tl_enc}&q={q_enc}"
-        with urllib.request.urlopen(urllib.request.Request(url_c5, method="GET", headers=hdrs), timeout=timeout_sec) as resp:
-            parsed2 = json.loads(resp.read().decode("utf-8", errors="replace"))
-        if isinstance(parsed2, list) and parsed2:
-            if isinstance(parsed2[0], str):
-                out2 = "".join(str(x) for x in parsed2 if isinstance(x, str))
-                if out2.strip():
-                    return out2
-            if isinstance(parsed2[0], list) and parsed2[0] and isinstance(parsed2[0][0], str):
-                out2 = "".join(str(seg[0]) for seg in parsed2 if isinstance(seg, list) and seg and isinstance(seg[0], str))
-                if out2.strip():
-                    return out2
-    except Exception as exc:
-        errors.append(f"clients5:{exc}")
+    # 1. Primary A: Bing Direct Neural Translator (fast, direct in CN, immune to shared proxy 429)
+    if now_ts >= _TRANSLATE_BING_COOLDOWN_UNTIL:
+        try:
+            bing_out = _bing_translate_chunk_sync(chunk, target_lang, timeout_sec=timeout_sec)
+            if bing_out.strip():
+                return bing_out
+        except Exception as exc:
+            if "429" in str(exc) or "205" in str(exc):
+                _TRANSLATE_BING_COOLDOWN_UNTIL = time.time() + 180.0
+            errors.append(f"bing:{exc}")
 
-    # 2. Fallback B: translate.googleapis.com (with 5-min cooldown on HTTP 429)
+    # 2. Fallback B: clients5.google.com (with 5-min cooldown on HTTP 429)
+    if now_ts >= _TRANSLATE_C5_COOLDOWN_UNTIL:
+        try:
+            url_c5 = f"https://clients5.google.com/translate_a/t?client=dict-chrome-ex&sl=auto&tl={tl_enc}&q={q_enc}"
+            parsed2 = _open_translate_json(url_c5, hdrs, timeout_sec)
+            if isinstance(parsed2, list) and parsed2:
+                if isinstance(parsed2[0], str):
+                    out2 = "".join(str(x) for x in parsed2 if isinstance(x, str))
+                    if out2.strip():
+                        return out2
+                if isinstance(parsed2[0], list) and parsed2[0] and isinstance(parsed2[0][0], str):
+                    out2 = "".join(str(seg[0]) for seg in parsed2 if isinstance(seg, list) and seg and isinstance(seg[0], str))
+                    if out2.strip():
+                        return out2
+        except Exception as exc:
+            if "429" in str(exc):
+                _TRANSLATE_C5_COOLDOWN_UNTIL = time.time() + 300.0
+            errors.append(f"clients5:{exc}")
+
+    # 3. Fallback C: translate.googleapis.com (with 5-min cooldown on HTTP 429)
     if now_ts >= _TRANSLATE_GTX_COOLDOWN_UNTIL:
         try:
             url1 = f"https://translate.googleapis.com/translate_a/single?client=gtx&sl=auto&tl={tl_enc}&dt=t&q={q_enc}"
-            with urllib.request.urlopen(urllib.request.Request(url1, method="GET", headers=hdrs), timeout=timeout_sec) as resp:
-                parsed = json.loads(resp.read().decode("utf-8", errors="replace"))
+            parsed = _open_translate_json(url1, hdrs, timeout_sec)
             if isinstance(parsed, list) and parsed and isinstance(parsed[0], list):
                 parts = [seg[0] for seg in parsed[0] if isinstance(seg, list) and seg and isinstance(seg[0], str)]
                 if parts:
@@ -16907,7 +20221,7 @@ def _google_translate_chunk_sync(chunk: str, target_lang: str, timeout_sec: floa
                 _TRANSLATE_GTX_COOLDOWN_UNTIL = time.time() + 300.0
             errors.append(f"gtx:{exc}")
 
-    # 3. Fallback C: MyMemory public translate (<= 450 chars per slice)
+    # 4. Fallback D: MyMemory public translate (<= 450 chars per slice; prefer direct IP to avoid proxy 429)
     try:
         src_lang = "zh-CN" if target_lang.lower().startswith("en") else "en"
         mm_chunks = _split_translate_chunks(chunk, 450)
@@ -16917,11 +20231,21 @@ def _google_translate_chunk_sync(chunk: str, target_lang: str, timeout_sec: floa
                 "https://api.mymemory.translated.net/get"
                 f"?q={urllib.parse.quote(mc)}&langpair={urllib.parse.quote(src_lang)}|{tl_enc}"
             )
-            with urllib.request.urlopen(urllib.request.Request(url3, method="GET", headers=hdrs), timeout=timeout_sec) as resp:
-                parsed3 = json.loads(resp.read().decode("utf-8", errors="replace"))
+            parsed3 = _open_translate_json(url3, hdrs, timeout_sec, prefer_direct=True)
+            if not isinstance(parsed3, dict):
+                raise ValueError("invalid mymemory response")
+            resp_status = int(parsed3.get("responseStatus") or 0)
+            if resp_status != 200:
+                raise ValueError(f"mymemory status {resp_status}")
             tr_txt = str((parsed3.get("responseData") or {}).get("translatedText") or "").strip()
-            if not tr_txt:
-                raise ValueError("empty mymemory response")
+            tr_up = tr_txt.upper()
+            if (
+                not tr_txt
+                or "MYMEMORY WARNING" in tr_up
+                or "PLEASE SELECT TWO DISTINCT LANGUAGES" in tr_up
+                or "QUERY LENGTH LIMIT EXCEEDED" in tr_up
+            ):
+                raise ValueError(f"mymemory rejected: {tr_txt[:80]}")
             mm_parts.append(tr_txt)
         if mm_parts:
             return "\n\n".join(mm_parts) if len(mm_parts) > 1 and "\n\n" in chunk else "".join(mm_parts)
@@ -16931,9 +20255,11 @@ def _google_translate_chunk_sync(chunk: str, target_lang: str, timeout_sec: floa
     raise RuntimeError("; ".join(errors) or "translate failed")
 
 
-def _translate_single_text_sync(raw_text: str, target_lang: str) -> tuple[str, bool]:
+def _translate_single_text_sync(raw_text: str, target_lang: str, *, strict_target: bool = False) -> tuple[str, bool]:
     txt = str(raw_text or "")
     if not txt.strip():
+        return txt, True
+    if strict_target and _text_already_in_target_lang(txt, target_lang):
         return txt, True
     cache_key = hashlib.sha256(f"{target_lang}\n{txt}".encode("utf-8", errors="replace")).hexdigest()
     with _TRANSLATE_CACHE_LOCK:
@@ -16984,22 +20310,50 @@ async def handle_translate(request: web.Request) -> web.Response:
     if total_chars > 45000:
         return web.json_response({"ok": False, "error": "待翻译内容超过 45000 字符上限"}, status=400)
 
+    raw_target = str(body.get("target") or "auto")
+    strict_target = bool(body.get("strict_target")) or str(body.get("mode") or "").strip().lower() == "live"
+    norm_req_target = _normalize_translate_lang(raw_target)
     sample = "\n".join(s[:1200] for s in items if s.strip())[:4000]
-    target_lang = _resolve_translate_target(sample, str(body.get("target") or "auto"))
+    non_empty_items = [s for s in items if s.strip()]
+
+    if strict_target and norm_req_target:
+        target_lang = norm_req_target
+        skip_already_in_target = True
+    elif norm_req_target and len(non_empty_items) > 1:
+        # Mixed-language batch guard: never let one Chinese block flip an English block to "en"!
+        # Only flip target when ALL non-empty items are already in the requested target language.
+        if all(_text_already_in_target_lang(s, norm_req_target) for s in non_empty_items):
+            target_lang = "en" if norm_req_target == "zh-CN" else "zh-CN"
+            skip_already_in_target = False
+        else:
+            target_lang = norm_req_target
+            skip_already_in_target = True
+    else:
+        target_lang = _resolve_translate_target(sample, raw_target, strict_target=strict_target)
+        skip_already_in_target = bool(strict_target)
 
     def _run_batch() -> tuple[list[str], bool]:
         if len(items) <= 1:
             results = []
             all_cached = True
             for item in items:
-                tr, was_cached = _translate_single_text_sync(item, target_lang)
+                tr, was_cached = _translate_single_text_sync(
+                    item, target_lang, strict_target=skip_already_in_target
+                )
                 results.append(tr)
                 if not was_cached:
                     all_cached = False
             return results, all_cached
         max_w = min(3, len(items))
         with concurrent.futures.ThreadPoolExecutor(max_workers=max_w) as pool:
-            paired = list(pool.map(lambda s: _translate_single_text_sync(s, target_lang), items))
+            paired = list(
+                pool.map(
+                    lambda s: _translate_single_text_sync(
+                        s, target_lang, strict_target=skip_already_in_target
+                    ),
+                    items,
+                )
+            )
         results = [p[0] for p in paired]
         all_cached = all(p[1] for p in paired)
         return results, all_cached
@@ -17830,10 +21184,434 @@ def _project_offload_policy(raw: Any) -> dict[str, Any]:
     return out
 
 
+def _extract_offload_remote_conv_id(conv_url: Any) -> str:
+    s = str(conv_url or "").strip()
+    if not s:
+        return ""
+    m = _OFFLOAD_CONV_URL_RE.match(s)
+    return m.group(1) if m else ""
+
+
+def _resolve_offload_safe_path(
+    raw_path: Any,
+    preview_roots: tuple[pathlib.Path, ...] | None = None,
+) -> pathlib.Path | None:
+    """Resolve an offload file path strictly within preview allowed roots and outside sensitive paths."""
+    if not isinstance(raw_path, str):
+        return None
+    s = raw_path.strip()
+    if not s:
+        return None
+    if _has_unsafe_raw_path(s, allow_absolute=True):
+        return None
+    cand = pathlib.Path(s)
+    if not cand.is_absolute():
+        if _has_unsafe_raw_path(s, allow_absolute=False):
+            return None
+        cand = WORKSPACE_ROOT / s
+    try:
+        rp = cand.resolve()
+    except Exception:
+        return None
+    roots = preview_roots if preview_roots is not None else _get_preview_allowed_roots()
+    if not _is_within_allowed_roots(rp, roots) or _is_sensitive_path(rp):
+        return None
+    return rp
+
+
+def _is_sensitive_offload_hint(raw_val: str) -> bool:
+    s = str(raw_val or "").strip()
+    if not s:
+        return False
+    bn = _safe_basename_only(s)
+    if bn and _is_sensitive_path(WORKSPACE_ROOT / bn):
+        return True
+    if not _has_unsafe_raw_path(s, allow_absolute=True):
+        try:
+            if _is_sensitive_path(pathlib.Path(s)):
+                return True
+        except Exception:
+            pass
+    return False
+
+
+def _parse_offload_downloaded_files_raw(raw: Any) -> list[dict[str, Any]]:
+    if not raw:
+        return []
+    items: Any = raw
+    if isinstance(raw, str):
+        raw_s = raw.strip()
+        if not raw_s:
+            return []
+        try:
+            items = json.loads(raw_s)
+        except Exception:
+            return []
+    if not isinstance(items, (list, tuple)):
+        return []
+    out: list[dict[str, Any]] = []
+    for entry in items:
+        if isinstance(entry, dict):
+            out.append(entry)
+        elif isinstance(entry, str) and entry.strip():
+            out.append({"path": entry.strip()})
+    return out
+
+
+def _sanitize_offload_downloaded_files(
+    raw: Any,
+    preview_roots: tuple[pathlib.Path, ...] | None = None,
+) -> list[dict[str, Any]]:
+    roots = preview_roots if preview_roots is not None else _get_preview_allowed_roots()
+    parsed = _parse_offload_downloaded_files_raw(raw)
+    if not parsed:
+        return []
+    out: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for item in parsed:
+        rp = _resolve_offload_safe_path(item.get("path"), roots)
+        if rp is None:
+            continue
+        try:
+            if rp.is_dir():
+                continue
+            exists = rp.is_file()
+            live_size = int(rp.stat().st_size) if exists else 0
+        except OSError:
+            exists = False
+            live_size = 0
+        ps = rp.as_posix()
+        pkey = ps.lower() if os.name == "nt" else ps
+        if pkey in seen:
+            continue
+        seen.add(pkey)
+        if exists:
+            size_bytes = live_size
+        else:
+            rec_sz = item.get("size_bytes") if "size_bytes" in item else item.get("size")
+            try:
+                size_bytes = max(0, int(rec_sz or 0)) if not isinstance(rec_sz, bool) else 0
+            except (TypeError, ValueError):
+                size_bytes = 0
+        filename = _safe_basename_only(item.get("filename") or item.get("name") or rp.name) or rp.name
+        mime_type = str(item.get("mime_type") or item.get("mime") or "").strip()
+        if not mime_type:
+            mime_type = mimetypes.guess_type(filename)[0] or "application/octet-stream"
+        sha256 = str(item.get("sha256") or "").strip()[:128]
+        out.append({
+            "filename": filename,
+            "path": ps,
+            "size_bytes": size_bytes,
+            "sha256": sha256,
+            "mime_type": mime_type,
+            "exists": exists,
+        })
+    return out
+
+
+def _build_offload_delivered_files(raw: dict[str, Any]) -> list[dict[str, Any]]:
+    """Build sanitized, deduplicated offload deliverables compatible with frontend `renderDeliverableChipsHtml`."""
+    if not isinstance(raw, dict):
+        return []
+    roots = _get_preview_allowed_roots()
+    out: list[dict[str, Any]] = []
+    seen: set[str] = set()
+
+    raw_dl = raw.get("downloaded_files")
+    if not raw_dl and "downloaded_files_json" in raw:
+        raw_dl = raw.get("downloaded_files_json")
+
+    for item in _parse_offload_downloaded_files_raw(raw_dl):
+        rp = _resolve_offload_safe_path(item.get("path"), roots)
+        if rp is None:
+            continue
+        try:
+            if rp.is_dir():
+                continue
+            exists = rp.is_file()
+            live_size = int(rp.stat().st_size) if exists else 0
+        except OSError:
+            exists = False
+            live_size = 0
+        ps = rp.as_posix()
+        pkey = ps.lower() if os.name == "nt" else ps
+        if pkey in seen:
+            continue
+        seen.add(pkey)
+        if exists:
+            size_val = live_size
+        else:
+            rec_sz = item.get("size_bytes") if "size_bytes" in item else item.get("size")
+            try:
+                size_val = max(0, int(rec_sz or 0)) if not isinstance(rec_sz, bool) else 0
+            except (TypeError, ValueError):
+                size_val = 0
+        filename = _safe_basename_only(item.get("filename") or item.get("name") or rp.name) or rp.name
+        ext = (rp.suffix or pathlib.Path(filename).suffix).lower()
+        mime_type = str(item.get("mime_type") or item.get("mime") or "").strip()
+        if not mime_type:
+            mime_type = mimetypes.guess_type(filename)[0] or "application/octet-stream"
+        sha256 = str(item.get("sha256") or "").strip()[:128]
+        out.append({
+            "name": filename,
+            "path": ps,
+            "size": size_val,
+            "ext": ext,
+            "mime": mime_type,
+            "sha256": sha256,
+            "exists": exists,
+            "source": "downloaded",
+        })
+
+    raw_target = raw.get("target_file_path")
+    if isinstance(raw_target, str) and raw_target.strip():
+        rp = _resolve_offload_safe_path(raw_target, roots)
+        if rp is not None:
+            try:
+                is_dir = rp.is_dir()
+                exists = (not is_dir) and rp.is_file()
+                live_size = int(rp.stat().st_size) if exists else 0
+            except OSError:
+                is_dir = False
+                exists = False
+                live_size = 0
+            if not is_dir:
+                ps = rp.as_posix()
+                pkey = ps.lower() if os.name == "nt" else ps
+                if pkey not in seen:
+                    seen.add(pkey)
+                    filename = rp.name
+                    ext = rp.suffix.lower()
+                    mime_type = mimetypes.guess_type(filename)[0] or "application/octet-stream"
+                    out.append({
+                        "name": filename,
+                        "path": ps,
+                        "size": live_size,
+                        "ext": ext,
+                        "mime": mime_type,
+                        "sha256": "",
+                        "exists": exists,
+                        "source": "target_file",
+                    })
+
+    return out
+
+
+def _normalize_offload_attachments(raw: Any) -> list[dict[str, Any]]:
+    """Normalize offload attachments from list/dict/JSON string without leaking forbidden PC paths."""
+    if not raw:
+        return []
+    items: Any = raw
+    if isinstance(raw, str):
+        raw_s = raw.strip()
+        if not raw_s:
+            return []
+        if raw_s.startswith("["):
+            try:
+                parsed = json.loads(raw_s)
+                items = parsed if isinstance(parsed, list) else [raw_s]
+            except Exception:
+                items = [raw_s]
+        else:
+            items = [raw_s]
+    if not isinstance(items, (list, tuple)):
+        return []
+
+    roots = _get_preview_allowed_roots()
+    out: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for entry in items:
+        raw_path = ""
+        raw_name = ""
+        if isinstance(entry, dict):
+            raw_path = str(entry.get("path") or "").strip()
+            raw_name = str(entry.get("name") or entry.get("filename") or "").strip()
+            if not raw_path and raw_name and ("/" in raw_name or "\\" in raw_name or ":" in raw_name):
+                raw_path = raw_name
+                raw_name = ""
+        elif isinstance(entry, str):
+            s = entry.strip()
+            if not s:
+                continue
+            if "/" in s or "\\" in s or ":" in s:
+                raw_path = s
+            else:
+                raw_name = s
+        else:
+            continue
+
+        if raw_path:
+            rp = _resolve_offload_safe_path(raw_path, roots)
+            if rp is None:
+                continue
+            try:
+                if rp.is_dir():
+                    continue
+                exists = rp.is_file()
+                size_val = int(rp.stat().st_size) if exists else 0
+            except OSError:
+                exists = False
+                size_val = 0
+            ps = rp.as_posix()
+            key = "p:" + (ps.lower() if os.name == "nt" else ps)
+            if key in seen:
+                continue
+            seen.add(key)
+            name = _safe_basename_only(raw_name or rp.name) or rp.name
+            ext = (rp.suffix or pathlib.Path(name).suffix).lower()
+            out.append({
+                "name": name,
+                "path": ps,
+                "size": size_val,
+                "ext": ext,
+                "exists": exists,
+            })
+            continue
+
+        safe_name = _safe_basename_only(raw_name)
+        if not safe_name or _is_sensitive_offload_hint(safe_name):
+            continue
+        key = "n:" + safe_name.lower()
+        if key in seen:
+            continue
+        seen.add(key)
+        ext = pathlib.Path(safe_name).suffix.lower()
+        out.append({
+            "name": safe_name,
+            "path": "",
+            "size": 0,
+            "ext": ext,
+            "exists": False,
+        })
+    return out
+
+
+def _read_offload_archive_json(task_id: str) -> dict[str, Any] | None:
+    """Safely read `<archives_dir>/<task_id>.json` strictly inside the resolved offload archives directory."""
+    tid = str(task_id or "").strip()
+    if not tid or not _OFFLOAD_TASK_ID_RE.match(tid) or tid.startswith("leg_"):
+        return None
+    archives_dir = _get_offload_archives_dir()
+    if archives_dir is None:
+        return None
+    try:
+        arch_root = archives_dir.resolve()
+        cand = (arch_root / f"{tid}.json").resolve()
+        if cand.parent != arch_root or not cand.is_relative_to(arch_root):
+            return None
+        if not cand.is_file() or cand.is_symlink():
+            return None
+        if cand.stat().st_size > 16 * 1024 * 1024:
+            return None
+        parsed = json.loads(cand.read_text(encoding="utf-8", errors="replace"))
+        return parsed if isinstance(parsed, dict) else None
+    except Exception:
+        return None
+
+
+def _enrich_offload_record_files_from_archive(
+    rec: dict[str, Any],
+    *,
+    include_text: bool = False,
+) -> dict[str, Any]:
+    """Return a copy of `rec` enriched with file metadata (and optional text) from `archives/<task_id>.json`."""
+    if not isinstance(rec, dict):
+        return {}
+    out = dict(rec)
+    tid = str(out.get("task_id") or out.get("id") or "").strip()
+    if not tid or not _OFFLOAD_TASK_ID_RE.match(tid) or tid.startswith("leg_") or bool(out.get("is_legacy")):
+        return out
+
+    raw_dl = out.get("downloaded_files")
+    if not raw_dl and "downloaded_files_json" in out:
+        raw_dl = out.get("downloaded_files_json")
+    has_dl = bool(_parse_offload_downloaded_files_raw(raw_dl))
+
+    need_text = include_text and (
+        not str(out.get("prompt") or "").strip()
+        or not str(out.get("response") or out.get("reply") or "").strip()
+    )
+    if has_dl and not need_text:
+        return out
+
+    doc = _read_offload_archive_json(tid)
+    if not isinstance(doc, dict):
+        return out
+
+    if not has_dl:
+        doc_dl = doc.get("downloaded_files")
+        if doc_dl:
+            out["downloaded_files"] = copy.deepcopy(doc_dl)
+    if not str(out.get("target_file_path") or "").strip() and str(doc.get("target_file_path") or "").strip():
+        out["target_file_path"] = str(doc.get("target_file_path") or "").strip()
+    raw_att = out.get("attachments")
+    if not raw_att and "attachments_json" in out:
+        raw_att = out.get("attachments_json")
+    if not _normalize_offload_attachments(raw_att) and doc.get("attachments"):
+        out["attachments"] = copy.deepcopy(doc.get("attachments"))
+    if include_text:
+        if not str(out.get("prompt") or "").strip() and str(doc.get("prompt") or ""):
+            out["prompt"] = str(doc.get("prompt") or "")
+        if not str(out.get("response") or out.get("reply") or "").strip() and str(doc.get("response") or ""):
+            out["response"] = str(doc.get("response") or "")
+    return out
+
+
+def _attach_offload_file_fields(
+    out: dict[str, Any],
+    enriched: dict[str, Any],
+    *,
+    is_archive: bool = False,
+) -> None:
+    """Attach strictly sanitized file metadata (`downloaded_files`, `attachments`, `delivered_files`, `file_count`, `target_file_path`)."""
+    preview_roots = _get_preview_allowed_roots()
+    raw_dl = enriched.get("downloaded_files")
+    if not raw_dl and "downloaded_files_json" in enriched:
+        raw_dl = enriched.get("downloaded_files_json")
+    raw_att = enriched.get("attachments")
+    if not raw_att and "attachments_json" in enriched:
+        raw_att = enriched.get("attachments_json")
+
+    safe_dl = _sanitize_offload_downloaded_files(raw_dl, preview_roots)
+    safe_att = _normalize_offload_attachments(raw_att)
+    delivered = _build_offload_delivered_files(enriched)
+
+    raw_target = str(enriched.get("target_file_path") or "").strip()
+    safe_target_p = _resolve_offload_safe_path(raw_target, preview_roots) if raw_target else None
+    if safe_target_p is not None:
+        try:
+            if safe_target_p.is_dir():
+                safe_target_p = None
+        except OSError:
+            safe_target_p = None
+
+    if safe_target_p is not None:
+        out["target_file_path"] = safe_target_p.as_posix()
+        if is_archive:
+            out["target_filename"] = safe_target_p.name
+    else:
+        if is_archive:
+            out.pop("target_file_path", None)
+            raw_tfn = str(enriched.get("target_filename") or raw_target or "").strip()
+            target_fn = _safe_basename_only(raw_tfn)
+            if target_fn and not _is_sensitive_offload_hint(raw_tfn):
+                out["target_filename"] = target_fn
+            else:
+                out.pop("target_filename", None)
+        else:
+            out["target_file_path"] = ""
+
+    out["downloaded_files"] = safe_dl
+    out["attachments"] = safe_att
+    out["delivered_files"] = delivered
+    out["file_count"] = len(delivered)
+
+
 def _project_offload_task(raw: Any) -> dict[str, Any]:
     if not isinstance(raw, dict):
         return {}
-    out = {k: raw[k] for k in _OFFLOAD_TASK_ALLOWED_KEYS if k in raw}
+    enriched = _enrich_offload_record_files_from_archive(raw)
+    out = {k: enriched[k] for k in _OFFLOAD_TASK_ALLOWED_KEYS if k in enriched}
     if "model" in out and isinstance(out["model"], str):
         out["model"] = _normalize_offload_model_name(out["model"])
     if "thinking_level" in out:
@@ -17850,6 +21628,9 @@ def _project_offload_task(raw: Any) -> dict[str, Any]:
             out["is_legacy"] = True
         elif tid_chk:
             out["is_legacy"] = False
+    if not str(out.get("output_preview") or "").strip() and str(enriched.get("reply") or "").strip():
+        out["output_preview"] = _cap_utf8_text(enriched.get("reply"), _OFFLOAD_OUTPUT_PREVIEW_MAX_BYTES)[0]
+    _attach_offload_file_fields(out, enriched, is_archive=False)
     return out
 
 
@@ -17881,11 +21662,12 @@ def _cap_utf8_text(val: Any, max_bytes: int = _OFFLOAD_ARCHIVE_TEXT_MAX_BYTES) -
     return raw[:max_bytes].decode("utf-8", errors="ignore"), True
 
 
-def _project_offload_archive_item(raw: Any) -> dict[str, Any]:
-    """Project strictly whitelisted archive metadata (never exposes raw PC filesystem paths)."""
+def _project_offload_archive_item(raw: Any, *, _already_enriched: bool = False) -> dict[str, Any]:
+    """Project strictly whitelisted archive metadata (never exposes forbidden or sensitive PC paths)."""
     if not isinstance(raw, dict):
         return {}
-    out: dict[str, Any] = {k: raw[k] for k in _OFFLOAD_ARCHIVE_ITEM_ALLOWED_KEYS if k in raw}
+    enriched = raw if _already_enriched else _enrich_offload_record_files_from_archive(raw)
+    out: dict[str, Any] = {k: enriched[k] for k in _OFFLOAD_ARCHIVE_ITEM_ALLOWED_KEYS if k in enriched}
     if "model" in out and isinstance(out["model"], str):
         out["model"] = _normalize_offload_model_name(out["model"])
     if "thinking_level" in out:
@@ -17899,16 +21681,14 @@ def _project_offload_archive_item(raw: Any) -> dict[str, Any]:
     if "local_deleted" in out:
         out["local_deleted"] = bool(out["local_deleted"])
     arch_fn = _safe_basename_only(
-        raw.get("archive_filename")
-        or raw.get("md_path")
-        or raw.get("json_path")
+        enriched.get("archive_filename")
+        or enriched.get("md_path")
+        or enriched.get("json_path")
         or ""
     )
     if arch_fn:
         out["archive_filename"] = arch_fn
-    target_fn = _safe_basename_only(raw.get("target_filename") or raw.get("target_file_path") or "")
-    if target_fn:
-        out["target_filename"] = target_fn
+    _attach_offload_file_fields(out, enriched, is_archive=True)
     return out
 
 
@@ -17916,28 +21696,618 @@ def _project_offload_archive_detail(raw: Any) -> dict[str, Any]:
     """Project full single archive detail with safe 256KB UTF-8 text caps for mobile memory."""
     if not isinstance(raw, dict):
         return {}
-    out = _project_offload_archive_item(raw)
-    prompt_txt, prompt_trunc = _cap_utf8_text(raw.get("prompt"), _OFFLOAD_ARCHIVE_TEXT_MAX_BYTES)
-    resp_raw = raw.get("response") if "response" in raw else raw.get("reply")
+    enriched = _enrich_offload_record_files_from_archive(raw, include_text=True)
+    out = _project_offload_archive_item(enriched, _already_enriched=True)
+    prompt_txt, prompt_trunc = _cap_utf8_text(enriched.get("prompt"), _OFFLOAD_ARCHIVE_TEXT_MAX_BYTES)
+    resp_raw = enriched.get("response") if "response" in enriched else enriched.get("reply")
     resp_txt, resp_trunc = _cap_utf8_text(resp_raw, _OFFLOAD_ARCHIVE_TEXT_MAX_BYTES)
     out["prompt"] = prompt_txt
     out["response"] = resp_txt
     out["prompt_truncated"] = prompt_trunc
     out["response_truncated"] = resp_trunc
-    out.setdefault("task_id", str(raw.get("task_id") or raw.get("id") or ""))
-    out.setdefault("summary", str(raw.get("summary") or raw.get("task_summary") or ""))
-    out.setdefault("subtask_label", str(raw.get("subtask_label") or ""))
-    out.setdefault("parent_job_id", str(raw.get("parent_job_id") or ""))
-    out.setdefault("mode", str(raw.get("mode") or "task"))
-    out.setdefault("model", _normalize_offload_model_name(raw.get("model"), default=""))
-    out.setdefault("thinking_level", _normalize_offload_thinking_level(raw.get("thinking_level"), default=""))
-    out.setdefault("conv_url", str(raw.get("conv_url") or ""))
-    out.setdefault("remote_conv_id", str(raw.get("remote_conv_id") or ""))
-    out["remote_deleted"] = bool(raw.get("remote_deleted", False))
-    out.setdefault("created_at", raw.get("created_at") or "")
-    out.setdefault("duration_s", raw.get("duration_s", 0.0))
-    out.setdefault("saved_tokens", raw.get("saved_tokens", 0))
-    out.setdefault("receipt_code", str(raw.get("receipt_code") or ""))
+    out.setdefault("task_id", str(enriched.get("task_id") or enriched.get("id") or ""))
+    out.setdefault("summary", str(enriched.get("summary") or enriched.get("task_summary") or ""))
+    out.setdefault("subtask_label", str(enriched.get("subtask_label") or ""))
+    out.setdefault("parent_job_id", str(enriched.get("parent_job_id") or ""))
+    out.setdefault("mode", str(enriched.get("mode") or "task"))
+    out.setdefault("model", _normalize_offload_model_name(enriched.get("model"), default=""))
+    out.setdefault("thinking_level", _normalize_offload_thinking_level(enriched.get("thinking_level"), default=""))
+    out.setdefault("conv_url", str(enriched.get("conv_url") or ""))
+    out.setdefault("remote_conv_id", str(enriched.get("remote_conv_id") or ""))
+    out["remote_deleted"] = bool(enriched.get("remote_deleted", False))
+    out.setdefault("created_at", enriched.get("created_at") or "")
+    out.setdefault("duration_s", enriched.get("duration_s", 0.0))
+    out.setdefault("saved_tokens", enriched.get("saved_tokens", 0))
+    out.setdefault("receipt_code", str(enriched.get("receipt_code") or ""))
+    return out
+
+
+def _open_offload_ledger_ro(db_path: pathlib.Path | None = None) -> sqlite3.Connection | None:
+    """Open local `offload_ledger.db` in strictly read-only mode (never creates or mutates DB)."""
+    target = db_path if db_path is not None else _get_offload_db_path()
+    if target is None:
+        return None
+    try:
+        rp = target.resolve()
+        if not rp.is_file():
+            return None
+        uri = f"file:{urllib.parse.quote(rp.as_posix(), safe='/:')}?mode=ro"
+        con = sqlite3.connect(uri, uri=True, timeout=2.0)
+        con.row_factory = sqlite3.Row
+        con.execute("PRAGMA query_only = ON")
+        return con
+    except Exception:
+        return None
+
+
+def _sqlite_table_columns(con: sqlite3.Connection, table_name: str) -> set[str]:
+    if not re.match(r"^[A-Za-z_][A-Za-z0-9_]*\Z", table_name):
+        return set()
+    try:
+        rows = con.execute(f"PRAGMA table_info({table_name})").fetchall()
+        return {str(r[1]) for r in rows}
+    except Exception:
+        return set()
+
+
+def _format_offline_task_row(row: dict[str, Any], *, include_previews: bool = False) -> dict[str, Any]:
+    tid = str(row.get("id") or "").strip()
+    conv_url = str(row.get("conv_url") or "")
+    remote_cid = str(row.get("remote_conv_id") or "") or _extract_offload_remote_conv_id(conv_url)
+    raw_model = str(row.get("actual_model") or row.get("model") or _OFFLOAD_DEFAULT_MODEL).strip()
+    raw_mode = str(row.get("mode") or "task").strip().lower()
+    mode = "chat" if raw_mode == "chat" else "task"
+    item: dict[str, Any] = {
+        "id": tid,
+        "task_id": tid,
+        "parent_job_id": str(row.get("parent_job_id") or ""),
+        "subtask_label": str(row.get("subtask_label") or ""),
+        "conversation_policy": str(row.get("conversation_policy") or "fresh").strip().lower() or "fresh",
+        "summary": str(row.get("summary") or ""),
+        "mode": mode,
+        "model": _normalize_offload_model_name(raw_model, default=_OFFLOAD_DEFAULT_MODEL),
+        "thinking_level": "" if mode == "task" else _normalize_offload_thinking_level(row.get("thinking_level"), default=""),
+        "source": str(row.get("source") or "mcp"),
+        "status": str(row.get("status") or "queued"),
+        "stage": str(row.get("stage") or row.get("status") or "queued"),
+        "target_file_path": str(row.get("target_file_path") or ""),
+        "attachments_json": row.get("attachments_json") or "",
+        "downloaded_files_json": row.get("downloaded_files_json") or "[]",
+        "duration_s": round(float(row.get("duration_s") or 0.0), 2),
+        "saved_tokens": int(row.get("saved_tokens") or 0),
+        "receipt_code": str(row.get("receipt_code") or ""),
+        "error_code": str(row.get("error_code") or ""),
+        "error_message": str(row.get("error_message") or ""),
+        "created_at": str(row.get("created_at") or ""),
+        "updated_at": str(row.get("updated_at") or ""),
+        "conv_url": conv_url,
+        "remote_conv_id": remote_cid,
+        "remote_deleted": bool(row.get("remote_deleted", 0)),
+        "archive_available": bool(row.get("archive_available", 0)),
+        "is_legacy": False,
+    }
+    if include_previews:
+        item["prompt_preview"] = str(row.get("prompt_preview") or row.get("prompt_text") or "")[:1200]
+        item["output_preview"] = _cap_utf8_text(row.get("output_preview") or "", _OFFLOAD_OUTPUT_PREVIEW_MAX_BYTES)[0]
+    return item
+
+
+def _format_offline_ledger_as_task(row: dict[str, Any], *, include_previews: bool = False) -> dict[str, Any]:
+    raw_status = str(row.get("status") or "")
+    is_ok = raw_status == "SUCCESS"
+    status = "ok" if is_ok else ("cancelled" if raw_status == "CANCELLED" else "error")
+    err_code = str(row.get("error_code") or ("" if is_ok else raw_status))
+    err_msg = str(row.get("error_message") or ("" if is_ok else (row.get("reply_preview") or "")))
+    conv_url = str(row.get("chat_url") or "")
+    raw_model = str(row.get("actual_model") or row.get("model_mode") or _OFFLOAD_DEFAULT_MODEL).strip()
+    raw_mode = str(row.get("mode") or "chat").strip().lower()
+    mode = "task" if raw_mode == "task" else "chat"
+    tid = f"leg_{row.get('id')}"
+    item: dict[str, Any] = {
+        "id": tid,
+        "task_id": tid,
+        "parent_job_id": "",
+        "subtask_label": "",
+        "conversation_policy": "fresh",
+        "summary": str(row.get("task_summary") or ""),
+        "mode": mode,
+        "model": _normalize_offload_model_name(raw_model, default=_OFFLOAD_DEFAULT_MODEL),
+        "thinking_level": "" if mode == "task" else _normalize_offload_thinking_level(row.get("thinking_level"), default=""),
+        "source": str(row.get("source") or "mcp"),
+        "status": status,
+        "stage": "done" if is_ok else status,
+        "target_file_path": str(row.get("target_file_path") or ""),
+        "attachments": [],
+        "downloaded_files": [],
+        "duration_s": round(float(row.get("duration_s") or 0.0), 2),
+        "saved_tokens": int(row.get("estimated_tokens_saved") or 0),
+        "receipt_code": str(row.get("receipt_code") or ""),
+        "error_code": err_code,
+        "error_message": err_msg,
+        "created_at": str(row.get("timestamp") or ""),
+        "updated_at": str(row.get("timestamp") or ""),
+        "conv_url": conv_url,
+        "remote_conv_id": _extract_offload_remote_conv_id(conv_url),
+        "remote_deleted": False,
+        "archive_available": False,
+        "is_legacy": True,
+    }
+    if include_previews:
+        item["prompt_preview"] = str(row.get("prompt_preview") or "")
+        item["output_preview"] = _cap_utf8_text(row.get("reply_preview") or "", _OFFLOAD_OUTPUT_PREVIEW_MAX_BYTES)[0]
+    return item
+
+
+def _format_offline_archive_row(row: dict[str, Any]) -> dict[str, Any]:
+    tid = str(row.get("task_id") or "").strip()
+    conv_url = str(row.get("conv_url") or "")
+    remote_cid = str(row.get("remote_conv_id") or "") or _extract_offload_remote_conv_id(conv_url)
+    md_path = str(row.get("md_path") or "")
+    raw_model = str(row.get("actual_model") or row.get("model") or _OFFLOAD_DEFAULT_MODEL).strip()
+    raw_mode = str(row.get("mode") or "task").strip().lower()
+    mode = "chat" if raw_mode == "chat" else "task"
+    return {
+        "task_id": tid,
+        "receipt_code": str(row.get("receipt_code") or ""),
+        "parent_job_id": str(row.get("parent_job_id") or ""),
+        "subtask_label": str(row.get("subtask_label") or ""),
+        "summary": str(row.get("summary") or ""),
+        "mode": mode,
+        "model": _normalize_offload_model_name(raw_model, default=_OFFLOAD_DEFAULT_MODEL),
+        "thinking_level": "" if mode == "task" else _normalize_offload_thinking_level(row.get("thinking_level"), default=""),
+        "source": str(row.get("source") or "mcp"),
+        "conv_url": conv_url,
+        "remote_conv_id": remote_cid,
+        "conversation_policy": str(row.get("conversation_policy") or "fresh").strip().lower() or "fresh",
+        "target_file_path": str(row.get("target_file_path") or ""),
+        "attachments_json": row.get("attachments_json") or "",
+        "downloaded_files_json": row.get("downloaded_files_json") or "[]",
+        "duration_s": round(float(row.get("duration_s") or 0.0), 2),
+        "saved_tokens": int(row.get("saved_tokens") or 0),
+        "prompt_chars": int(row.get("prompt_chars") or 0),
+        "response_chars": int(row.get("response_chars") or 0),
+        "prompt_preview": str(row.get("prompt_preview") or ""),
+        "response_preview": str(row.get("response_preview") or ""),
+        "md_path": md_path,
+        "json_path": str(row.get("json_path") or ""),
+        "archive_filename": _safe_basename_only(md_path) or (f"{tid}.md" if tid else ""),
+        "status": str(row.get("status") or "ok"),
+        "remote_deleted": bool(row.get("remote_deleted", 0)),
+        "remote_deleted_at": str(row.get("remote_deleted_at") or ""),
+        "local_deleted": bool(row.get("local_deleted", 0)),
+        "created_at": str(row.get("created_at") or ""),
+        "updated_at": str(row.get("updated_at") or ""),
+    }
+
+
+def _read_offload_tasks_offline(
+    limit: int = 30,
+    offset: int = 0,
+    status: str = "all",
+    include_legacy: bool = False,
+) -> dict[str, Any] | None:
+    """Strictly read-only fallback for GET /api/offload/tasks when daemon (18796) is stopped."""
+    con = _open_offload_ledger_ro()
+    if con is None:
+        return None
+    lim = max(1, min(50, int(limit or 30)))
+    off = max(0, int(offset or 0))
+    st_filter = str(status or "all").strip().lower()
+    if st_filter not in _OFFLOAD_TASK_STATUS_FILTERS:
+        st_filter = "all"
+
+    combined: list[tuple[float, dict[str, Any]]] = []
+    legacy_pairs: list[tuple[float, dict[str, Any]]] = []
+    try:
+        task_cols = _sqlite_table_columns(con, "offload_tasks")
+        seen_task_ids: set[str] = set()
+        seen_receipts: set[str] = set()
+        if task_cols:
+            order_col = "created_ts DESC" if "created_ts" in task_cols else "rowid DESC"
+            task_rows = [dict(r) for r in con.execute(f"SELECT * FROM offload_tasks ORDER BY {order_col}").fetchall()]
+            for r in task_rows:
+                tid = str(r.get("id") or "").strip()
+                if tid:
+                    seen_task_ids.add(tid)
+                rc = str(r.get("receipt_code") or "").strip()
+                if rc:
+                    seen_receipts.add(rc)
+                item = _format_offline_task_row(r, include_previews=False)
+                combined.append((float(r.get("created_ts") or 0.0), item))
+
+        ledger_cols = _sqlite_table_columns(con, "call_ledger")
+        if ledger_cols:
+            order_l = "ts_epoch DESC, id DESC" if "ts_epoch" in ledger_cols else "id DESC"
+            leg_rows = [dict(r) for r in con.execute(f"SELECT * FROM call_ledger ORDER BY {order_l}").fetchall()]
+            for r in leg_rows:
+                tid_l = str(r.get("task_id") or "").strip()
+                if tid_l and tid_l in seen_task_ids:
+                    continue
+                rc_l = str(r.get("receipt_code") or "").strip()
+                if rc_l and rc_l in seen_receipts:
+                    continue
+                item = _format_offline_ledger_as_task(r, include_previews=False)
+                legacy_pairs.append((float(r.get("ts_epoch") or 0.0), item))
+    except Exception:
+        return None
+    finally:
+        try:
+            con.close()
+        except Exception:
+            pass
+
+    legacy_count = len(legacy_pairs)
+    if include_legacy:
+        combined.extend(legacy_pairs)
+
+    def _matches(it: dict[str, Any]) -> bool:
+        if st_filter == "all":
+            return True
+        if st_filter == "running":
+            return it.get("status") in ("running", "queued")
+        return it.get("status") == st_filter
+
+    filtered = [pair for pair in combined if _matches(pair[1])]
+    filtered.sort(key=lambda pair: pair[0], reverse=True)
+    total = len(filtered)
+    page_items = [_project_offload_task(pair[1]) for pair in filtered[off : off + lim]]
+    return {
+        "ok": True,
+        "offload_available": False,
+        "offline_fallback": True,
+        "total": total,
+        "legacy_count": legacy_count,
+        "include_legacy": bool(include_legacy),
+        "items": page_items,
+    }
+
+
+def _read_offload_task_detail_offline(task_id: str) -> dict[str, Any] | None:
+    """Strictly read-only fallback for GET /api/offload/tasks/{task_id} when daemon (18796) is stopped."""
+    tid = str(task_id or "").strip()
+    if not tid or not _OFFLOAD_TASK_ID_RE.match(tid):
+        return None
+
+    raw_task: dict[str, Any] | None = None
+    arch_row: dict[str, Any] | None = None
+    con = _open_offload_ledger_ro()
+    if con is not None:
+        try:
+            if _sqlite_table_columns(con, "offload_tasks"):
+                row = con.execute("SELECT * FROM offload_tasks WHERE id = ?", (tid,)).fetchone()
+                if row:
+                    raw_task = _format_offline_task_row(dict(row), include_previews=True)
+            if raw_task is None and tid.startswith("leg_") and tid[4:].isdigit() and _sqlite_table_columns(con, "call_ledger"):
+                leg = con.execute("SELECT * FROM call_ledger WHERE id = ?", (int(tid[4:]),)).fetchone()
+                if leg:
+                    raw_task = _format_offline_ledger_as_task(dict(leg), include_previews=True)
+            if not tid.startswith("leg_") and _sqlite_table_columns(con, "offload_archives"):
+                ar = con.execute(
+                    "SELECT * FROM offload_archives WHERE task_id = ? AND local_deleted = 0",
+                    (tid,),
+                ).fetchone()
+                if ar:
+                    arch_row = _format_offline_archive_row(dict(ar))
+        except Exception:
+            raw_task = None
+        finally:
+            try:
+                con.close()
+            except Exception:
+                pass
+
+    if raw_task is None and arch_row is not None:
+        raw_task = {
+            "id": tid,
+            "task_id": tid,
+            "parent_job_id": arch_row.get("parent_job_id", ""),
+            "subtask_label": arch_row.get("subtask_label", ""),
+            "conversation_policy": arch_row.get("conversation_policy", "fresh"),
+            "summary": arch_row.get("summary", ""),
+            "mode": arch_row.get("mode", "task"),
+            "model": arch_row.get("model", _OFFLOAD_DEFAULT_MODEL),
+            "thinking_level": arch_row.get("thinking_level", ""),
+            "source": arch_row.get("source", "mcp"),
+            "status": arch_row.get("status", "ok"),
+            "stage": "done" if arch_row.get("status") == "ok" else arch_row.get("status", "ok"),
+            "prompt_preview": arch_row.get("prompt_preview", ""),
+            "output_preview": arch_row.get("response_preview", ""),
+            "target_file_path": arch_row.get("target_file_path", ""),
+            "attachments_json": arch_row.get("attachments_json", ""),
+            "downloaded_files_json": arch_row.get("downloaded_files_json", "[]"),
+            "duration_s": arch_row.get("duration_s", 0.0),
+            "saved_tokens": arch_row.get("saved_tokens", 0),
+            "receipt_code": arch_row.get("receipt_code", ""),
+            "created_at": arch_row.get("created_at", ""),
+            "updated_at": arch_row.get("updated_at", ""),
+            "conv_url": arch_row.get("conv_url", ""),
+            "remote_conv_id": arch_row.get("remote_conv_id", ""),
+            "remote_deleted": arch_row.get("remote_deleted", False),
+            "archive_available": True,
+            "is_legacy": False,
+        }
+
+    if raw_task is None:
+        doc = _read_offload_archive_json(tid)
+        if not isinstance(doc, dict):
+            return None
+        conv_url = str(doc.get("conv_url") or "")
+        raw_mode = str(doc.get("mode") or "task").strip().lower()
+        mode = "chat" if raw_mode == "chat" else "task"
+        raw_task = {
+            "id": tid,
+            "task_id": tid,
+            "parent_job_id": str(doc.get("parent_job_id") or ""),
+            "subtask_label": str(doc.get("subtask_label") or ""),
+            "conversation_policy": str(doc.get("conversation_policy") or "fresh"),
+            "summary": str(doc.get("summary") or tid),
+            "mode": mode,
+            "model": str(doc.get("actual_model") or doc.get("model") or _OFFLOAD_DEFAULT_MODEL),
+            "thinking_level": "" if mode == "task" else str(doc.get("thinking_level") or ""),
+            "source": str(doc.get("source") or "mcp"),
+            "status": str(doc.get("status") or "ok"),
+            "stage": "done" if str(doc.get("status") or "ok") == "ok" else str(doc.get("status") or "ok"),
+            "prompt_preview": str(doc.get("prompt") or "")[:1200],
+            "output_preview": _cap_utf8_text(doc.get("response") or "", _OFFLOAD_OUTPUT_PREVIEW_MAX_BYTES)[0],
+            "target_file_path": str(doc.get("target_file_path") or ""),
+            "attachments": doc.get("attachments") or [],
+            "downloaded_files": doc.get("downloaded_files") or [],
+            "duration_s": round(float(doc.get("duration_s") or 0.0), 2),
+            "saved_tokens": int(doc.get("saved_tokens") or 0),
+            "receipt_code": str(doc.get("receipt_code") or ""),
+            "created_at": str(doc.get("created_at") or ""),
+            "finished_at": str(doc.get("finished_at") or ""),
+            "updated_at": str(doc.get("finished_at") or doc.get("created_at") or ""),
+            "conv_url": conv_url,
+            "remote_conv_id": str(doc.get("remote_conv_id") or "") or _extract_offload_remote_conv_id(conv_url),
+            "remote_deleted": bool(doc.get("remote_deleted", False)),
+            "archive_available": True,
+            "is_legacy": False,
+        }
+    elif arch_row is not None:
+        if not _parse_offload_downloaded_files_raw(raw_task.get("downloaded_files") or raw_task.get("downloaded_files_json")):
+            if _parse_offload_downloaded_files_raw(arch_row.get("downloaded_files_json")):
+                raw_task["downloaded_files_json"] = arch_row.get("downloaded_files_json")
+        if not str(raw_task.get("target_file_path") or "").strip() and arch_row.get("target_file_path"):
+            raw_task["target_file_path"] = arch_row.get("target_file_path")
+        if not str(raw_task.get("prompt_preview") or "").strip() and arch_row.get("prompt_preview"):
+            raw_task["prompt_preview"] = arch_row.get("prompt_preview")
+        if not str(raw_task.get("output_preview") or "").strip() and arch_row.get("response_preview"):
+            raw_task["output_preview"] = _cap_utf8_text(arch_row.get("response_preview"), _OFFLOAD_OUTPUT_PREVIEW_MAX_BYTES)[0]
+        raw_task["archive_available"] = True
+
+    enriched = _enrich_offload_record_files_from_archive(raw_task, include_text=True)
+    if not str(enriched.get("prompt_preview") or "").strip() and str(enriched.get("prompt") or "").strip():
+        enriched["prompt_preview"] = str(enriched.get("prompt") or "")[:1200]
+    if not str(enriched.get("output_preview") or "").strip() and str(enriched.get("response") or "").strip():
+        enriched["output_preview"] = _cap_utf8_text(enriched.get("response"), _OFFLOAD_OUTPUT_PREVIEW_MAX_BYTES)[0]
+
+    proj = _project_offload_task(enriched)
+    out: dict[str, Any] = {
+        "ok": True,
+        "offload_available": False,
+        "offline_fallback": True,
+    }
+    out.update(proj)
+    return out
+
+
+def _read_offload_archives_offline(
+    limit: int = 50,
+    offset: int = 0,
+    q: str = "",
+    remote: str = "all",
+) -> dict[str, Any] | None:
+    """Strictly read-only fallback for GET /api/offload/archives when daemon (18796) is stopped."""
+    con = _open_offload_ledger_ro()
+    if con is None:
+        return None
+    lim = max(1, min(50, int(limit or 50)))
+    off = max(0, int(offset or 0))
+    q_clean = str(q or "").replace("\r", " ").replace("\n", " ").replace("\x00", "").strip()[:120]
+    rem_filter = str(remote or "all").strip().lower()
+    if rem_filter not in _OFFLOAD_ARCHIVE_REMOTE_FILTERS:
+        rem_filter = "all"
+
+    try:
+        cols = _sqlite_table_columns(con, "offload_archives")
+        if not cols:
+            return None
+
+        clauses: list[str] = []
+        params: list[Any] = []
+        if "local_deleted" in cols:
+            clauses.append("local_deleted = 0")
+        if rem_filter == "active" and "remote_deleted" in cols and "remote_conv_id" in cols:
+            clauses.append("remote_deleted = 0 AND remote_conv_id != ''")
+        elif rem_filter == "deleted" and "remote_deleted" in cols:
+            clauses.append("remote_deleted = 1")
+
+        if q_clean:
+            search_cols = [
+                c for c in (
+                    "task_id",
+                    "summary",
+                    "subtask_label",
+                    "parent_job_id",
+                    "prompt_preview",
+                    "response_preview",
+                    "actual_model",
+                    "target_file_path",
+                )
+                if c in cols
+            ]
+            if search_cols:
+                like_pat = f"%{q_clean}%"
+                clauses.append("(" + " OR ".join(f"{c} LIKE ?" for c in search_cols) + ")")
+                params.extend([like_pat] * len(search_cols))
+
+        where_sql = (" WHERE " + " AND ".join(clauses)) if clauses else ""
+        order_col = "created_ts DESC" if "created_ts" in cols else "rowid DESC"
+        total = int(con.execute(f"SELECT COUNT(*) FROM offload_archives{where_sql}", params).fetchone()[0])
+        rows = con.execute(
+            f"SELECT * FROM offload_archives{where_sql} ORDER BY {order_col} LIMIT ? OFFSET ?",
+            [*params, lim, off],
+        ).fetchall()
+
+        if "local_deleted" in cols and "remote_deleted" in cols and "remote_conv_id" in cols:
+            srow = con.execute(
+                """
+                SELECT
+                    COALESCE(SUM(CASE WHEN local_deleted = 0 THEN 1 ELSE 0 END), 0) AS local_count,
+                    COALESCE(SUM(CASE WHEN remote_deleted = 0 AND remote_conv_id != '' THEN 1 ELSE 0 END), 0) AS remote_uncleaned_count
+                FROM offload_archives
+                """
+            ).fetchone()
+            local_count = int(srow["local_count"] or 0) if srow else total
+            remote_uncleaned_count = int(srow["remote_uncleaned_count"] or 0) if srow else 0
+        else:
+            local_count = total
+            remote_uncleaned_count = 0
+    except Exception:
+        return None
+    finally:
+        try:
+            con.close()
+        except Exception:
+            pass
+
+    items = [_project_offload_archive_item(_format_offline_archive_row(dict(r))) for r in rows]
+    return {
+        "ok": True,
+        "offload_available": False,
+        "offline_fallback": True,
+        "total": total,
+        "local_count": local_count,
+        "remote_uncleaned_count": remote_uncleaned_count,
+        "items": items,
+    }
+
+
+def _read_offload_archive_detail_offline(task_id: str) -> dict[str, Any] | None:
+    """Strictly read-only fallback for GET /api/offload/archives/{task_id} when daemon (18796) is stopped."""
+    tid = str(task_id or "").strip()
+    if not tid or not _OFFLOAD_TASK_ID_RE.match(tid):
+        return None
+
+    row_d: dict[str, Any] | None = None
+    locally_deleted = False
+    task_fb: dict[str, Any] | None = None
+    con = _open_offload_ledger_ro()
+    if con is not None:
+        try:
+            arch_cols = _sqlite_table_columns(con, "offload_archives")
+            if arch_cols:
+                row = con.execute(
+                    "SELECT * FROM offload_archives WHERE task_id = ?",
+                    (tid,),
+                ).fetchone()
+                if row:
+                    cand_d = dict(row)
+                    if "local_deleted" in arch_cols and int(cand_d.get("local_deleted") or 0) == 1:
+                        locally_deleted = True
+                    else:
+                        row_d = cand_d
+            if row_d is not None and _sqlite_table_columns(con, "offload_tasks"):
+                tf = con.execute(
+                    "SELECT prompt_text, output_preview FROM offload_tasks WHERE id = ?",
+                    (tid,),
+                ).fetchone()
+                if tf:
+                    task_fb = dict(tf)
+        except Exception:
+            row_d = None
+        finally:
+            try:
+                con.close()
+            except Exception:
+                pass
+
+    if locally_deleted:
+        return None
+
+    doc = _read_offload_archive_json(tid)
+    if row_d is None and not isinstance(doc, dict):
+        return None
+
+    if row_d is not None:
+        detail = _format_offline_archive_row(row_d)
+        full_prompt = ""
+        full_response = ""
+        if isinstance(doc, dict):
+            full_prompt = str(doc.get("prompt") or "")
+            full_response = str(doc.get("response") or "")
+            if not _parse_offload_downloaded_files_raw(detail.get("downloaded_files_json")) and doc.get("downloaded_files"):
+                detail["downloaded_files"] = copy.deepcopy(doc.get("downloaded_files"))
+            if not str(detail.get("target_file_path") or "").strip() and str(doc.get("target_file_path") or "").strip():
+                detail["target_file_path"] = str(doc.get("target_file_path") or "").strip()
+            if not _normalize_offload_attachments(detail.get("attachments_json")) and doc.get("attachments"):
+                detail["attachments"] = copy.deepcopy(doc.get("attachments"))
+            if not detail.get("finished_at") and doc.get("finished_at"):
+                detail["finished_at"] = str(doc.get("finished_at") or "")
+        if not full_prompt:
+            if task_fb and str(task_fb.get("prompt_text") or ""):
+                full_prompt = str(task_fb.get("prompt_text") or "")
+            else:
+                full_prompt = str(row_d.get("prompt_preview") or "")
+        if not full_response:
+            if task_fb and str(task_fb.get("output_preview") or ""):
+                full_response = str(task_fb.get("output_preview") or "")
+            else:
+                full_response = str(row_d.get("response_preview") or "")
+        detail["prompt"] = full_prompt
+        detail["response"] = full_response
+    else:
+        assert isinstance(doc, dict)
+        conv_url = str(doc.get("conv_url") or "")
+        raw_mode = str(doc.get("mode") or "task").strip().lower()
+        mode = "chat" if raw_mode == "chat" else "task"
+        full_prompt = str(doc.get("prompt") or "")
+        full_response = str(doc.get("response") or "")
+        detail = {
+            "task_id": tid,
+            "receipt_code": str(doc.get("receipt_code") or ""),
+            "parent_job_id": str(doc.get("parent_job_id") or ""),
+            "subtask_label": str(doc.get("subtask_label") or ""),
+            "summary": str(doc.get("summary") or tid),
+            "mode": mode,
+            "model": _normalize_offload_model_name(
+                str(doc.get("actual_model") or doc.get("model") or _OFFLOAD_DEFAULT_MODEL),
+                default=_OFFLOAD_DEFAULT_MODEL,
+            ),
+            "thinking_level": "" if mode == "task" else _normalize_offload_thinking_level(doc.get("thinking_level"), default=""),
+            "source": str(doc.get("source") or "mcp"),
+            "conv_url": conv_url,
+            "remote_conv_id": str(doc.get("remote_conv_id") or "") or _extract_offload_remote_conv_id(conv_url),
+            "conversation_policy": str(doc.get("conversation_policy") or "fresh"),
+            "target_file_path": str(doc.get("target_file_path") or ""),
+            "attachments": copy.deepcopy(doc.get("attachments") or []),
+            "downloaded_files": copy.deepcopy(doc.get("downloaded_files") or []),
+            "duration_s": round(float(doc.get("duration_s") or 0.0), 2),
+            "saved_tokens": int(doc.get("saved_tokens") or 0),
+            "prompt_chars": len(full_prompt),
+            "response_chars": len(full_response),
+            "prompt_preview": full_prompt[:1200],
+            "response_preview": full_response[:1600],
+            "archive_filename": f"{tid}.md",
+            "status": str(doc.get("status") or "ok"),
+            "remote_deleted": bool(doc.get("remote_deleted", False)),
+            "local_deleted": False,
+            "created_at": str(doc.get("created_at") or ""),
+            "finished_at": str(doc.get("finished_at") or ""),
+            "updated_at": str(doc.get("finished_at") or doc.get("created_at") or ""),
+            "prompt": full_prompt,
+            "response": full_response,
+        }
+
+    proj = _project_offload_archive_detail(detail)
+    out: dict[str, Any] = {
+        "ok": True,
+        "offload_available": False,
+        "offline_fallback": True,
+        "archive": proj,
+    }
+    out.update(proj)
     return out
 
 
@@ -18200,6 +22570,16 @@ async def handle_offload_tasks_list(request: web.Request) -> web.Response:
             "include_legacy": bool(include_legacy),
             "items": items,
         }
+    elif st_code == 503:
+        fb = await asyncio.to_thread(
+            _read_offload_tasks_offline,
+            limit,
+            offset,
+            status_filter,
+            bool(include_legacy),
+        )
+        if isinstance(fb, dict):
+            return web.json_response(fb, status=200, headers={"Cache-Control": "no-store"})
     return web.json_response(data, status=st_code, headers={"Cache-Control": "no-store"})
 
 
@@ -18221,9 +22601,26 @@ async def handle_offload_task_detail(request: web.Request) -> web.Response:
             "offload_available": True,
         }
         if isinstance(data.get("task"), dict):
-            out["task"] = _project_offload_task(data.get("task"))
-        out.update(_project_offload_task(data))
+            merged = dict(data["task"])
+            for k, v in data.items():
+                if k != "task" and (k not in merged or not merged[k]):
+                    merged[k] = v
+            proj = _project_offload_task(merged)
+            out["task"] = proj
+            out.update(proj)
+        else:
+            out.update(_project_offload_task(data))
         data = out
+    elif st_code == 503:
+        fb = await asyncio.to_thread(_read_offload_task_detail_offline, task_id)
+        if isinstance(fb, dict):
+            return web.json_response(fb, status=200, headers={"Cache-Control": "no-store"})
+        if _get_offload_db_path() is not None:
+            return web.json_response(
+                {"ok": False, "offload_available": False, "offline_fallback": True, "error": "Task not found"},
+                status=404,
+                headers={"Cache-Control": "no-store"},
+            )
     return web.json_response(data, status=st_code, headers={"Cache-Control": "no-store"})
 
 
@@ -18328,6 +22725,7 @@ async def handle_offload_dispatch(request: web.Request) -> web.Response:
     return web.json_response(data, status=st_code, headers={"Cache-Control": "no-store"})
 
 
+
 async def handle_offload_task_cancel(request: web.Request) -> web.Response:
     task_id = str(request.match_info.get("task_id") or "").strip()
     if not _OFFLOAD_TASK_ID_RE.match(task_id):
@@ -18350,6 +22748,7 @@ async def handle_offload_task_cancel(request: web.Request) -> web.Response:
                 out[key] = data[key]
         data = out
     return web.json_response(data, status=st_code, headers={"Cache-Control": "no-store"})
+
 
 
 async def handle_offload_browser_open_login(_request: web.Request) -> web.Response:
@@ -18480,6 +22879,16 @@ async def handle_offload_archives_list(request: web.Request) -> web.Response:
             "remote_uncleaned_count": remote_uncleaned_count,
             "items": items,
         }
+    elif st_code == 503:
+        fb = await asyncio.to_thread(
+            _read_offload_archives_offline,
+            limit,
+            offset,
+            q_val,
+            remote_filter,
+        )
+        if isinstance(fb, dict):
+            return web.json_response(fb, status=200, headers={"Cache-Control": "no-store"})
     return web.json_response(data, status=st_code, headers={"Cache-Control": "no-store"})
 
 
@@ -18505,6 +22914,16 @@ async def handle_offload_archive_detail(request: web.Request) -> web.Response:
         }
         out.update(proj)
         data = out
+    elif st_code == 503:
+        fb = await asyncio.to_thread(_read_offload_archive_detail_offline, task_id)
+        if isinstance(fb, dict):
+            return web.json_response(fb, status=200, headers={"Cache-Control": "no-store"})
+        if _get_offload_db_path() is not None:
+            return web.json_response(
+                {"ok": False, "offload_available": False, "offline_fallback": True, "error": "Archive not found"},
+                status=404,
+                headers={"Cache-Control": "no-store"},
+            )
     return web.json_response(data, status=st_code, headers={"Cache-Control": "no-store"})
 
 
@@ -18569,6 +22988,7 @@ async def handle_offload_archives_delete_remote(request: web.Request) -> web.Res
     return web.json_response(data, status=st_code, headers={"Cache-Control": "no-store"})
 
 
+
 async def handle_offload_archives_delete_local(request: web.Request) -> web.Response:
     body, parse_err = await _read_strict_json_dict(request)
     if parse_err or body is None:
@@ -18630,6 +23050,495 @@ async def handle_offload_archives_delete_local(request: web.Request) -> web.Resp
     return web.json_response(data, status=st_code, headers={"Cache-Control": "no-store"})
 
 
+# ---------------------------------------------------------------------------
+# Official Gemini MCP Bridge Integration & `/api/gemini-mcp/*` Management APIs
+# ---------------------------------------------------------------------------
+
+_GEMINI_MCP_BRIDGE_LOCK = threading.Lock()
+_GEMINI_MCP_BRIDGE: Any = None
+_GEMINI_MCP_BRIDGE_CLASS: Any = None
+_APP_KEY_GEMINI_MCP_BRIDGE: Any = (
+    web.AppKey("gemini_mcp_bridge", Any) if hasattr(web, "AppKey") else "gemini_mcp_bridge"
+)
+
+
+def _load_gemini_mcp_bridge_class() -> Any:
+    """Gracefully import `GeminiMcpBridge` from sibling `gemini_mcp_server.py` without crashing startup."""
+    global _GEMINI_MCP_BRIDGE_CLASS
+    if _GEMINI_MCP_BRIDGE_CLASS is not None:
+        return _GEMINI_MCP_BRIDGE_CLASS
+    try:
+        from gemini_mcp_server import GeminiMcpBridge as _cls
+        _GEMINI_MCP_BRIDGE_CLASS = _cls
+        return _GEMINI_MCP_BRIDGE_CLASS
+    except Exception:
+        pass
+    try:
+        proj_str = str(PROJECT_DIR)
+        if proj_str not in sys.path:
+            sys.path.insert(0, proj_str)
+        from gemini_mcp_server import GeminiMcpBridge as _cls
+        _GEMINI_MCP_BRIDGE_CLASS = _cls
+        return _GEMINI_MCP_BRIDGE_CLASS
+    except Exception:
+        return None
+
+
+def _resolve_mcp_state_dir() -> str:
+    env_dir = str(os.environ.get("AGY_MCP_STATE_DIR") or "").strip()
+    if env_dir:
+        return pathlib.Path(env_dir).expanduser().as_posix()
+    return _DEFAULT_GEMINI_MCP_STATE_DIR
+
+
+def _get_mcp_workspace_root() -> str:
+    """Return active configured workspace root, falling back to default WORKSPACE_ROOT."""
+    try:
+        cfg = load_or_create_config()
+        raw_ws = str(cfg.get("workspace_root") or "").strip()
+        if raw_ws:
+            p = pathlib.Path(raw_ws).expanduser()
+            if p.is_dir():
+                return p.resolve().as_posix()
+    except Exception:
+        pass
+    try:
+        return WORKSPACE_ROOT.resolve().as_posix()
+    except Exception:
+        return WORKSPACE_ROOT.as_posix()
+
+
+def _is_sensitive_path_compat(p: Any) -> bool:
+    try:
+        path_obj = p if isinstance(p, pathlib.Path) else pathlib.Path(str(p))
+    except Exception:
+        return True
+    return _is_sensitive_path(path_obj)
+
+
+def _get_mcp_public_base_url() -> dict[str, Any]:
+    """Return public HTTPS base URL metadata; `is_fixed=True` ONLY for Tailscale Funnel or Cloudflare Named Tunnel."""
+    try:
+        funnel_url = str(_detect_tailscale_funnel_url() or "").strip().rstrip("/")
+    except Exception:
+        funnel_url = ""
+    if funnel_url:
+        return {"url": funnel_url, "kind": "tailscale_funnel", "is_fixed": True}
+
+    tun = get_tunnel_snapshot()
+    tun_mode = str(tun.get("mode") or "").strip().lower()
+    tun_status = str(tun.get("status") or "").strip().lower()
+    tun_url = str(tun.get("url") or "").strip().rstrip("/")
+
+    cfg = load_or_create_config()
+    named_token = str(cfg.get("cloudflare_tunnel_token") or os.environ.get("AGY_CLOUDFLARE_TUNNEL_TOKEN") or "").strip()
+    named_url = str(cfg.get("cloudflare_public_url") or os.environ.get("AGY_CLOUDFLARE_PUBLIC_URL") or "").strip().rstrip("/")
+
+    if tun_mode == "named" and tun_url:
+        return {"url": tun_url, "kind": "cloudflare_named", "is_fixed": True}
+    if named_token and named_url:
+        return {"url": named_url, "kind": "cloudflare_named", "is_fixed": True}
+
+    if tun_status == "online" and tun_url:
+        return {"url": tun_url, "kind": "cloudflare_quick", "is_fixed": False}
+
+    try:
+        for ep in detect_lan_addresses():
+            u = str((ep or {}).get("url") or "").strip().rstrip("/")
+            if u:
+                return {"url": u, "kind": "lan", "is_fixed": False}
+    except Exception:
+        pass
+
+    return {"url": "", "kind": "none", "is_fixed": False}
+
+
+def _is_mcp_or_oauth_path_fallback(path: str) -> bool:
+    p = str(path or "").split("?", 1)[0].strip()
+    if p == "/mcp" or p.startswith("/mcp/"):
+        return True
+    if p.startswith("/.well-known/oauth-") or p.startswith("/.well-known/openid-configuration"):
+        return True
+    if p == "/oauth" or p.startswith("/oauth/"):
+        return True
+    if p == "/register" or p == "/register/":
+        return True
+    return False
+
+
+def _get_gemini_mcp_bridge(app: web.Application | None = None, *, create: bool = True) -> Any:
+    global _GEMINI_MCP_BRIDGE
+    if app is not None:
+        app_b = app.get(_APP_KEY_GEMINI_MCP_BRIDGE)
+        if app_b is not None:
+            return app_b
+    with _GEMINI_MCP_BRIDGE_LOCK:
+        if _GEMINI_MCP_BRIDGE is not None:
+            return _GEMINI_MCP_BRIDGE
+        if not create:
+            return None
+        cls = _load_gemini_mcp_bridge_class()
+        if cls is None:
+            return None
+        try:
+            _GEMINI_MCP_BRIDGE = cls(
+                state_dir=_resolve_mcp_state_dir(),
+                get_workspace_root=_get_mcp_workspace_root,
+                get_allowed_roots=_get_allowed_file_roots,
+                is_sensitive_path=_is_sensitive_path_compat,
+                redact_secrets=_redact_secrets,
+                get_public_base_url=_get_mcp_public_base_url,
+            )
+        except Exception as exc:
+            print(f"[{APP_NAME}] GeminiMcpBridge init skipped: {exc}", flush=True)
+            _GEMINI_MCP_BRIDGE = None
+        return _GEMINI_MCP_BRIDGE
+
+
+def _mcp_bridge_unavailable_response() -> web.Response:
+    return web.json_response(
+        {"ok": False, "available": False, "error": "官方 Gemini MCP 模块 (gemini_mcp_server.py) 未加载"},
+        status=503,
+        headers={"Cache-Control": "no-store"},
+    )
+
+
+async def handle_gemini_mcp_status(request: web.Request) -> web.Response:
+    bridge = _get_gemini_mcp_bridge(request.app, create=True)
+    if bridge is None:
+        return _mcp_bridge_unavailable_response()
+    try:
+        status_obj = await asyncio.to_thread(bridge.get_status)
+    except Exception as exc:
+        return web.json_response({"ok": False, "error": str(exc)}, status=500, headers={"Cache-Control": "no-store"})
+    out = dict(status_obj) if isinstance(status_obj, dict) else {}
+    out.setdefault("ok", True)
+    return web.json_response(out, headers={"Cache-Control": "no-store"})
+
+
+async def handle_gemini_mcp_config(request: web.Request) -> web.Response:
+    bridge = _get_gemini_mcp_bridge(request.app, create=True)
+    if bridge is None:
+        return _mcp_bridge_unavailable_response()
+    body, parse_err = await _read_strict_json_dict(request)
+    if parse_err or body is None:
+        return web.json_response({"ok": False, "error": parse_err or "invalid json"}, status=400, headers={"Cache-Control": "no-store"})
+    try:
+        status_obj = await asyncio.to_thread(bridge.update_config, body)
+    except ValueError as exc:
+        return web.json_response({"ok": False, "error": str(exc)}, status=400, headers={"Cache-Control": "no-store"})
+    except Exception as exc:
+        return web.json_response({"ok": False, "error": str(exc)}, status=500, headers={"Cache-Control": "no-store"})
+    out = dict(status_obj) if isinstance(status_obj, dict) else {}
+    out.setdefault("ok", True)
+    return web.json_response(out, headers={"Cache-Control": "no-store"})
+
+
+async def handle_gemini_mcp_rotate_secret(request: web.Request) -> web.Response:
+    bridge = _get_gemini_mcp_bridge(request.app, create=True)
+    if bridge is None:
+        return _mcp_bridge_unavailable_response()
+    try:
+        status_obj = await asyncio.to_thread(bridge.rotate_secret)
+    except Exception as exc:
+        return web.json_response({"ok": False, "error": str(exc)}, status=500, headers={"Cache-Control": "no-store"})
+    out = dict(status_obj) if isinstance(status_obj, dict) else {}
+    out.setdefault("ok", True)
+    return web.json_response(out, headers={"Cache-Control": "no-store"})
+
+
+async def handle_gemini_mcp_reset_password(request: web.Request) -> web.Response:
+    bridge = _get_gemini_mcp_bridge(request.app, create=True)
+    if bridge is None:
+        return _mcp_bridge_unavailable_response()
+    try:
+        status_obj = await asyncio.to_thread(bridge.reset_oauth_password)
+    except Exception as exc:
+        return web.json_response({"ok": False, "error": str(exc)}, status=500, headers={"Cache-Control": "no-store"})
+    out = dict(status_obj) if isinstance(status_obj, dict) else {}
+    out.setdefault("ok", True)
+    return web.json_response(out, headers={"Cache-Control": "no-store"})
+
+
+async def handle_gemini_mcp_revoke_tokens(request: web.Request) -> web.Response:
+    bridge = _get_gemini_mcp_bridge(request.app, create=True)
+    if bridge is None:
+        return _mcp_bridge_unavailable_response()
+    try:
+        status_obj = await asyncio.to_thread(bridge.revoke_all_tokens)
+    except Exception as exc:
+        return web.json_response({"ok": False, "error": str(exc)}, status=500, headers={"Cache-Control": "no-store"})
+    out = dict(status_obj) if isinstance(status_obj, dict) else {}
+    out.setdefault("ok", True)
+    return web.json_response(out, headers={"Cache-Control": "no-store"})
+
+
+async def handle_gemini_mcp_audit(request: web.Request) -> web.Response:
+    bridge = _get_gemini_mcp_bridge(request.app, create=True)
+    if bridge is None:
+        return _mcp_bridge_unavailable_response()
+    try:
+        limit = max(1, min(500, int(request.query.get("limit") or 50)))
+    except (TypeError, ValueError):
+        limit = 50
+    try:
+        logs = await asyncio.to_thread(bridge.get_audit_logs, limit)
+    except Exception as exc:
+        return web.json_response({"ok": False, "error": str(exc)}, status=500, headers={"Cache-Control": "no-store"})
+    return web.json_response(
+        {"ok": True, "logs": list(logs) if isinstance(logs, list) else []},
+        headers={"Cache-Control": "no-store"},
+    )
+
+
+async def handle_gemini_mcp_task_note(request: web.Request) -> web.Response:
+    bridge = _get_gemini_mcp_bridge(request.app, create=True)
+    if bridge is None:
+        return _mcp_bridge_unavailable_response()
+    try:
+        note = await asyncio.to_thread(bridge.read_task_note)
+    except Exception as exc:
+        return web.json_response({"ok": False, "error": str(exc)}, status=500, headers={"Cache-Control": "no-store"})
+    out = dict(note) if isinstance(note, dict) else {"exists": False, "path": "", "content": "", "mtime": 0, "size_bytes": 0}
+    out.setdefault("ok", True)
+    return web.json_response(out, headers={"Cache-Control": "no-store"})
+
+
+async def handle_gemini_mcp_rollback(request: web.Request) -> web.Response:
+    bridge = _get_gemini_mcp_bridge(request.app, create=True)
+    if bridge is None:
+        return _mcp_bridge_unavailable_response()
+    raw_txt = (await request.text()).strip()
+    if raw_txt:
+        try:
+            body = json.loads(raw_txt)
+        except Exception:
+            return web.json_response({"ok": False, "error": "invalid json"}, status=400, headers={"Cache-Control": "no-store"})
+        if not isinstance(body, dict):
+            return web.json_response({"ok": False, "error": "invalid payload"}, status=400, headers={"Cache-Control": "no-store"})
+    else:
+        body = {}
+    patch_id = str(body.get("patch_id") or "").strip()
+    try:
+        res = await asyncio.to_thread(bridge.rollback_last_patch, patch_id)
+    except Exception as exc:
+        return web.json_response({"ok": False, "error": str(exc)}, status=500, headers={"Cache-Control": "no-store"})
+    out = dict(res) if isinstance(res, dict) else {"ok": False, "error": "rollback returned invalid result"}
+    return web.json_response(out, status=200 if out.get("ok") else 400, headers={"Cache-Control": "no-store"})
+
+
+async def handle_gemini_mcp_checkpoints_list(request: web.Request) -> web.Response:
+    bridge = _get_gemini_mcp_bridge(request.app, create=True)
+    if bridge is None:
+        return _mcp_bridge_unavailable_response()
+    try:
+        limit = max(1, min(100, int(request.query.get("limit") or 30)))
+    except (TypeError, ValueError):
+        limit = 30
+    try:
+        items = await asyncio.to_thread(bridge.list_checkpoints, limit)
+    except Exception as exc:
+        return web.json_response({"ok": False, "error": str(exc)}, status=500, headers={"Cache-Control": "no-store"})
+    return web.json_response(
+        {"ok": True, "checkpoints": list(items) if isinstance(items, list) else []},
+        headers={"Cache-Control": "no-store"},
+    )
+
+
+async def handle_gemini_mcp_checkpoints_create(request: web.Request) -> web.Response:
+    bridge = _get_gemini_mcp_bridge(request.app, create=True)
+    if bridge is None:
+        return _mcp_bridge_unavailable_response()
+    raw_txt = (await request.text()).strip()
+    if raw_txt:
+        try:
+            body = json.loads(raw_txt)
+        except Exception:
+            return web.json_response({"ok": False, "error": "invalid json"}, status=400, headers={"Cache-Control": "no-store"})
+        if not isinstance(body, dict):
+            return web.json_response({"ok": False, "error": "invalid payload"}, status=400, headers={"Cache-Control": "no-store"})
+    else:
+        body = {}
+    path = str(body.get("path") or "").strip()
+    label = str(body.get("label") or "").strip()
+    try:
+        res = await asyncio.to_thread(bridge.create_checkpoint, path, label, trigger="manual")
+    except Exception as exc:
+        return web.json_response({"ok": False, "error": str(exc)}, status=500, headers={"Cache-Control": "no-store"})
+    out = dict(res) if isinstance(res, dict) else {"ok": False, "error": "create_checkpoint returned invalid result"}
+    return web.json_response(out, status=200 if out.get("ok") else 400, headers={"Cache-Control": "no-store"})
+
+
+async def handle_gemini_mcp_checkpoints_restore(request: web.Request) -> web.Response:
+    bridge = _get_gemini_mcp_bridge(request.app, create=True)
+    if bridge is None:
+        return _mcp_bridge_unavailable_response()
+    try:
+        body = await request.json()
+    except Exception:
+        return web.json_response({"ok": False, "error": "invalid json"}, status=400, headers={"Cache-Control": "no-store"})
+    if not isinstance(body, dict):
+        return web.json_response({"ok": False, "error": "invalid payload"}, status=400, headers={"Cache-Control": "no-store"})
+    cid = str(body.get("checkpoint_id") or "").strip()
+    if not cid:
+        return web.json_response({"ok": False, "error": "checkpoint_id is required"}, status=400, headers={"Cache-Control": "no-store"})
+    del_extra = bool(body.get("delete_extra_files", True))
+    try:
+        res = await asyncio.to_thread(
+            bridge.restore_checkpoint,
+            cid,
+            create_safety_backup=True,
+            delete_extra_files=del_extra,
+        )
+    except Exception as exc:
+        return web.json_response({"ok": False, "error": str(exc)}, status=500, headers={"Cache-Control": "no-store"})
+    out = dict(res) if isinstance(res, dict) else {"ok": False, "error": "restore_checkpoint returned invalid result"}
+    return web.json_response(out, status=200 if out.get("ok") else 400, headers={"Cache-Control": "no-store"})
+
+
+async def handle_gemini_mcp_checkpoints_delete(request: web.Request) -> web.Response:
+    bridge = _get_gemini_mcp_bridge(request.app, create=True)
+    if bridge is None:
+        return _mcp_bridge_unavailable_response()
+    try:
+        body = await request.json()
+    except Exception:
+        return web.json_response({"ok": False, "error": "invalid json"}, status=400, headers={"Cache-Control": "no-store"})
+    if not isinstance(body, dict):
+        return web.json_response({"ok": False, "error": "invalid payload"}, status=400, headers={"Cache-Control": "no-store"})
+    cid = str(body.get("checkpoint_id") or "").strip()
+    if not cid:
+        return web.json_response({"ok": False, "error": "checkpoint_id is required"}, status=400, headers={"Cache-Control": "no-store"})
+    try:
+        res = await asyncio.to_thread(bridge.delete_checkpoint, cid)
+    except Exception as exc:
+        return web.json_response({"ok": False, "error": str(exc)}, status=500, headers={"Cache-Control": "no-store"})
+    out = dict(res) if isinstance(res, dict) else {"ok": False, "error": "delete_checkpoint returned invalid result"}
+    return web.json_response(out, status=200 if out.get("ok") else 400, headers={"Cache-Control": "no-store"})
+
+
+async def handle_gemini_mcp_dispatch_task_note(request: web.Request) -> web.Response:
+    """Read `<workspace>/GEMINI_TASK.md` and dispatch a fresh/resumed local Antigravity (`agy acp`) run."""
+    raw_txt = (await request.text()).strip()
+    if raw_txt:
+        try:
+            body = json.loads(raw_txt)
+        except Exception:
+            return web.json_response({"ok": False, "error": "invalid json"}, status=400, headers={"Cache-Control": "no-store"})
+        if not isinstance(body, dict):
+            return web.json_response({"ok": False, "error": "invalid payload"}, status=400, headers={"Cache-Control": "no-store"})
+    else:
+        body = {}
+
+    req_cid = str(body.get("conversation_id") or "").strip()
+    if req_cid and req_cid != "__new__" and not _is_valid_cid(req_cid):
+        return web.json_response({"ok": False, "error": "invalid conversation_id"}, status=400, headers={"Cache-Control": "no-store"})
+
+    req_ws = str(body.get("workspace") or "").strip()
+    bridge = _get_gemini_mcp_bridge(request.app, create=True)
+
+    def _read_note_sync() -> dict[str, Any]:
+        if req_ws:
+            if _has_unsafe_raw_path(req_ws, allow_absolute=True):
+                return {"exists": False, "error": "invalid workspace", "status": 400}
+            ws_p = pathlib.Path(req_ws).expanduser().resolve()
+            allowed_roots = _get_allowed_file_roots()
+            if not ws_p.is_dir() or not _is_within_allowed_roots(ws_p, allowed_roots) or _is_sensitive_path(ws_p):
+                return {"exists": False, "error": "workspace 不在允许范围内", "status": 403}
+            note_p = (ws_p / "GEMINI_TASK.md").resolve()
+            if not note_p.is_file() or not _is_within_allowed_roots(note_p, allowed_roots) or _is_sensitive_path(note_p):
+                return {"exists": False, "path": note_p.as_posix(), "content": ""}
+            txt = note_p.read_text(encoding="utf-8", errors="replace")
+            return {"exists": True, "path": note_p.as_posix(), "content": txt}
+        if bridge is not None:
+            res = bridge.read_task_note()
+            if isinstance(res, dict):
+                return res
+        ws_root = pathlib.Path(_get_mcp_workspace_root())
+        note_p = ws_root / "GEMINI_TASK.md"
+        if not note_p.is_file():
+            return {"exists": False, "path": note_p.as_posix(), "content": ""}
+        txt = note_p.read_text(encoding="utf-8", errors="replace")
+        return {"exists": True, "path": note_p.as_posix(), "content": txt}
+
+    note = await asyncio.to_thread(_read_note_sync)
+    if note.get("status") in (400, 403):
+        return web.json_response({"ok": False, "error": str(note.get("error") or "invalid workspace")}, status=int(note["status"]), headers={"Cache-Control": "no-store"})
+    if not note.get("exists"):
+        return web.json_response(
+            {
+                "ok": False,
+                "error": "当前工作区未找到 GEMINI_TASK.md",
+                "error_code": "TASK_NOTE_NOT_FOUND",
+                "path": str(note.get("path") or ""),
+            },
+            status=404,
+            headers={"Cache-Control": "no-store"},
+        )
+
+    note_path = str(note.get("path") or "GEMINI_TASK.md").strip()
+    note_content = str(note.get("content") or "").strip()
+    if not note_content:
+        return web.json_response(
+            {"ok": False, "error": "GEMINI_TASK.md 内容为空", "error_code": "TASK_NOTE_EMPTY", "path": note_path},
+            status=400,
+            headers={"Cache-Control": "no-store"},
+        )
+
+    # Strictly select a local Antigravity model — NEVER dispatch back to gemini-web:*!
+    cfg = load_or_create_config()
+    req_model = str(body.get("model") or "").strip()
+    if req_model and (not _is_valid_model_id(req_model) or _is_gemini_web_model(req_model)):
+        req_model = ""
+    cfg_def = str(cfg.get("default_model") or "").strip()
+    if not cfg_def or _is_gemini_web_model(cfg_def) or not _is_valid_model_id(cfg_def):
+        cfg_def = "gemini-4-neon-medium"
+    eff_model = req_model or cfg_def
+
+    dispatch_prompt = (
+        f"【来自 Gemini 官方 MCP 的跨端交接任务单（{note_path}）】\n"
+        f"请阅读并执行以下任务计划，完成后汇报改动摘要与验收结果：\n\n{note_content}"
+    )
+    if len(dispatch_prompt) > 22000:
+        dispatch_prompt = (
+            dispatch_prompt[:21800]
+            + f"\n\n...（内容已截断，请直接读取完整文件 {note_path}）"
+        )
+
+    res = await asyncio.to_thread(
+        start_cli_chat_run,
+        req_cid,
+        dispatch_prompt,
+        eff_model,
+        [],
+        False,
+        None,
+        "",
+        "normal",
+        None,
+        None,
+        "auto",
+        None,
+    )
+    if not isinstance(res, dict) or not res.get("ok"):
+        return web.json_response(
+            {"ok": False, "error": str((res or {}).get("error") or "派发给本地 Antigravity 失败")},
+            status=400,
+            headers={"Cache-Control": "no-store"},
+        )
+    return web.json_response(
+        {
+            "ok": True,
+            "conversation_id": str(res.get("conversation_id") or ""),
+            "run_id": str(res.get("run_id") or ""),
+            "model": str(res.get("model") or eff_model),
+            "task_note_path": note_path,
+            "created_new": bool(res.get("created_new", True)),
+        },
+        headers={"Cache-Control": "no-store"},
+    )
+
+
 _USD_TO_CNY = 7.25
 
 # Antigravity-only equivalent API pricing & estimated 5h-window quota weight (ported from AI Usage logic).
@@ -18675,11 +23584,11 @@ _AGY_MODEL_PRICING: dict[str, tuple[float, float, float]] = {
 
 
 def _is_antigravity_usage_model(model_id: str) -> bool:
-    """Include ONLY Antigravity platform models (exclude third-party DeepSeek / AI Studio APIs)."""
+    """Include ONLY Antigravity platform models (exclude third-party DeepSeek / AI Studio / Gemini Web APIs)."""
     m = str(model_id or "").strip().lower()
     if not m:
         return False
-    if m.startswith(("deepseek", "aistudio", "openai/", "qwen", "doubao", "glm")):
+    if m.startswith(("deepseek", "aistudio", "openai/", "qwen", "doubao", "glm", "gemini-web:")):
         return False
     return True
 
@@ -18836,6 +23745,8 @@ def _calc_aligned_step_metrics(
     model_id: str, in_t: int, ca_t: int, out_t: int, ts: float = 0.0
 ) -> tuple[float, float, float, float]:
     """Return `(cost_usd, quota_5h_pct, quota_week_pct, cost_cny)` aligned 1:1 with AI Usage."""
+    if _is_gemini_web_model(model_id):
+        return 0.0, 0.0, 0.0, 0.0
     if _is_deepseek_model(model_id):
         cost_cny = _calc_deepseek_cost_cny(model_id, in_t, ca_t, out_t, ts=ts)
         return (cost_cny / _USD_TO_CNY), 0.0, 0.0, cost_cny
@@ -21840,6 +26751,7 @@ async def handle_pair_page(request: web.Request) -> web.Response:
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <meta name="color-scheme" content="dark light">
+<link rel="icon" type="image/svg+xml" href="/logo-mark.svg">
 <link rel="icon" href="/favicon.ico">
 <title>配对设备 · {APP_NAME}</title>
 <script>
@@ -22261,7 +27173,7 @@ details.adv summary {{
   <header class="header">
     <div class="brand">
       <div class="logo" aria-hidden="true">
-        <img src="/logo-mark.png" alt="Antigravity" width="30" height="30" style="display:block;object-fit:contain;">
+        <img src="/logo-mark.svg" alt="Antigravity" width="30" height="30" style="display:block;object-fit:contain;">
       </div>
       <div class="title-group">
         <h1>{APP_NAME}</h1>
@@ -22721,6 +27633,7 @@ class _TranscriptWatchTracker:
     def seed(self) -> None:
         self._seed_root_scandir(DESKTOP_BRAIN, "desktop")
         self._seed_root_scandir(DEEPSEEK_BRAIN, "deepseek")
+        self._seed_root_scandir(GEMINI_WEB_BRAIN, "gemini_web")
         if CLI_BRAIN.is_dir():
             tracked_cli_cids, _, _, _ = _collect_tracked_cli_watch_state()
             for cid in tracked_cli_cids:
@@ -22854,6 +27767,34 @@ class _TranscriptWatchTracker:
                             "type": "desktop_update",
                             "conversation_id": canon_cid,
                             "source": "deepseek",
+                            "ts": now_ts,
+                        }
+                        if parent_desk:
+                            ev["aliased_cid"] = e.name
+                        if ar_id:
+                            ev["active_run_id"] = ar_id
+                        raw_events.append((mt_ns, ev))
+            except Exception:
+                pass
+
+        # 4. Standalone & mixed Gemini Web conversations (GEMINI_WEB_BRAIN)
+        if GEMINI_WEB_BRAIN.is_dir():
+            try:
+                with os.scandir(GEMINI_WEB_BRAIN) as it:
+                    for e in it:
+                        if not e.is_dir(follow_symlinks=False):
+                            continue
+                        tf_str = os.path.join(e.path, ".system_generated", "logs", "transcript.jsonl")
+                        mt_ns = self._check_transcript_entry("gemini_web", e.name, tf_str, now_ts, skip_worker_filter=True)
+                        if mt_ns is None:
+                            continue
+                        parent_desk = cli_to_desktop_parent.get(e.name, "")
+                        canon_cid = parent_desk or e.name
+                        ar_id = active_run_id_by_cid.get(e.name) or active_run_id_by_cid.get(canon_cid) or ""
+                        ev = {
+                            "type": "desktop_update",
+                            "conversation_id": canon_cid,
+                            "source": "gemini_web",
                             "ts": now_ts,
                         }
                         if parent_desk:
@@ -23091,10 +28032,13 @@ async def _on_cleanup(app: web.Application) -> None:
                         pass
 
 
-def create_app() -> web.Application:
+def create_app(mcp_bridge: Any = None) -> web.Application:
     app = web.Application(middlewares=[cors_and_auth_middleware], client_max_size=64 * 1024 * 1024)
     app.on_startup.append(_on_startup)
     app.on_cleanup.append(_on_cleanup)
+
+    bridge = mcp_bridge if mcp_bridge is not None else _get_gemini_mcp_bridge(create=True)
+    app[_APP_KEY_GEMINI_MCP_BRIDGE] = bridge
 
     app.router.add_get("/health", handle_health)
     app.router.add_get("/pair", handle_pair_page)
@@ -23117,6 +28061,7 @@ def create_app() -> web.Application:
     app.router.add_get("/api/conversations/{cid}", handle_conversation_detail)
     app.router.add_delete("/api/conversations/{cid}", handle_conversation_delete)
     app.router.add_post("/api/conversations/{cid}/meta", handle_conversation_meta)
+    app.router.add_post("/api/conversations/{cid}/model", handle_conversation_set_model)
     app.router.add_get("/api/conversations/{cid}/context", handle_conversation_context)
     app.router.add_get("/api/conversations/{cid}/swarm", handle_conversation_swarm)
     app.router.add_post("/api/conversations/{cid}/revert", handle_conversation_revert)
@@ -23128,6 +28073,7 @@ def create_app() -> web.Application:
     app.router.add_patch("/api/chat/queue/{cid}/{item_id}", handle_chat_queue_update)
     app.router.add_delete("/api/chat/queue/{cid}/{item_id}", handle_chat_queue_delete)
     app.router.add_post("/api/chat/queue/{cid}/{item_id}/interrupt", handle_chat_queue_interrupt)
+    app.router.add_post("/api/chat/cancel", handle_chat_cancel)
     app.router.add_post("/api/chat/cancel/{cid}", handle_chat_cancel)
     app.router.add_post("/api/upload", handle_upload)
     app.router.add_get("/api/files", handle_files_list)
@@ -23166,6 +28112,27 @@ def create_app() -> web.Application:
     app.router.add_post("/api/offload/archives/delete-remote", handle_offload_archives_delete_remote)
     app.router.add_post("/api/offload/archives/delete-local", handle_offload_archives_delete_local)
     app.router.add_get("/api/offload/archives/{task_id}", handle_offload_archive_detail)
+
+    app.router.add_get("/api/gemini-mcp/status", handle_gemini_mcp_status)
+    app.router.add_post("/api/gemini-mcp/config", handle_gemini_mcp_config)
+    app.router.add_post("/api/gemini-mcp/rotate-secret", handle_gemini_mcp_rotate_secret)
+    app.router.add_post("/api/gemini-mcp/reset-password", handle_gemini_mcp_reset_password)
+    app.router.add_post("/api/gemini-mcp/revoke-tokens", handle_gemini_mcp_revoke_tokens)
+    app.router.add_get("/api/gemini-mcp/audit", handle_gemini_mcp_audit)
+    app.router.add_get("/api/gemini-mcp/task-note", handle_gemini_mcp_task_note)
+    app.router.add_post("/api/gemini-mcp/rollback", handle_gemini_mcp_rollback)
+    app.router.add_get("/api/gemini-mcp/checkpoints", handle_gemini_mcp_checkpoints_list)
+    app.router.add_post("/api/gemini-mcp/checkpoints/create", handle_gemini_mcp_checkpoints_create)
+    app.router.add_post("/api/gemini-mcp/checkpoints/restore", handle_gemini_mcp_checkpoints_restore)
+    app.router.add_post("/api/gemini-mcp/checkpoints/delete", handle_gemini_mcp_checkpoints_delete)
+    app.router.add_post("/api/gemini-mcp/dispatch-task-note", handle_gemini_mcp_dispatch_task_note)
+
+    # Mount official Gemini MCP & OAuth 2.1 routes STRICTLY BEFORE catch-all static route `/{tail:.*}`
+    if bridge is not None:
+        try:
+            bridge.register_routes(app)
+        except Exception as exc:
+            print(f"[{APP_NAME}] GeminiMcpBridge register_routes failed: {exc}", flush=True)
 
     app.router.add_get("/", handle_static_www)
     app.router.add_get("/{tail:.*}", handle_static_www)

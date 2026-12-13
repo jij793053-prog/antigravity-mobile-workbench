@@ -242,24 +242,42 @@ html[data-style="editorial"] .composer-extra-tray.is-open .composer-extra-tray-i
 }
 
 /* ==========================================================================
-   2. Style-Specific Brand Logos & Empty-State Rebalance
+   2. Pure-Vector Brand Logos & Empty-State Rebalance
    ========================================================================== */
+html[data-style] .brand-emblem.stylelab-brand-logo,
+html[data-style] .app-update-app-badge.stylelab-brand-logo,
 .stylelab-brand-logo {
   display: inline-flex;
   align-items: center;
   justify-content: center;
   position: relative;
+  background: transparent;
+  border: none;
+  box-shadow: none;
+  padding: 0;
+  border-radius: 0;
+  overflow: visible;
 }
 
 .stylelab-brand-logo .sbl-mark {
-  display: none;
+  display: block;
+  width: 100%;
+  height: 100%;
   flex-shrink: 0;
+  object-fit: contain;
 }
 
-html[data-style="editorial"] .stylelab-brand-logo .sbl-editorial,
-html[data-style="glass"] .stylelab-brand-logo .sbl-glass,
-html[data-style="original"] .stylelab-brand-logo .sbl-original {
-  display: block;
+.brand-emblem.lg.stylelab-brand-logo .sbl-mark {
+  filter: drop-shadow(0 6px 14px rgba(5, 7, 12, 0.24));
+}
+
+.brand-emblem.md.stylelab-brand-logo .sbl-mark,
+.app-update-app-badge.stylelab-brand-logo .sbl-mark {
+  filter: drop-shadow(0 3px 8px rgba(5, 7, 12, 0.20));
+}
+
+.brand-emblem.sm.stylelab-brand-logo .sbl-mark {
+  filter: drop-shadow(0 2px 5px rgba(5, 7, 12, 0.18));
 }
 
 /* Remove awkward centered logo box in #empty-state and rebalance typography */
@@ -757,11 +775,11 @@ html[data-style="original"] .stylelab-brand-logo .sbl-original {
   background: var(--md-surface-low);
   color: var(--md-text);
   border-radius: 14px;
-  padding: 8px 6px;
+  padding: 7px 6px 8px;
   display: flex;
   flex-direction: column;
   align-items: center;
-  gap: 4px;
+  gap: 5px;
   cursor: pointer;
 }
 
@@ -773,33 +791,229 @@ html[data-style="original"] .stylelab-brand-logo .sbl-original {
 
 .stylelab-mini-swatch {
   width: 100%;
-  height: 22px;
-  border-radius: 8px;
-  display: block;
-  border: 1px solid rgba(128, 128, 128, 0.22);
+  height: 44px;
+  border-radius: 9px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  overflow: hidden;
+  position: relative;
+  border: 1px solid rgba(15, 23, 42, 0.10);
+  forced-color-adjust: none;
 }
 
-.stylelab-mini-swatch.swatch-editorial {
-  background: linear-gradient(135deg, #F6F3EC 0%, #ECE7DC 62%, var(--md-primary, #C2412D) 64%, #191815 100%);
+[data-theme="dark"] .stylelab-mini-swatch {
+  border-color: rgba(255, 255, 255, 0.11);
 }
+
+.stylelab-swatch-svg {
+  width: 100%;
+  height: 100%;
+  display: block;
+}
+
+/* 1) Translucent (流光半透) Miniature Vector UI Preview */
 .stylelab-mini-swatch.swatch-glass {
-  border-color: transparent;
+  --sw-gl-bg: #F2F5FB;
+  --sw-gl-orb-a-rgb: 96 165 250;
+  --sw-gl-orb-b-rgb: 129 140 248;
+  --sw-gl-user-bg: rgba(29, 94, 212, 0.86);
+  --sw-gl-user-line: rgba(255, 255, 255, 0.90);
+  --sw-gl-card-bg: rgba(255, 255, 255, 0.84);
+  --sw-gl-pill-bg: rgba(255, 255, 255, 0.88);
+  --sw-gl-sheen: rgba(255, 255, 255, 0.72);
+  --sw-gl-line-strong: rgba(20, 22, 26, 0.44);
+  --sw-gl-line-muted: rgba(20, 22, 26, 0.20);
+  --sw-gl-accent: #1D5ED4;
   background:
-    radial-gradient(circle at 22% 28%, rgba(125, 178, 255, 0.62) 0%, transparent 62%),
-    radial-gradient(circle at 82% 72%, rgba(182, 148, 255, 0.52) 0%, transparent 64%),
-    linear-gradient(125deg, rgba(220, 234, 255, 0.92) 0%, rgba(236, 232, 252, 0.86) 52%, rgba(206, 224, 250, 0.92) 100%);
-  box-shadow: inset 0 -6px 10px rgba(96, 128, 214, 0.14);
+    radial-gradient(66% 96% at 20% 22%, rgb(var(--sw-gl-orb-a-rgb) / 0.44) 0%, rgb(var(--sw-gl-orb-a-rgb) / 0.14) 54%, transparent 80%),
+    radial-gradient(66% 96% at 82% 78%, rgb(var(--sw-gl-orb-b-rgb) / 0.40) 0%, rgb(var(--sw-gl-orb-b-rgb) / 0.12) 54%, transparent 80%),
+    var(--sw-gl-bg);
 }
+
+html[data-glass-palette="sakura"] .stylelab-mini-swatch.swatch-glass {
+  --sw-gl-orb-a-rgb: 244 114 182;
+  --sw-gl-orb-b-rgb: 192 132 252;
+  --sw-gl-user-bg: rgba(176, 42, 110, 0.86);
+  --sw-gl-accent: #B02A6E;
+}
+
+html[data-glass-palette="aurora"] .stylelab-mini-swatch.swatch-glass {
+  --sw-gl-orb-a-rgb: 45 212 191;
+  --sw-gl-orb-b-rgb: 56 189 248;
+  --sw-gl-user-bg: rgba(10, 112, 91, 0.88);
+  --sw-gl-accent: #0A705B;
+}
+
+html[data-glass-palette="sunset"] .stylelab-mini-swatch.swatch-glass {
+  --sw-gl-orb-a-rgb: 251 146 60;
+  --sw-gl-orb-b-rgb: 248 113 113;
+  --sw-gl-user-bg: rgba(168, 66, 16, 0.88);
+  --sw-gl-accent: #A84210;
+}
+
+html[data-glass-palette="mist"] .stylelab-mini-swatch.swatch-glass {
+  --sw-gl-orb-a-rgb: 148 163 184;
+  --sw-gl-orb-b-rgb: 203 213 225;
+  --sw-gl-user-bg: rgba(51, 65, 85, 0.86);
+  --sw-gl-accent: #334155;
+}
+
 [data-theme="dark"] .stylelab-mini-swatch.swatch-glass {
+  --sw-gl-bg: #0E1118;
+  --sw-gl-orb-a-rgb: 59 130 246;
+  --sw-gl-orb-b-rgb: 139 92 246;
+  --sw-gl-user-bg: rgba(72, 134, 245, 0.40);
+  --sw-gl-user-line: rgba(235, 244, 255, 0.86);
+  --sw-gl-card-bg: rgba(255, 255, 255, 0.09);
+  --sw-gl-pill-bg: rgba(255, 255, 255, 0.08);
+  --sw-gl-sheen: rgba(255, 255, 255, 0.16);
+  --sw-gl-line-strong: rgba(243, 244, 246, 0.52);
+  --sw-gl-line-muted: rgba(243, 244, 246, 0.22);
+  --sw-gl-accent: #74BAFF;
   background:
-    radial-gradient(circle at 22% 28%, rgba(96, 165, 250, 0.52) 0%, transparent 60%),
-    radial-gradient(circle at 82% 74%, rgba(167, 139, 250, 0.44) 0%, transparent 62%),
-    linear-gradient(125deg, rgba(16, 28, 54, 0.95) 0%, rgba(26, 36, 68, 0.92) 55%, rgba(22, 42, 74, 0.95) 100%);
-  box-shadow: none;
+    radial-gradient(66% 96% at 20% 22%, rgb(var(--sw-gl-orb-a-rgb) / 0.46) 0%, rgb(var(--sw-gl-orb-a-rgb) / 0.15) 54%, transparent 80%),
+    radial-gradient(66% 96% at 82% 78%, rgb(var(--sw-gl-orb-b-rgb) / 0.42) 0%, rgb(var(--sw-gl-orb-b-rgb) / 0.13) 54%, transparent 80%),
+    var(--sw-gl-bg);
 }
+
+html[data-theme="dark"][data-glass-palette="sakura"] .stylelab-mini-swatch.swatch-glass {
+  --sw-gl-orb-a-rgb: 236 72 153;
+  --sw-gl-orb-b-rgb: 168 85 247;
+  --sw-gl-user-bg: rgba(212, 78, 146, 0.40);
+  --sw-gl-accent: #F495C6;
+}
+
+html[data-theme="dark"][data-glass-palette="aurora"] .stylelab-mini-swatch.swatch-glass {
+  --sw-gl-orb-a-rgb: 20 184 166;
+  --sw-gl-orb-b-rgb: 56 189 248;
+  --sw-gl-user-bg: rgba(22, 160, 132, 0.40);
+  --sw-gl-accent: #56E0BD;
+}
+
+html[data-theme="dark"][data-glass-palette="sunset"] .stylelab-mini-swatch.swatch-glass {
+  --sw-gl-orb-a-rgb: 245 158 11;
+  --sw-gl-orb-b-rgb: 239 68 68;
+  --sw-gl-user-bg: rgba(208, 102, 44, 0.42);
+  --sw-gl-accent: #F7AA6E;
+}
+
+html[data-theme="dark"][data-glass-palette="mist"] .stylelab-mini-swatch.swatch-glass {
+  --sw-gl-orb-a-rgb: 148 163 184;
+  --sw-gl-orb-b-rgb: 100 116 139;
+  --sw-gl-user-bg: rgba(212, 220, 232, 0.22);
+  --sw-gl-accent: #D4DCE8;
+}
+
+.swatch-glass .sw-gl-user {
+  fill: var(--sw-gl-user-bg);
+  stroke: var(--sw-gl-sheen);
+  stroke-width: 0.6;
+}
+.swatch-glass .sw-gl-user-line { fill: var(--sw-gl-user-line); }
+.swatch-glass .sw-gl-card {
+  fill: var(--sw-gl-card-bg);
+  stroke: var(--sw-gl-sheen);
+  stroke-width: 0.6;
+}
+.swatch-glass .sw-gl-pill {
+  fill: var(--sw-gl-pill-bg);
+  stroke: var(--sw-gl-sheen);
+  stroke-width: 0.55;
+}
+.swatch-glass .sw-gl-line-strong { fill: var(--sw-gl-line-strong); }
+.swatch-glass .sw-gl-line-muted { fill: var(--sw-gl-line-muted); }
+.swatch-glass .sw-gl-dot { fill: var(--sw-gl-accent); }
+
+/* 2) Swiss Editorial (瑞士报刊) Miniature Vector Print Preview */
+.stylelab-mini-swatch.swatch-editorial {
+  --sw-ed-bg: #F7F5F0;
+  --sw-ed-ink: #18181B;
+  --sw-ed-ink-mid: rgba(24, 24, 27, 0.56);
+  --sw-ed-ink-soft: rgba(24, 24, 27, 0.30);
+  --sw-ed-ink-faint: rgba(24, 24, 27, 0.17);
+  --sw-ed-rule: rgba(24, 24, 27, 0.14);
+  --sw-ed-accent: #C2412D;
+  background: var(--sw-ed-bg);
+}
+
+html[data-editorial-palette="cobalt"] .stylelab-mini-swatch.swatch-editorial { --sw-ed-accent: #1D56A8; }
+html[data-editorial-palette="forest"] .stylelab-mini-swatch.swatch-editorial { --sw-ed-accent: #1D6F52; }
+html[data-editorial-palette="amber"] .stylelab-mini-swatch.swatch-editorial { --sw-ed-accent: #A85D16; }
+html[data-editorial-palette="graphite"] .stylelab-mini-swatch.swatch-editorial { --sw-ed-accent: #1F242B; }
+
+[data-theme="dark"] .stylelab-mini-swatch.swatch-editorial {
+  --sw-ed-bg: #1A1B1F;
+  --sw-ed-ink: #ECECF0;
+  --sw-ed-ink-mid: rgba(236, 236, 240, 0.54);
+  --sw-ed-ink-soft: rgba(236, 236, 240, 0.28);
+  --sw-ed-ink-faint: rgba(236, 236, 240, 0.16);
+  --sw-ed-rule: rgba(236, 236, 240, 0.13);
+  --sw-ed-accent: #EF7B66;
+}
+
+html[data-theme="dark"][data-editorial-palette="cobalt"] .stylelab-mini-swatch.swatch-editorial { --sw-ed-accent: #6FA8F5; }
+html[data-theme="dark"][data-editorial-palette="forest"] .stylelab-mini-swatch.swatch-editorial { --sw-ed-accent: #56C99C; }
+html[data-theme="dark"][data-editorial-palette="amber"] .stylelab-mini-swatch.swatch-editorial { --sw-ed-accent: #EEA85C; }
+html[data-theme="dark"][data-editorial-palette="graphite"] .stylelab-mini-swatch.swatch-editorial { --sw-ed-accent: #D9DCE2; }
+
+html[data-style="editorial"] .stylelab-mini-swatch.swatch-editorial {
+  --sw-ed-accent: var(--md-primary, #C2412D);
+}
+
+.swatch-editorial .sw-ed-ink { fill: var(--sw-ed-ink); }
+.swatch-editorial .sw-ed-ink-mid { fill: var(--sw-ed-ink-mid); }
+.swatch-editorial .sw-ed-ink-soft { fill: var(--sw-ed-ink-soft); }
+.swatch-editorial .sw-ed-ink-faint { fill: var(--sw-ed-ink-faint); }
+.swatch-editorial .sw-ed-accent { fill: var(--sw-ed-accent); }
+.swatch-editorial .sw-ed-rule { stroke: var(--sw-ed-rule); }
+
+/* 3) Original Material 3 (原版 M3) Miniature Vector UI Preview */
 .stylelab-mini-swatch.swatch-original {
-  background: linear-gradient(135deg, #FFFFFF 0%, #F0F4F9 55%, #D3E3FD 75%, #0B57D0 100%);
+  --sw-m3-bg: #F7F9FC;
+  --sw-m3-top-pill: #E8F0FE;
+  --sw-m3-on-tonal: rgba(11, 87, 208, 0.48);
+  --sw-m3-tonal-strong: #DCE6F7;
+  --sw-m3-bubble-user: #D3E3FD;
+  --sw-m3-on-bubble: rgba(4, 30, 73, 0.56);
+  --sw-m3-bubble-ai: #FFFFFF;
+  --sw-m3-bubble-ai-stroke: rgba(11, 87, 208, 0.10);
+  --sw-m3-line: rgba(31, 31, 31, 0.42);
+  --sw-m3-line-muted: rgba(31, 31, 31, 0.20);
+  --sw-m3-input: #ECF2FA;
+  --sw-m3-primary: #0B57D0;
+  background: var(--sw-m3-bg);
 }
+
+[data-theme="dark"] .stylelab-mini-swatch.swatch-original {
+  --sw-m3-bg: #141820;
+  --sw-m3-top-pill: #202A3C;
+  --sw-m3-on-tonal: rgba(168, 199, 250, 0.58);
+  --sw-m3-tonal-strong: #273245;
+  --sw-m3-bubble-user: #223A61;
+  --sw-m3-on-bubble: rgba(211, 227, 253, 0.66);
+  --sw-m3-bubble-ai: #1E242E;
+  --sw-m3-bubble-ai-stroke: rgba(255, 255, 255, 0.08);
+  --sw-m3-line: rgba(227, 227, 227, 0.46);
+  --sw-m3-line-muted: rgba(227, 227, 227, 0.22);
+  --sw-m3-input: #1E2532;
+  --sw-m3-primary: #8AB4F8;
+}
+
+.swatch-original .sw-m3-tonal-strong { fill: var(--sw-m3-tonal-strong); }
+.swatch-original .sw-m3-top-pill { fill: var(--sw-m3-top-pill); }
+.swatch-original .sw-m3-on-tonal { fill: var(--sw-m3-on-tonal); }
+.swatch-original .sw-m3-primary { fill: var(--sw-m3-primary); }
+.swatch-original .sw-m3-bubble-user { fill: var(--sw-m3-bubble-user); }
+.swatch-original .sw-m3-on-bubble { fill: var(--sw-m3-on-bubble); }
+.swatch-original .sw-m3-bubble-ai {
+  fill: var(--sw-m3-bubble-ai);
+  stroke: var(--sw-m3-bubble-ai-stroke);
+  stroke-width: 0.6;
+}
+.swatch-original .sw-m3-line { fill: var(--sw-m3-line); }
+.swatch-original .sw-m3-line-muted { fill: var(--sw-m3-line-muted); }
+.swatch-original .sw-m3-input { fill: var(--sw-m3-input); }
 
 /* Swiss Editorial 5-Palette Row (smoothly visible when editorial is selected) */
 .stylelab-palette-row {
@@ -887,61 +1101,174 @@ html[data-style="original"] .stylelab-brand-logo .sbl-original {
   box-shadow: 0 0 0 1px var(--md-primary);
 }
 
+/* Retina-Native Vector Palette Swatches (Editorial Jewel Disks + Translucent Orbs) */
 .spc-swatch {
   width: 24px;
   height: 24px;
   border-radius: 999px;
-  display: inline-block;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
   flex-shrink: 0;
-  border: 1.5px solid rgba(128, 128, 128, 0.28);
-  box-shadow: inset 0 1px 1px rgba(255, 255, 255, 0.45);
+  border: none;
+  background: transparent;
+  box-shadow: none;
+  forced-color-adjust: none;
+  --spc-ring: rgba(24, 24, 27, 0.16);
+  --spc-core-rim: rgba(0, 0, 0, 0.08);
+  --spc-orb-rim: rgba(15, 23, 42, 0.14);
 }
 
+[data-theme="dark"] .spc-swatch {
+  --spc-ring: rgba(255, 255, 255, 0.18);
+  --spc-core-rim: rgba(255, 255, 255, 0.12);
+  --spc-orb-rim: rgba(255, 255, 255, 0.20);
+}
+
+.stylelab-palette-chip.active .spc-swatch {
+  --spc-ring: var(--md-primary);
+  --spc-orb-rim: rgba(15, 23, 42, 0.22);
+}
+
+[data-theme="dark"] .stylelab-palette-chip.active .spc-swatch {
+  --spc-orb-rim: rgba(255, 255, 255, 0.38);
+}
+
+.spc-swatch-svg {
+  width: 24px;
+  height: 24px;
+  display: block;
+  overflow: visible;
+}
+
+.spc-swatch .spc-halo { fill: var(--spc-halo); }
+.spc-swatch .spc-ring { stroke: var(--spc-ring); }
+.spc-swatch .spc-core-rim { stroke: var(--spc-core-rim); }
+.spc-swatch .spc-orb-rim { stroke: var(--spc-orb-rim); }
+.spc-swatch .spc-stop-hi { stop-color: var(--spc-hi); }
+.spc-swatch .spc-stop-core { stop-color: var(--spc-core); }
+.spc-swatch .spc-stop-deep { stop-color: var(--spc-deep); }
+
+/* Swiss Editorial 5-Palette Concentric Jewel Disks (Light Archival Paper Halo) */
 .spc-swatch.spc-vermilion {
-  background: linear-gradient(135deg, #F6F3EC 0%, #F6F3EC 48%, #C2412D 50%, #9E301F 100%);
+  --spc-halo: #F7F4EE;
+  --spc-hi: #D45440;
+  --spc-core: #C2412D;
+  --spc-deep: #A13221;
 }
 .spc-swatch.spc-cobalt {
-  background: linear-gradient(135deg, #F3F6FA 0%, #F3F6FA 48%, #1E4F91 50%, #163A6B 100%);
+  --spc-halo: #F3F5F8;
+  --spc-hi: #306BBF;
+  --spc-core: #1D56A8;
+  --spc-deep: #154080;
 }
 .spc-swatch.spc-forest {
-  background: linear-gradient(135deg, #F3F5F0 0%, #F3F5F0 48%, #1E6049 50%, #144332 100%);
+  --spc-halo: #F2F6F4;
+  --spc-hi: #2B8766;
+  --spc-core: #1D6F52;
+  --spc-deep: #14533C;
 }
 .spc-swatch.spc-amber {
-  background: linear-gradient(135deg, #F7F1E6 0%, #F7F1E6 48%, #A65B1A 50%, #7C4211 100%);
+  --spc-halo: #F7F3EB;
+  --spc-hi: #C07126;
+  --spc-core: #A85D16;
+  --spc-deep: #84470E;
 }
 .spc-swatch.spc-graphite {
-  background: linear-gradient(135deg, #F4F4F2 0%, #F4F4F2 48%, #1E232A 50%, #0E1115 100%);
+  --spc-halo: #F2F3F4;
+  --spc-hi: #363C47;
+  --spc-core: #1F242B;
+  --spc-deep: #12151A;
 }
 
-/* Tonal Translucent 5-Palette Soft Borderless Orbs */
+/* Swiss Editorial 5-Palette Concentric Jewel Disks (Dark Carbon Halo + Luminous Core) */
+[data-theme="dark"] .spc-swatch.spc-vermilion {
+  --spc-halo: #272529;
+  --spc-hi: #F69482;
+  --spc-core: #EF7B66;
+  --spc-deep: #D25F4B;
+}
+[data-theme="dark"] .spc-swatch.spc-cobalt {
+  --spc-halo: #232730;
+  --spc-hi: #8DBBF8;
+  --spc-core: #6FA8F5;
+  --spc-deep: #4A84D4;
+}
+[data-theme="dark"] .spc-swatch.spc-forest {
+  --spc-halo: #222B28;
+  --spc-hi: #77DBB3;
+  --spc-core: #56C99C;
+  --spc-deep: #37A479;
+}
+[data-theme="dark"] .spc-swatch.spc-amber {
+  --spc-halo: #2B2722;
+  --spc-hi: #F5BE7F;
+  --spc-core: #EEA85C;
+  --spc-deep: #CC8539;
+}
+[data-theme="dark"] .spc-swatch.spc-graphite {
+  --spc-halo: #282A30;
+  --spc-hi: #ECEEF2;
+  --spc-core: #D9DCE2;
+  --spc-deep: #B0B6C2;
+}
+
+/* Tonal Translucent 5-Palette Vector Luminous Orbs (Light) */
 .stylelab-glass-palette-chip .spc-swatch {
-  border-color: transparent;
+  border: none;
   box-shadow: none;
 }
 .spc-swatch.spc-glass-nebula {
-  background:
-    radial-gradient(circle at 30% 25%, rgba(186, 220, 255, 0.85) 0%, transparent 58%),
-    linear-gradient(135deg, #274690 0%, #5274DB 54%, #CBDFFF 100%);
+  --spc-hi: #7DB8FF;
+  --spc-core: #2D68DF;
+  --spc-deep: #1B3B8C;
 }
 .spc-swatch.spc-glass-sakura {
-  background:
-    radial-gradient(circle at 30% 25%, rgba(253, 213, 236, 0.88) 0%, transparent 58%),
-    linear-gradient(135deg, #98396A 0%, #D972A8 54%, #F6DFEE 100%);
+  --spc-hi: #F79AC8;
+  --spc-core: #C43A80;
+  --spc-deep: #7E1E55;
 }
 .spc-swatch.spc-glass-aurora {
-  background:
-    radial-gradient(circle at 30% 25%, rgba(167, 243, 224, 0.86) 0%, transparent 58%),
-    linear-gradient(135deg, #0E6B6B 0%, #2AA89B 54%, #CCF2EA 100%);
+  --spc-hi: #5EEAD4;
+  --spc-core: #118A74;
+  --spc-deep: #075349;
 }
 .spc-swatch.spc-glass-sunset {
-  background:
-    radial-gradient(circle at 30% 25%, rgba(254, 232, 180, 0.88) 0%, transparent 58%),
-    linear-gradient(135deg, #B5542B 0%, #E08A4E 54%, #FAE7D4 100%);
+  --spc-hi: #FCD34D;
+  --spc-core: #D46426;
+  --spc-deep: #8D350F;
 }
 .spc-swatch.spc-glass-mist {
-  background:
-    radial-gradient(circle at 30% 25%, rgba(248, 250, 252, 0.9) 0%, transparent 58%),
-    linear-gradient(135deg, #334155 0%, #7C8CA1 54%, #E6ECF2 100%);
+  --spc-hi: #E2E8F0;
+  --spc-core: #708096;
+  --spc-deep: #334155;
+}
+
+/* Tonal Translucent 5-Palette Vector Luminous Orbs (Dark) */
+[data-theme="dark"] .spc-swatch.spc-glass-nebula {
+  --spc-hi: #A3D0FF;
+  --spc-core: #5B96FA;
+  --spc-deep: #264896;
+}
+[data-theme="dark"] .spc-swatch.spc-glass-sakura {
+  --spc-hi: #FCD1E8;
+  --spc-core: #EA78B4;
+  --spc-deep: #91306A;
+}
+[data-theme="dark"] .spc-swatch.spc-glass-aurora {
+  --spc-hi: #99F6E4;
+  --spc-core: #2CC8AA;
+  --spc-deep: #0F675A;
+}
+[data-theme="dark"] .spc-swatch.spc-glass-sunset {
+  --spc-hi: #FDE68A;
+  --spc-core: #F29252;
+  --spc-deep: #9E461C;
+}
+[data-theme="dark"] .spc-swatch.spc-glass-mist {
+  --spc-hi: #F8FAFC;
+  --spc-core: #A5B4C8;
+  --spc-deep: #4A596E;
 }
 
 .spc-label {

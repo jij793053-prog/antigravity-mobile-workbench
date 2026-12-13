@@ -85,8 +85,24 @@ html[data-style="glass"][data-theme="light"] {
   --tr-chrome-bg: rgba(247, 248, 250, 0.92);
   --tr-chrome-strong: rgba(247, 248, 250, 0.97);
   --tr-sheet-bg: rgba(252, 252, 254, 0.97);
-  --tr-composer-bg: rgba(255, 255, 255, 0.96);
-  --tr-composer-focus: rgba(255, 255, 255, 0.99);
+  --tr-composer-bg: color-mix(in srgb, var(--md-primary) 9.5%, rgba(255, 255, 255, 0.94));
+  --tr-composer-focus: color-mix(in srgb, var(--md-primary) 6%, rgba(255, 255, 255, 0.98));
+  --tr-composer-border: rgb(var(--tr-accent-rgb) / 0.26);
+  --tr-composer-border-focus: rgb(var(--tr-accent-rgb) / 0.62);
+  --tr-composer-shadow: 0 8px 24px rgb(var(--tr-accent-rgb) / 0.10), 0 2px 6px rgba(15, 23, 42, 0.045), inset 0 1px 0 rgba(255, 255, 255, 0.86);
+  --tr-composer-focus-shadow: 0 0 0 3px rgb(var(--tr-accent-rgb) / 0.17), 0 10px 28px rgb(var(--tr-accent-rgb) / 0.16), inset 0 1px 0 rgba(255, 255, 255, 0.96);
+  --tr-composer-placeholder: color-mix(in srgb, var(--md-on-primary-container) 34%, var(--md-text-secondary));
+  --tr-composer-divider: rgb(var(--tr-accent-rgb) / 0.18);
+  --tr-composer-chip-bg: rgb(var(--tr-accent-rgb) / 0.09);
+  --tr-composer-chip-border: rgb(var(--tr-accent-rgb) / 0.16);
+  --tr-composer-chip-hover: rgb(var(--tr-accent-rgb) / 0.155);
+  --tr-composer-chip-hover-border: rgb(var(--tr-accent-rgb) / 0.30);
+  --tr-composer-chip-active-bg: rgb(var(--tr-accent-rgb) / 0.19);
+  --tr-composer-chip-active-border: rgb(var(--tr-accent-rgb) / 0.44);
+  --tr-composer-send-idle-bg: rgb(var(--tr-accent-rgb) / 0.14);
+  --tr-composer-send-idle-border: rgb(var(--tr-accent-rgb) / 0.22);
+  --tr-composer-send-idle-text: color-mix(in srgb, var(--md-on-primary-container) 72%, var(--md-text-muted));
+  --tr-composer-send-ready-shadow: 0 4px 14px rgb(var(--tr-accent-rgb) / 0.34);
   --tr-input-bg: rgba(15, 23, 42, 0.045);
   --tr-input-focus: rgba(255, 255, 255, 0.98);
   --tr-divider: rgba(15, 23, 42, 0.08);
@@ -417,8 +433,24 @@ html[data-style="glass"][data-theme="dark"] {
   --tr-chrome-bg: rgba(13, 14, 18, 0.90);
   --tr-chrome-strong: rgba(14, 15, 19, 0.96);
   --tr-sheet-bg: rgba(17, 18, 23, 0.96);
-  --tr-composer-bg: rgba(24, 26, 32, 0.96);
-  --tr-composer-focus: rgba(29, 31, 38, 0.99);
+  --tr-composer-bg: color-mix(in srgb, var(--md-primary) 12%, rgba(22, 24, 32, 0.95));
+  --tr-composer-focus: color-mix(in srgb, var(--md-primary) 16%, rgba(26, 28, 36, 0.98));
+  --tr-composer-border: rgb(var(--tr-accent-rgb) / 0.28);
+  --tr-composer-border-focus: rgb(var(--tr-accent-rgb) / 0.66);
+  --tr-composer-shadow: 0 12px 32px rgba(0, 0, 0, 0.42), 0 4px 14px rgb(var(--tr-accent-rgb) / 0.09), inset 0 1px 0 rgb(var(--tr-accent-rgb) / 0.20);
+  --tr-composer-focus-shadow: 0 0 0 3px rgb(var(--tr-accent-rgb) / 0.22), 0 14px 36px rgba(0, 0, 0, 0.46), 0 4px 18px rgb(var(--tr-accent-rgb) / 0.16), inset 0 1px 0 rgb(var(--tr-accent-rgb) / 0.32);
+  --tr-composer-placeholder: color-mix(in srgb, var(--md-on-primary-container) 32%, var(--md-text-secondary));
+  --tr-composer-divider: rgb(var(--tr-accent-rgb) / 0.22);
+  --tr-composer-chip-bg: rgb(var(--tr-accent-rgb) / 0.12);
+  --tr-composer-chip-border: rgb(var(--tr-accent-rgb) / 0.20);
+  --tr-composer-chip-hover: rgb(var(--tr-accent-rgb) / 0.20);
+  --tr-composer-chip-hover-border: rgb(var(--tr-accent-rgb) / 0.36);
+  --tr-composer-chip-active-bg: rgb(var(--tr-accent-rgb) / 0.24);
+  --tr-composer-chip-active-border: rgb(var(--tr-accent-rgb) / 0.54);
+  --tr-composer-send-idle-bg: rgb(var(--tr-accent-rgb) / 0.16);
+  --tr-composer-send-idle-border: rgb(var(--tr-accent-rgb) / 0.24);
+  --tr-composer-send-idle-text: color-mix(in srgb, var(--md-on-primary-container) 66%, var(--md-text-muted));
+  --tr-composer-send-ready-shadow: 0 4px 16px rgb(var(--tr-accent-rgb) / 0.34);
   --tr-input-bg: rgba(0, 0, 0, 0.30);
   --tr-input-focus: rgba(0, 0, 0, 0.44);
   --tr-divider: rgba(255, 255, 255, 0.085);
@@ -1620,6 +1652,17 @@ html[data-style="glass"] .exec-more-toggle {
   border: none;
   box-shadow: none;
 }
+html[data-style="glass"] .exec-think-translate-btn.is-active,
+html[data-style="glass"] .exec-think-step-translate-btn.is-active {
+  background: var(--md-primary-container);
+  color: var(--md-on-primary-container);
+  border: 1px solid rgb(var(--tr-accent-rgb) / 0.34);
+}
+html[data-style="glass"] .exec-think-translate-btn.is-active:hover,
+html[data-style="glass"] .exec-think-step-translate-btn.is-active:hover {
+  background: color-mix(in srgb, var(--md-primary-container) 88%, var(--md-primary));
+  color: var(--md-on-primary-container);
+}
 html[data-style="glass"] .exec-summary-pill.is-usage {
   background: var(--tr-surface-active);
   border: none;
@@ -1774,10 +1817,10 @@ html[data-style="glass"] .scroll-fab:active {
 }
 
 /* --------------------------------------------------------------------------
-   10. BORDERLESS TONAL COMPOSER, COLLAPSIBLE EXTRA TRAY & GPU WHITE BEAM
+   10. PALETTE-REACTIVE TONAL COMPOSER, COLLAPSIBLE EXTRA TRAY & GPU BEAM
    - Zero backdrop-filter (silky 165Hz over flowing ambient aurora)
-   - overflow: visible & border: none so .composer-beam-ring orbits crisply
-   - Clean borderless styling for #btn-composer-more & #composer-extra-tray
+   - overflow: visible so .composer-beam-ring orbits crisply along 1px rim
+   - Palette-tinted surface, border, chips & send button across all 5 moods
    -------------------------------------------------------------------------- */
 
 html[data-style="glass"] #app > #composer-wrap.composer-wrap {
@@ -1789,14 +1832,16 @@ html[data-style="glass"] #app > #composer-wrap.composer-wrap {
   margin: 0;
   bottom: max(var(--safe-bottom), var(--kb-height));
   z-index: 22;
-  background: linear-gradient(
-    180deg,
-    transparent 0%,
-    color-mix(in srgb, var(--md-bg) 82%, transparent) 18%,
-    color-mix(in srgb, var(--md-bg) 96%, transparent) 44%,
-    var(--md-bg) 72%,
-    var(--md-bg) 100%
-  );
+  background:
+    radial-gradient(65% 85% at 50% 62%, rgb(var(--tr-accent-rgb) / 0.09) 0%, transparent 72%),
+    linear-gradient(
+      180deg,
+      transparent 0%,
+      color-mix(in srgb, var(--md-bg) 78%, transparent) 20%,
+      color-mix(in srgb, var(--md-bg) 95%, transparent) 48%,
+      var(--md-bg) 80%,
+      var(--md-bg) 100%
+    );
   padding: 10px 10px 10px;
   pointer-events: none;
 }
@@ -1837,10 +1882,13 @@ html[data-style="glass"] .composer-box {
   border-radius: 14px;
   padding: 10px 10px 8px 14px;
   background: var(--tr-composer-bg);
-  border: none;
-  box-shadow: none;
+  border: 1px solid var(--tr-composer-border);
+  box-shadow: var(--tr-composer-shadow);
   transform: none;
-  transition: background-color 200ms var(--tr-spring);
+  transition:
+    background-color 200ms var(--tr-spring),
+    border-color 200ms var(--tr-spring),
+    box-shadow 200ms var(--tr-spring);
 }
 html[data-style="glass"] .composer-pill::after,
 html[data-style="glass"] .composer-box::after {
@@ -1850,9 +1898,39 @@ html[data-style="glass"] .composer-box::after {
 html[data-style="glass"] .composer-pill:focus-within,
 html[data-style="glass"] .composer-box:focus-within {
   background: var(--tr-composer-focus);
-  border: none;
-  box-shadow: none;
+  border-color: var(--tr-composer-border-focus);
+  box-shadow: var(--tr-composer-focus-shadow);
   transform: none;
+}
+html[data-style="glass"] .composer-beam-ring::before {
+  background: conic-gradient(
+    from 0deg at 50% 50%,
+    transparent 0deg,
+    transparent 268deg,
+    rgb(var(--tr-accent-rgb) / 0.24) 304deg,
+    color-mix(in srgb, var(--md-primary) 78%, #ffffff) 334deg,
+    rgba(255, 255, 255, 0.98) 349deg,
+    var(--md-primary) 355deg,
+    rgb(var(--tr-accent-rgb) / 0.30) 360deg
+  );
+}
+html[data-style="glass"][data-theme="dark"] .composer-beam-ring::before {
+  background: conic-gradient(
+    from 0deg at 50% 50%,
+    transparent 0deg,
+    transparent 268deg,
+    rgb(var(--tr-accent-rgb) / 0.28) 308deg,
+    color-mix(in srgb, var(--md-primary) 76%, #ffffff) 338deg,
+    rgba(255, 255, 255, 0.96) 352deg,
+    rgb(var(--tr-accent-rgb) / 0.44) 360deg
+  );
+}
+html[data-style="glass"] .prompt-input {
+  color: var(--md-text);
+  caret-color: var(--md-primary);
+}
+html[data-style="glass"] .prompt-input::placeholder {
+  color: var(--tr-composer-placeholder);
 }
 
 /* Collapsible Extra Tools Tray (#composer-extra-tray) & Fold Toggle (#btn-composer-more) */
@@ -1864,21 +1942,23 @@ html[data-style="glass"] #composer-extra-tray.composer-extra-tray {
 html[data-style="glass"] #composer-extra-tray.is-open .composer-extra-tray-inner {
   padding: 4px 0 7px;
   margin-bottom: 2px;
-  border-bottom: 1px solid var(--tr-divider);
+  border-bottom: 1px solid var(--tr-composer-divider);
 }
 html[data-style="glass"] #btn-composer-more.composer-more-btn {
   border-radius: 9px;
-  background: var(--tr-surface-3);
-  border: none;
+  background: var(--tr-composer-chip-bg);
+  border: 1px solid var(--tr-composer-chip-border);
   box-shadow: none;
   color: var(--md-text-secondary);
   transition:
     background-color 180ms var(--tr-spring),
+    border-color 180ms var(--tr-spring),
     color 180ms var(--tr-spring),
     transform 160ms var(--tr-spring);
 }
-html[data-style="glass"] #btn-composer-more.composer-more-btn:hover {
-  background: var(--tr-surface-hover);
+html[data-style="glass"] #btn-composer-more.composer-more-btn:hover:not(.is-open):not([aria-expanded="true"]) {
+  background: var(--tr-composer-chip-hover);
+  border-color: var(--tr-composer-chip-hover-border);
   color: var(--md-text);
 }
 html[data-style="glass"] #btn-composer-more.composer-more-btn:active {
@@ -1886,9 +1966,9 @@ html[data-style="glass"] #btn-composer-more.composer-more-btn:active {
 }
 html[data-style="glass"] #btn-composer-more.composer-more-btn.is-open,
 html[data-style="glass"] #btn-composer-more.composer-more-btn[aria-expanded="true"] {
-  background: var(--tr-surface-active);
+  background: var(--tr-composer-chip-active-bg);
   color: var(--md-on-primary-container);
-  border: none;
+  border-color: var(--tr-composer-chip-active-border);
 }
 html[data-style="glass"] #btn-composer-more.composer-more-btn:focus-visible {
   outline: 2px solid var(--md-primary);
@@ -1898,15 +1978,25 @@ html[data-style="glass"] #btn-composer-more.composer-more-btn:focus-visible {
 html[data-style="glass"] .composer-model-pill,
 html[data-style="glass"] .ctx-window-pill {
   border-radius: 9px;
-  background: var(--tr-surface-3);
-  border: none;
+  background: var(--tr-composer-chip-bg);
+  border: 1px solid var(--tr-composer-chip-border);
   box-shadow: none;
   color: var(--md-text);
-  transition: background-color 180ms var(--tr-spring), transform 160ms var(--tr-spring);
+  transition:
+    background-color 180ms var(--tr-spring),
+    border-color 180ms var(--tr-spring),
+    color 180ms var(--tr-spring),
+    transform 160ms var(--tr-spring);
 }
 html[data-style="glass"] .composer-model-pill:hover,
-html[data-style="glass"] .ctx-window-pill:hover {
-  background: var(--tr-surface-hover);
+html[data-style="glass"] .ctx-window-pill:hover:not(.open) {
+  background: var(--tr-composer-chip-hover);
+  border-color: var(--tr-composer-chip-hover-border);
+}
+html[data-style="glass"] .ctx-window-pill.open {
+  background: var(--tr-composer-chip-active-bg);
+  border-color: var(--tr-composer-chip-active-border);
+  color: var(--md-on-primary-container);
 }
 html[data-style="glass"] .composer-model-pill:active,
 html[data-style="glass"] .ctx-window-pill:active,
@@ -1915,41 +2005,53 @@ html[data-style="glass"] .swarm-pill:active {
 }
 html[data-style="glass"] .swarm-pill {
   border-radius: 9px;
-  background: var(--tr-surface-3);
-  border: none;
+  background: var(--tr-composer-chip-bg);
+  border: 1px solid var(--tr-composer-chip-border);
   box-shadow: none;
   color: var(--md-text-secondary);
-  transition: background-color 180ms var(--tr-spring), color 180ms var(--tr-spring), transform 160ms var(--tr-spring);
+  transition:
+    background-color 180ms var(--tr-spring),
+    border-color 180ms var(--tr-spring),
+    color 180ms var(--tr-spring),
+    transform 160ms var(--tr-spring);
 }
-html[data-style="glass"] .swarm-pill:hover {
-  background: var(--tr-surface-hover);
+html[data-style="glass"] .swarm-pill:hover:not(.active):not(.is-off) {
+  background: var(--tr-composer-chip-hover);
+  border-color: var(--tr-composer-chip-hover-border);
   color: var(--md-text);
 }
 html[data-style="glass"] .swarm-pill.active,
+html[data-style="glass"] #btn-offload-toggle.offload-toggle-pill.active,
+html[data-style="glass"] #btn-offload-toggle.offload-toggle-pill[aria-pressed="true"],
 html[data-style="glass"] #btn-offload-toggle.offload-toggle-pill[data-offload-mode="on"] {
-  background: var(--tr-surface-active);
-  border: none;
+  background: var(--tr-composer-chip-active-bg);
+  border-color: var(--tr-composer-chip-active-border);
   color: var(--md-on-primary-container);
   box-shadow: none;
 }
 html[data-style="glass"] .offload-toggle-pill.is-off,
 html[data-style="glass"] #btn-offload-toggle.offload-toggle-pill[data-offload-mode="off"] {
   background: var(--md-error-container);
-  border: none;
+  border-color: color-mix(in srgb, var(--md-error) 38%, transparent);
   color: var(--md-on-error-container);
   box-shadow: none;
 }
 html[data-style="glass"] .composer-circle-btn {
   border-radius: 9px;
-  background: var(--tr-surface-3);
-  border: none;
+  background: var(--tr-composer-chip-bg);
+  border: 1px solid var(--tr-composer-chip-border);
   box-shadow: none;
   color: var(--md-text-secondary);
-  transition: background-color 180ms var(--tr-spring), color 180ms var(--tr-spring), transform 160ms var(--tr-spring);
+  transition:
+    background-color 180ms var(--tr-spring),
+    border-color 180ms var(--tr-spring),
+    color 180ms var(--tr-spring),
+    transform 160ms var(--tr-spring);
 }
 html[data-style="glass"] .composer-circle-btn:hover {
-  background: var(--tr-surface-hover);
-  color: var(--md-text);
+  background: var(--tr-composer-chip-hover);
+  border-color: var(--tr-composer-chip-hover-border);
+  color: var(--md-on-primary-container);
 }
 html[data-style="glass"] .composer-circle-btn:active {
   transform: scale(0.94);
@@ -1960,25 +2062,31 @@ html[data-style="glass"] .send-btn {
   position: relative;
   overflow: hidden;
   border-radius: 10px;
-  background: var(--tr-recessed);
-  border: none;
+  background: var(--tr-composer-send-idle-bg);
+  border: 1px solid var(--tr-composer-send-idle-border);
   box-shadow: none;
-  color: var(--md-text-muted);
-  transition: background-color 180ms var(--tr-spring), color 180ms var(--tr-spring), transform 160ms var(--tr-spring);
+  color: var(--tr-composer-send-idle-text);
+  transition:
+    background-color 180ms var(--tr-spring),
+    border-color 180ms var(--tr-spring),
+    color 180ms var(--tr-spring),
+    box-shadow 180ms var(--tr-spring),
+    transform 160ms var(--tr-spring);
 }
 html[data-style="glass"] .send-btn.ready {
   background: var(--tr-btn-bg);
-  border: none;
+  border-color: transparent;
   color: var(--md-on-primary);
-  box-shadow: none;
+  box-shadow: var(--tr-composer-send-ready-shadow);
 }
 html[data-style="glass"] .send-btn.ready:hover {
   background: var(--tr-btn-hover);
 }
 html[data-style="glass"] .send-btn.stopping {
   background: var(--md-error-container);
-  border: none;
+  border-color: color-mix(in srgb, var(--md-error) 36%, transparent);
   color: var(--md-on-error-container);
+  box-shadow: none;
 }
 
 /* Cut-in & Queue Pills */
@@ -1998,11 +2106,16 @@ html[data-style="glass"] .queue-tray {
   border: none;
   box-shadow: var(--tr-shadow-float);
 }
-html[data-style="glass"] .queue-card,
-html[data-style="glass"] .attach-chip {
+html[data-style="glass"] .queue-card {
   border-radius: 10px;
   background: var(--tr-surface-3);
   border: none;
+  box-shadow: none;
+}
+html[data-style="glass"] .attach-chip {
+  border-radius: 10px;
+  background: var(--tr-composer-chip-bg);
+  border: 1px solid var(--tr-composer-chip-border);
   box-shadow: none;
 }
 html[data-style="glass"] .queue-act-btn {
@@ -2372,9 +2485,15 @@ html[data-style="glass"] .stylelab-hz-chip {
   color: var(--md-text);
   transition: background-color 180ms var(--tr-spring), color 180ms var(--tr-spring), transform 160ms var(--tr-spring), box-shadow 180ms var(--tr-spring);
 }
+html[data-style="glass"] .stylelab-mini-card {
+  border-radius: 13px;
+}
 html[data-style="glass"] .stylelab-mini-swatch {
-  border-radius: 7px;
-  border: none;
+  border-radius: 9px;
+  border: 1px solid rgba(15, 23, 42, 0.08);
+}
+html[data-style="glass"][data-theme="dark"] .stylelab-mini-swatch {
+  border-color: rgba(255, 255, 255, 0.10);
 }
 html[data-style="glass"] .stylelab-card:hover,
 html[data-style="glass"] .stylelab-mini-card:hover,
@@ -2980,6 +3099,64 @@ html[data-style="glass"] .offload-tip-title {
   color: var(--tr-live-text);
 }
 
+/* Gemini Web Dual-Mode Picker, Web Badges & Official MCP Panel (Glass Theme) */
+html[data-style="glass"] .composer-model-pill.is-gemini-web {
+  background: var(--tr-surface-active);
+  border-color: rgb(var(--tr-accent-rgb) / 0.38);
+}
+html[data-style="glass"] .model-pill-web-badge {
+  background: rgb(var(--tr-accent-rgb) / 0.16);
+  color: var(--md-primary);
+}
+html[data-style="glass"] .ci-badge.gweb {
+  background: rgb(var(--tr-accent-rgb) / 0.16);
+  color: var(--md-primary);
+}
+html[data-style="glass"] .gweb-status-card,
+html[data-style="glass"] .gweb-mcp-card,
+html[data-style="glass"] .mcp-secret-box,
+html[data-style="glass"] .mcp-audit-item {
+  border-radius: 13px;
+  background: var(--tr-surface-2);
+  border: none;
+  box-shadow: none;
+}
+html[data-style="glass"] .gweb-model-card {
+  border-radius: 12px;
+  background: var(--tr-surface-3);
+  border: none;
+  box-shadow: none;
+}
+html[data-style="glass"] .gweb-model-card.selected {
+  border: none;
+  background: var(--tr-surface-active);
+  color: var(--md-on-primary-container);
+  box-shadow: inset 0 0 0 1.5px rgb(var(--tr-accent-rgb) / 0.52);
+}
+html[data-style="glass"] .gweb-warn-banner {
+  border-radius: 12px;
+  background: var(--tr-warn-bg);
+  border: none;
+  color: var(--tr-warn-text);
+}
+html[data-style="glass"] .gweb-quick-chip {
+  border: none;
+  background: var(--tr-surface-3);
+  color: var(--tr-warn-text);
+}
+html[data-style="glass"] .mcp-guide-box {
+  border-radius: 12px;
+  background: var(--tr-recessed);
+  border: none;
+}
+html[data-style="glass"] .mcp-handoff-card {
+  background: var(--tr-surface-active);
+  border: none;
+}
+html[data-style="glass"] .mcp-tool-chip {
+  border: none;
+}
+
 /* --------------------------------------------------------------------------
    14. DIALOGS, DROP OVERLAY & TOAST SNACKBAR (ZERO BACKDROP-FILTER)
    -------------------------------------------------------------------------- */
@@ -3321,23 +3498,28 @@ html[data-style="glass"] body.agy-sidecar-auxpane .m3-bottom-sheet {
   html[data-style="glass"] #drawer.m3-drawer,
   html[data-style="glass"] #swarm-drawer.swarm-drawer,
   html[data-style="glass"] .drawer-conv-chevron,
+  html[data-style="glass"] .composer-pill,
+  html[data-style="glass"] .composer-box,
   html[data-style="glass"] #btn-composer-more.composer-more-btn,
   html[data-style="glass"] .stylelab-glass-palette-chip,
   html[data-style="glass"] .stylelab-palette-chip,
   html[data-style="glass"] .stylelab-hz-chip,
   html[data-style="glass"] .asr-icon-tile,
   html[data-style="glass"] .m3-segmented.seg-animated .seg-indicator {
-    transition-property: background-color, color;
+    transition-property: background-color, border-color, color;
   }
   html[data-style="glass"] .composer-pill:focus-within,
   html[data-style="glass"] .composer-box:focus-within {
-    box-shadow: var(--tr-focus-ring);
+    border-color: var(--tr-composer-border-focus);
+    box-shadow: var(--tr-composer-focus-shadow);
   }
 }
 
 @media (prefers-contrast: more) {
   html[data-style="glass"] {
     --tr-divider: rgb(var(--tr-accent-rgb) / 0.24);
+    --tr-composer-border: rgb(var(--tr-accent-rgb) / 0.56);
+    --tr-composer-chip-border: rgb(var(--tr-accent-rgb) / 0.42);
   }
   html[data-style="glass"] .stylelab-glass-palette-chip.active,
   html[data-style="glass"] .stylelab-mini-card.active,

@@ -1,0 +1,57 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+
+    <!-- Slender tilted -45deg elliptical orbital ring (neatly inside 66dp adaptive safe zone) -->
+    <path
+        android:pathData="M71.395,36.605 C74.085,39.295 68.477,49.264 58.871,58.871 C49.264,68.477 39.295,74.085 36.605,71.395 C33.915,68.705 39.523,58.736 49.129,49.129 C58.736,39.523 68.705,33.915 71.395,36.605 Z"
+        android:strokeColor="#5A6272"
+        android:strokeAlpha="0.52"
+        android:strokeWidth="0.418" />
+
+    <!-- Seamless pearl undercoat preventing any sub-pixel seam bleed -->
+    <path
+        android:fillColor="#E6ECF5"
+        android:pathData="M32.106,32.106 C49.477,49.477 58.523,49.477 75.894,32.106 C58.523,49.477 58.523,58.523 75.894,75.894 C58.523,58.523 49.477,58.523 32.106,75.894 C49.477,58.523 49.477,49.477 32.106,32.106 Z" />
+
+    <!-- 8-Facet Diagonal 45deg Crystalline Concave Star -->
+    <path android:fillColor="#FAFCFF" android:pathData="M54.0,54.0 L54.0,45.134 C60.604,45.134 67.209,40.791 75.894,32.106 Z" />
+    <path android:fillColor="#C9D3E3" android:pathData="M54.0,54.0 L62.866,54.0 C62.866,47.396 67.209,40.791 75.894,32.106 Z" />
+    <path android:fillColor="#F2F5FA" android:pathData="M54.0,54.0 L62.866,54.0 C62.866,60.604 67.209,67.209 75.894,75.894 Z" />
+    <path android:fillColor="#DCE3EF" android:pathData="M54.0,54.0 L54.0,62.866 C60.604,62.866 67.209,67.209 75.894,75.894 Z" />
+    <path android:fillColor="#C9D3E2" android:pathData="M54.0,54.0 L54.0,62.866 C47.396,62.866 40.791,67.209 32.106,75.894 Z" />
+    <path android:fillColor="#FAFCFF" android:pathData="M54.0,54.0 L45.134,54.0 C45.134,60.604 40.791,67.209 32.106,75.894 Z" />
+    <path android:fillColor="#D9E2EE" android:pathData="M54.0,54.0 L45.134,54.0 C45.134,47.396 40.791,40.791 32.106,32.106 Z" />
+    <path android:fillColor="#F4F7FD" android:pathData="M54.0,54.0 L54.0,45.134 C47.396,45.134 40.791,40.791 32.106,32.106 Z" />
+
+    <!-- Subtle cardinal creases (N-S & W-E) -->
+    <path
+        android:pathData="M54.0,45.134 L54.0,62.866 M45.134,54.0 L62.866,54.0"
+        android:strokeColor="#B4C0D4"
+        android:strokeAlpha="0.48"
+        android:strokeWidth="0.135" />
+
+    <!-- Luminous diagonal crystal ridges to exact razor tips -->
+    <path
+        android:pathData="M32.106,32.106 L75.894,75.894 M75.894,32.106 L32.106,75.894"
+        android:strokeColor="#FFFFFF"
+        android:strokeAlpha="0.94"
+        android:strokeWidth="0.271"
+        android:strokeLineCap="round" />
+
+    <!-- Clean bright outer star rim (round join prevents any miter overshoot) -->
+    <path
+        android:pathData="M32.106,32.106 C49.477,49.477 58.523,49.477 75.894,32.106 C58.523,49.477 58.523,58.523 75.894,75.894 C58.523,58.523 49.477,58.523 32.106,75.894 C49.477,58.523 49.477,49.477 32.106,32.106 Z"
+        android:strokeColor="#FFFFFF"
+        android:strokeAlpha="0.86"
+        android:strokeWidth="0.197"
+        android:strokeLineJoin="round" />
+
+    <!-- Pure-white central crystalline diamond core -->
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M54.0,52.462 L55.538,54.0 L54.0,55.538 L52.462,54.0 Z" />
+</vector>

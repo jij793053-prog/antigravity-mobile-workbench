@@ -1,15 +1,11 @@
 {
-  "apk_name": "Antigravity-Mobile-Universal-v2.11.apk",
-  "version_code": 42,
-  "version_name": "1.9.13",
-  "size_bytes": 961904,
-  "sha256": "d25f6ecf78d0f582404ef95f1cf6e4e11ba4f5b1635945fefcfade280afeeb1e",
-  "built_at": "2026-12-07T17:02:12Z",
+  "apk_name": "Antigravity-Mobile-Universal-v2.19.apk",
+  "version_code": 50,
+  "version_name": "1.9.21",
+  "size_bytes": 1228647,
+  "sha256": "6bc5e52aca534ec213f2af493e43a426fa82c90518cbbced73da1c1c19f5a609",
+  "built_at": "2026-12-13T08:55:11Z",
   "changelog": [
-    "Antigravity Mobile v1.9.13 (build 42)",
-    "新增流光半透（11.5s GPU 加速流光与动效开关）与瑞士报刊 10 套纯中性底字配色、自选字体",
-    "新增 Android 0-165Hz LTPO 刷新率适配与 6 项后台/缓存/列表卡顿根治",
-    "全面升级官方四色 Gemini 图标、可折叠外包/上下文托盘、PC 桌面与 IDE 侧栏同步体验",
-    "算力外包随服务自启与离线一键启动，修复长耗时蜂群任务 30 分钟硬超时中断问题"
+    "新增「时光机备份与一键整目录回滚」：F盘去重快照、执行命令前自动保护、还原前自动再存档、手机端一键打快照/一键还原；兼容完全 Agent 档与游戏/Mod 额外挂载目录。"
   ]
 }

@@ -1,33 +1,91 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="128" height="128" viewBox="0 0 128 128" fill="none">
   <title>Antigravity Mobile Sync</title>
   <defs>
-    <linearGradient id="bg-grad" x1="16" y1="14" x2="112" y2="114" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#3B82F6"/>
-      <stop offset="55%" stop-color="#4F46E5"/>
-      <stop offset="100%" stop-color="#3730A3"/>
+    <linearGradient id="bg-obsidian" x1="16.75" y1="14.219" x2="111.25" y2="113.781" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#171B25"/>
+      <stop offset="46%" stop-color="#0E1118"/>
+      <stop offset="100%" stop-color="#040508"/>
     </linearGradient>
-    <linearGradient id="accent-grad" x1="64" y1="30" x2="102" y2="96" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#67E8F9"/>
-      <stop offset="100%" stop-color="#A5B4FC"/>
+    <radialGradient id="bg-ambient" cx="64.0" cy="64.0" r="38.391" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#283042" stop-opacity="0.36"/>
+      <stop offset="54%" stop-color="#181D29" stop-opacity="0.14"/>
+      <stop offset="100%" stop-color="#080A0F" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="bevel-outer" x1="13.797" y1="12.109" x2="114.203" y2="115.891" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#3A3F4B"/>
+      <stop offset="28%" stop-color="#262A35"/>
+      <stop offset="68%" stop-color="#14171F"/>
+      <stop offset="100%" stop-color="#0A0C11"/>
+    </linearGradient>
+    <linearGradient id="bevel-inner" x1="16.328" y1="14.641" x2="111.672" y2="113.359" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#292E3A" stop-opacity="0.88"/>
+      <stop offset="48%" stop-color="#1A1E27" stop-opacity="0.68"/>
+      <stop offset="100%" stop-color="#161820" stop-opacity="0.72"/>
+    </linearGradient>
+    <linearGradient id="orbit-grad" x1="31.938" y1="96.062" x2="96.062" y2="31.938" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#484F5D" stop-opacity="0.36"/>
+      <stop offset="24%" stop-color="#5E6676" stop-opacity="0.52"/>
+      <stop offset="50%" stop-color="#3A404E" stop-opacity="0.26"/>
+      <stop offset="76%" stop-color="#606878" stop-opacity="0.54"/>
+      <stop offset="100%" stop-color="#454C5A" stop-opacity="0.34"/>
+    </linearGradient>
+    <linearGradient id="f-n-ne" x1="64.0" y1="64.0" x2="96.906" y2="31.094" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#F7FAFE"/>
+      <stop offset="100%" stop-color="#FFFFFF"/>
+    </linearGradient>
+    <linearGradient id="f-e-ne" x1="64.0" y1="64.0" x2="96.906" y2="31.094" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#C5CFE0"/>
+      <stop offset="100%" stop-color="#CFD8E6"/>
+    </linearGradient>
+    <linearGradient id="f-e-se" x1="64.0" y1="64.0" x2="96.906" y2="96.906" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#F4F7FC"/>
+      <stop offset="100%" stop-color="#EFF3F9"/>
+    </linearGradient>
+    <linearGradient id="f-s-se" x1="64.0" y1="64.0" x2="96.906" y2="96.906" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#DFE6F1"/>
+      <stop offset="100%" stop-color="#D7E0EC"/>
+    </linearGradient>
+    <linearGradient id="f-s-sw" x1="64.0" y1="64.0" x2="31.094" y2="96.906" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#C6D0DF"/>
+      <stop offset="100%" stop-color="#CED7E6"/>
+    </linearGradient>
+    <linearGradient id="f-w-sw" x1="64.0" y1="64.0" x2="31.094" y2="96.906" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#F8FAFE"/>
+      <stop offset="100%" stop-color="#FFFFFF"/>
+    </linearGradient>
+    <linearGradient id="f-w-nw" x1="64.0" y1="64.0" x2="31.094" y2="31.094" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#D7E0EC"/>
+      <stop offset="100%" stop-color="#DCE4F0"/>
+    </linearGradient>
+    <linearGradient id="f-n-nw" x1="64.0" y1="64.0" x2="31.094" y2="31.094" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#F1F5FC"/>
+      <stop offset="100%" stop-color="#F8FAFE"/>
     </linearGradient>
   </defs>
-  <!-- Outer badge with ~10% empty margin baked in (13px padding on 128x128 canvas) -->
-  <rect x="13" y="13" width="102" height="102" rx="24" fill="url(#bg-grad)"/>
-  <rect x="14.5" y="14.5" width="99" height="99" rx="22.5" stroke="#FFFFFF" stroke-opacity="0.24" stroke-width="3"/>
 
-  <!-- Desktop display (top-left) -->
-  <rect x="27" y="32" width="52" height="36" rx="6" fill="#FFFFFF" fill-opacity="0.16" stroke="#FFFFFF" stroke-width="4.5"/>
-  <path d="M43 76H61" stroke="#FFFFFF" stroke-width="4.5" stroke-linecap="round"/>
-  <path d="M52 68V76" stroke="#FFFFFF" stroke-width="4.5" stroke-linecap="round"/>
+  <!-- Obsidian squircle container with ~7.8% optical margin (10px padding on 128x128 canvas) -->
+  <rect x="10" y="10" width="108" height="108" rx="26.578" fill="url(#bg-obsidian)"/>
+  <rect x="10" y="10" width="108" height="108" rx="26.578" fill="url(#bg-ambient)"/>
+  <rect x="10.338" y="10.338" width="107.325" height="107.325" rx="26.241" stroke="url(#bevel-outer)" stroke-width="0.675"/>
+  <rect x="13.586" y="13.586" width="100.828" height="100.828" rx="23.203" stroke="url(#bevel-inner)" stroke-width="0.422"/>
 
-  <!-- Two-way sync arcs -->
-  <path d="M36 86C42 93 52 96 62 93" stroke="url(#accent-grad)" stroke-width="4.2" stroke-linecap="round"/>
-  <path d="M57.5 87.5L63.5 93L57 98.5" stroke="url(#accent-grad)" stroke-width="4.2" stroke-linecap="round" stroke-linejoin="round"/>
-  <path d="M90 42C84 35 74 32 64 35" stroke="url(#accent-grad)" stroke-width="4.2" stroke-linecap="round"/>
-  <path d="M68.5 40.5L62.5 35L69 29.5" stroke="url(#accent-grad)" stroke-width="4.2" stroke-linecap="round" stroke-linejoin="round"/>
+  <!-- Slender tilted -45deg elliptical orbital ring -->
+  <ellipse cx="64.0" cy="64.0" rx="42.188" ry="11.812" transform="rotate(-45 64.0 64.0)" stroke="url(#orbit-grad)" stroke-width="0.633"/>
 
-  <!-- Smartphone (bottom-right) -->
-  <rect x="70" y="51" width="31" height="49" rx="7" fill="#1E1B4B" stroke="#FFFFFF" stroke-width="4.5"/>
-  <rect x="76" y="58" width="19" height="28" rx="2.5" fill="#67E8F9" fill-opacity="0.28"/>
-  <circle cx="85.5" cy="92.5" r="2.2" fill="#FFFFFF"/>
+  <!-- Diagonal 45deg 8-facet crystalline concave star -->
+  <path d="M 26.453 26.453 C 56.244 56.244 71.756 56.244 101.547 26.453 C 71.756 56.244 71.756 71.756 101.547 101.547 C 71.756 71.756 56.244 71.756 26.453 101.547 C 56.244 71.756 56.244 56.244 26.453 26.453 Z" fill="#E6ECF5"/>
+  <path d="M 64.0 64.0 L 64.0 48.796 C 75.325 48.796 86.653 41.347 101.547 26.453 Z" fill="url(#f-n-ne)"/>
+  <path d="M 64.0 64.0 L 79.204 64.0 C 79.204 52.675 86.653 41.347 101.547 26.453 Z" fill="url(#f-e-ne)"/>
+  <path d="M 64.0 64.0 L 79.204 64.0 C 79.204 75.325 86.653 86.653 101.547 101.547 Z" fill="url(#f-e-se)"/>
+  <path d="M 64.0 64.0 L 64.0 79.204 C 75.325 79.204 86.653 86.653 101.547 101.547 Z" fill="url(#f-s-se)"/>
+  <path d="M 64.0 64.0 L 64.0 79.204 C 52.675 79.204 41.347 86.653 26.453 101.547 Z" fill="url(#f-s-sw)"/>
+  <path d="M 64.0 64.0 L 48.796 64.0 C 48.796 75.325 41.347 86.653 26.453 101.547 Z" fill="url(#f-w-sw)"/>
+  <path d="M 64.0 64.0 L 48.796 64.0 C 48.796 52.675 41.347 41.347 26.453 26.453 Z" fill="url(#f-w-nw)"/>
+  <path d="M 64.0 64.0 L 64.0 48.796 C 52.675 48.796 41.347 41.347 26.453 26.453 Z" fill="url(#f-n-nw)"/>
+
+  <!-- Cardinal creases, luminous diagonal ridges, clean outer rim, and white diamond core -->
+  <path d="M 64.0 48.812 L 64.0 79.188 M 48.812 64.0 L 79.188 64.0" stroke="#B4C0D4" stroke-width="0.221" stroke-opacity="0.48"/>
+  <path d="M 26.453 26.453 L 101.547 101.547 M 101.547 26.453 L 26.453 101.547" stroke="#FFFFFF" stroke-width="0.422" stroke-linecap="round" stroke-opacity="0.94"/>
+  <path d="M 26.453 26.453 C 56.244 56.244 71.756 56.244 101.547 26.453 C 71.756 56.244 71.756 71.756 101.547 101.547 C 71.756 71.756 56.244 71.756 26.453 101.547 C 56.244 71.756 56.244 56.244 26.453 26.453 Z" stroke="#FFFFFF" stroke-width="0.316" stroke-opacity="0.86" stroke-linejoin="round"/>
+  <path d="M 64.0 61.363 L 66.637 64.0 L 64.0 66.637 L 61.363 64.0 Z" fill="#FFFFFF"/>
 </svg>

@@ -81,6 +81,15 @@
     hosts: [],          // [{ id, name, url, token }]
     activeHostId: "",
     selectedModel: DEFAULT_MODEL,
+    newChatModel: DEFAULT_MODEL,
+    lastAgyModel: DEFAULT_MODEL,
+    geminiWebMeta: null,
+    geminiWebUseMcp: null,
+    geminiWebUseMcpUserSet: false,
+    modelSheetPage: 0,
+    geminiWebDraftMode: "task",
+    geminiWebDraftSlug: "4-neon",
+    geminiWebDraftThinking: "medium",
     downloadSubdir: "Antigravity",
     downloadAskFolder: false,
     convCacheTtlDays: 7, // 3 | 7 | 30 | 0 (never)
@@ -132,15 +141,24 @@
     orchestratorConfig: null,
     orchestratorPlanner: "",
     orchestratorExecutor: "",
+    newChatOrchPlanner: "",
+    newChatOrchExecutor: "",
 
     drafts: {}, // { [cid || "__new__"]: { text: string, attachments: Array } }
     swarmMode: false,
     offloadMode: "auto", // "auto" | "on" | "off"
+    liveThinkTranslatePref: null, // null = auto (ON for zh UI, OFF for en UI); boolean = explicit user choice
+    liveThinkTranslateUserSet: false,
+    autoTranslateFinishedCid: "",
+    autoTranslateFinishedAt: 0,
     attachments: [],
     streaming: false,
     streamBuffer: "",
     streamTools: [],
     streamThinking: "",
+    streamStageText: "",
+    streamStageCode: "",
+    streamProvider: "",
     streamStartedAt: 0,
     lastStreamEventAt: 0,
     streamTraceUi: {
@@ -181,6 +199,10 @@
     programmaticScrollAt: 0,
     programmaticScrollTop: 0,
     isPinnedToBottom: true,
+    lastObservedScrollTop: 0,
+    lastObservedMaxScroll: 0,
+    chatUserDraggingUp: false,
+    lastUserScrollUpAt: 0,
     lastChatClientHeight: 0,
     lastInsetTop: -1,
     lastInsetBottom: -1,
@@ -234,6 +256,8 @@
     usageCalSelectedDate: "",
     convErrors: {},
     pendingRevertTarget: null,
+    revertInFlightCid: "",
+    lastSentOptimisticTurn: null,
 
     // v1.7.2: Multi-route auto-failover & WS heartbeat
     wsFailStreak: 0,
@@ -395,7 +419,7 @@
     const chatEl = $("chat-scroll");
     const prevH = chatEl ? (state.lastChatClientHeight > 0 ? state.lastChatClientHeight : chatEl.clientHeight) : 0;
     const prevDist = chatEl ? (chatEl.scrollHeight - chatEl.scrollTop - prevH) : 0;
-    const wasPinned = Boolean(chatEl && state.isPinnedToBottom && prevDist <= 100);
+    const wasPinned = Boolean(chatEl && (state.isPinnedToBottom || prevDist <= 36));
 
     if (t !== state.lastInsetTop) {
       state.lastInsetTop = t;
@@ -412,14 +436,17 @@
 
     if (chatEl && k !== prevKb) {
       if (k > prevKb) {
-        if (wasPinned) {
+        if (wasPinned && !state.chatUserDraggingUp) {
           scrollToBottomInstant();
         } else {
-          state.isPinnedToBottom = false;
+          setChatPinnedToBottom(false, chatEl);
           disarmBottomAnchor();
         }
+      } else if (wasPinned && !state.chatUserDraggingUp) {
+        scrollToBottomInstant();
       }
       state.lastChatClientHeight = chatEl.clientHeight;
+      recordObservedChatScroll(chatEl);
       if (typeof syncScrollUiFast === "function") {
         syncScrollUiFast(chatEl);
       }
@@ -697,6 +724,9 @@
     const valid = I18N.normalizePref(pref);
     state.langPref = valid;
     const resolved = I18N.setLang(valid, { persistFast: true, applyDom: true });
+    if (typeof syncAutoLiveThinkTranslateForLang === "function") {
+      syncAutoLiveThinkTranslateForLang();
+    }
 
     document.querySelectorAll(".lang-opt").forEach((btn) => {
       btn.classList.toggle("active", btn.dataset.langChoice === valid);
@@ -758,6 +788,7 @@
         loadRecentPhotosInSheet(false);
         updateAttachSelectionUi();
       }
+      updateModelPill();
       if (!$("model-sheet")?.classList.contains("hidden")) {
         openModelSheet();
       }
@@ -956,9 +987,28 @@
 
       if (parsed.theme) state.themePref = parsed.theme;
       if (parsed.lang) state.langPref = I18N.normalizePref(parsed.lang);
-      if (parsed.selectedModel) state.selectedModel = String(parsed.selectedModel);
-      if (typeof parsed.orchestratorPlanner === "string") state.orchestratorPlanner = parsed.orchestratorPlanner.trim();
-      if (typeof parsed.orchestratorExecutor === "string") state.orchestratorExecutor = parsed.orchestratorExecutor.trim();
+      if (parsed.selectedModel) {
+        state.selectedModel = String(parsed.selectedModel);
+        state.newChatModel = state.selectedModel;
+        if (!String(state.selectedModel).trim().toLowerCase().startsWith("gemini-web:")) {
+          state.lastAgyModel = state.selectedModel;
+        }
+      }
+      if (parsed.lastAgyModel && !String(parsed.lastAgyModel).trim().toLowerCase().startsWith("gemini-web:")) {
+        state.lastAgyModel = String(parsed.lastAgyModel);
+      }
+      if (parsed.geminiWebUseMcpUserSet === true && typeof parsed.geminiWebUseMcp === "boolean") {
+        state.geminiWebUseMcp = parsed.geminiWebUseMcp;
+        state.geminiWebUseMcpUserSet = true;
+      }
+      if (typeof parsed.orchestratorPlanner === "string") {
+        state.orchestratorPlanner = parsed.orchestratorPlanner.trim();
+        state.newChatOrchPlanner = state.orchestratorPlanner;
+      }
+      if (typeof parsed.orchestratorExecutor === "string") {
+        state.orchestratorExecutor = parsed.orchestratorExecutor.trim();
+        state.newChatOrchExecutor = state.orchestratorExecutor;
+      }
       if (parsed.downloadSubdir !== undefined) state.downloadSubdir = String(parsed.downloadSubdir);
       if (parsed.downloadAskFolder !== undefined) state.downloadAskFolder = Boolean(parsed.downloadAskFolder);
       if (parsed.convCacheTtlDays !== undefined) {
@@ -966,6 +1016,16 @@
         if ([0, 3, 7, 30].includes(ttl)) state.convCacheTtlDays = ttl;
       }
       if (parsed.showExternalCli !== undefined) state.showExternalCli = Boolean(parsed.showExternalCli);
+      if (parsed.liveThinkTranslateUserSet === true && (parsed.liveThinkTranslatePref === true || parsed.liveThinkTranslatePref === false)) {
+        state.liveThinkTranslatePref = parsed.liveThinkTranslatePref;
+        state.liveThinkTranslateUserSet = true;
+      } else if (parsed.liveThinkTranslatePref === true) {
+        state.liveThinkTranslatePref = true;
+        state.liveThinkTranslateUserSet = true;
+      } else {
+        state.liveThinkTranslatePref = null;
+        state.liveThinkTranslateUserSet = false;
+      }
       if (typeof parsed.filter === "string" && ["all", "mobile", "desktop", "external"].includes(parsed.filter)) {
         state.filter = parsed.filter;
       }
@@ -995,13 +1055,18 @@
       lang: state.langPref,
       hosts: state.hosts,
       activeHostId: state.activeHostId,
-      selectedModel: state.selectedModel,
-      orchestratorPlanner: state.orchestratorPlanner,
-      orchestratorExecutor: state.orchestratorExecutor,
+      selectedModel: state.newChatModel || state.selectedModel,
+      lastAgyModel: state.lastAgyModel || DEFAULT_MODEL,
+      geminiWebUseMcp: state.geminiWebUseMcpUserSet ? Boolean(state.geminiWebUseMcp) : null,
+      geminiWebUseMcpUserSet: Boolean(state.geminiWebUseMcpUserSet),
+      orchestratorPlanner: state.newChatOrchPlanner,
+      orchestratorExecutor: state.newChatOrchExecutor,
       downloadSubdir: state.downloadSubdir,
       downloadAskFolder: state.downloadAskFolder,
       convCacheTtlDays: state.convCacheTtlDays,
       showExternalCli: state.showExternalCli,
+      liveThinkTranslatePref: state.liveThinkTranslateUserSet ? Boolean(state.liveThinkTranslatePref) : null,
+      liveThinkTranslateUserSet: Boolean(state.liveThinkTranslateUserSet),
       filter: state.filter,
     };
     const jsonStr = JSON.stringify(payload);
@@ -1245,6 +1310,7 @@
 
       if (data.default_model) {
         state.selectedModel = String(data.default_model);
+        state.newChatModel = state.selectedModel;
         updateModelPill();
       }
       const altList = Array.isArray(data.lan_urls) ? data.lan_urls.map((x) => x && x.url).filter(Boolean) : [];
@@ -1401,6 +1467,7 @@
       const name = String(rawName || "").trim() || data.hostname || hostDisplayFallback(url);
       if (data.default_model) {
         state.selectedModel = String(data.default_model);
+        state.newChatModel = state.selectedModel;
         updateModelPill();
       }
       const altList = Array.isArray(data.lan_urls) ? data.lan_urls.map((x) => x && x.url).filter(Boolean) : [];
@@ -1572,6 +1639,7 @@
         err.status = resp.status;
         err.data = data;
         err.code = data && data.code ? String(data.code) : "";
+        err.errorCategory = data && data.error_category ? String(data.error_category) : "";
         throw err;
       }
       if (etagKey && storeEtag && !(extSignal && extSignal.aborted)) {
@@ -2015,6 +2083,9 @@
   const CONV_LIST_CACHE_PREFIX = "agy_conv_list_cache_v1:";
   const MODELS_CACHE_PREFIX = "agy_models_cache_v1:";
   const USAGE_CACHE_PREFIX = "agy_usage_cache_v1:";
+  const CONV_MODEL_HINTS_PREFIX = "agy_conv_model_hints_v1:";
+  const CONV_MODEL_HINTS_MAX = 300;
+  const _convModelHintsMem = new Map(); // hostId -> { [cid]: { model, orchestratorPlanner, orchestratorExecutor, updatedAt } }
   const CONV_CACHE_MAX_ITEMS = 60;
   const CONV_CACHE_MAX_BYTES = 24 * 1024 * 1024;
   const _convCacheMem = new Map(); // key ("hostId:cid") -> { key, hostId, cid, conv, cachedAt, accessedAt, sizeBytes }
@@ -2030,10 +2101,11 @@
     if (!Array.isArray(items)) return [];
     return items.slice(0, 300).map((c) => {
       if (!c || typeof c !== "object") return null;
-      return {
+      const out = {
         id: String(c.id || ""),
         shortId: String(c.shortId || ""),
         title: String(c.title || ""),
+        model: String(c.model || ""),
         preview: String(c.preview || "").slice(0, 200),
         source: String(c.source || ""),
         subSource: String(c.subSource || ""),
@@ -2045,7 +2117,16 @@
         updatedAt: c.updatedAt || c.time || "",
         time: c.time || c.updatedAt || "",
         mtime: Number(c.mtime || 0) || 0,
+        _fromLocalCache: true,
       };
+      const orchPlanner = String(c.orchestratorPlanner ?? c.orchestrator_planner ?? "").trim();
+      const orchExecutor = String(c.orchestratorExecutor ?? c.orchestrator_executor ?? "").trim();
+      if (orchPlanner || orchExecutor || c._orchAuthoritative === true) {
+        out.orchestratorPlanner = orchPlanner;
+        out.orchestratorExecutor = orchExecutor;
+        if (c._orchAuthoritative === true) out._orchAuthoritative = true;
+      }
+      return out;
     }).filter((c) => c && c.id);
   }
 
@@ -2157,7 +2238,7 @@
         return null;
       }
       if (Array.isArray(bag.lists[bucketKey]) && bag.lists[bucketKey].length) {
-        return bag.lists[bucketKey].map((c) => ({ ...c, status: "idle", waitingInteraction: false }));
+        return bag.lists[bucketKey].map((c) => ({ ...c, status: "idle", waitingInteraction: false, _fromLocalCache: true }));
       }
       // Instant client-side fallback from cached "all" list so filter switches never flash empty
       const allCand =
@@ -2177,7 +2258,7 @@
         if (reqFilter === "external") return src === "external" || sub === "external" || sub === "qqbot";
         return true;
       });
-      return filtered.length ? filtered.map((c) => ({ ...c, status: "idle", waitingInteraction: false })) : null;
+      return filtered.length ? filtered.map((c) => ({ ...c, status: "idle", waitingInteraction: false, _fromLocalCache: true })) : null;
     } catch (_) {
       return null;
     }
@@ -2265,6 +2346,7 @@
       groups: data.groups,
       orchestrator_config: data.orchestrator_config || null,
       default_model: data.default_model || "",
+      gemini_web: data.gemini_web || null,
     });
   }
 
@@ -2332,6 +2414,272 @@
     return _convCacheDbPromise;
   }
 
+  function loadConvModelHintsMap(hostId) {
+    const hId = String(hostId || state.activeHostId || "default");
+    if (_convModelHintsMem.has(hId)) return _convModelHintsMem.get(hId);
+    let bag = {};
+    try {
+      const raw = localStorage.getItem(`${CONV_MODEL_HINTS_PREFIX}${hId}`);
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+          bag = parsed;
+        }
+      }
+    } catch (_) {}
+    _convModelHintsMem.set(hId, bag);
+    return bag;
+  }
+
+  function persistConvModelHintsMap(hostId, bag) {
+    const hId = String(hostId || state.activeHostId || "default");
+    const keys = Object.keys(bag || {});
+    if (keys.length > CONV_MODEL_HINTS_MAX) {
+      keys.sort((a, b) => Number(bag[a]?.updatedAt || 0) - Number(bag[b]?.updatedAt || 0));
+      for (const dk of keys.slice(0, keys.length - CONV_MODEL_HINTS_MAX)) {
+        delete bag[dk];
+      }
+    }
+    _scheduleDebouncedLsWrite(`${CONV_MODEL_HINTS_PREFIX}${hId}`, bag);
+  }
+
+  function getLocalConvModelHint(hostId, cid) {
+    const c = String(cid || "").trim();
+    if (!c) return null;
+    const bag = loadConvModelHintsMap(hostId);
+    const ent = bag && bag[c];
+    if (!ent || typeof ent !== "object" || !ent.model) return null;
+    return {
+      model: String(ent.model || "").trim(),
+      orchestratorPlanner: String(ent.orchestratorPlanner || "").trim(),
+      orchestratorExecutor: String(ent.orchestratorExecutor || "").trim(),
+      updatedAt: Number(ent.updatedAt || 0) || 0,
+    };
+  }
+
+  function setLocalConvModelHint(hostId, cid, model, planner = "", executor = "") {
+    const c = String(cid || "").trim();
+    const m = String(model || "").trim();
+    if (!c || !m || c === "__new__") return;
+    const bag = loadConvModelHintsMap(hostId);
+    const isOrch = isOrchestratorModelId(m);
+    const nextP = isOrch ? String(planner || "").trim() : "";
+    const nextE = isOrch ? String(executor || "").trim() : "";
+    const prev = bag[c];
+    if (
+      prev &&
+      prev.model === m &&
+      String(prev.orchestratorPlanner || "") === nextP &&
+      String(prev.orchestratorExecutor || "") === nextE
+    ) {
+      return;
+    }
+    bag[c] = {
+      model: m,
+      orchestratorPlanner: nextP,
+      orchestratorExecutor: nextE,
+      updatedAt: Date.now(),
+    };
+    persistConvModelHintsMap(hostId, bag);
+  }
+
+  function migrateLocalConvModelHint(hostId, oldCid, newCid) {
+    const o = String(oldCid || "").trim();
+    const n = String(newCid || "").trim();
+    if (!o || !n || o === n) return;
+    const bag = loadConvModelHintsMap(hostId);
+    if (bag[o] && !bag[n]) {
+      bag[n] = { ...bag[o], updatedAt: Date.now() };
+      delete bag[o];
+      persistConvModelHintsMap(hostId, bag);
+    }
+  }
+
+  function _extractOrchRoleFamilyJs(mid) {
+    const low = String(mid || "").trim().toLowerCase();
+    if (!low) return "";
+    const fams = [
+      "gemini-4-neon",
+      "gemini-4-carbon",
+      "gemini-4-argon",
+      "gemini-4-hydrogen",
+      "claude-opus-5-5",
+      "claude-sonnet-5-5",
+    ];
+    for (const f of fams) {
+      if (low === f || low.startsWith(`${f}-`)) return f;
+    }
+    return low;
+  }
+
+  function isModelMatchingOrchHint(modelId, hint) {
+    if (!modelId || !hint || !isOrchestratorModelId(hint.model)) return false;
+    const low = String(modelId).trim().toLowerCase();
+    if (!low) return false;
+    if (isOrchestratorModelId(low)) return true;
+    const effP = hint.orchestratorPlanner || getDefaultOrchPlanner(hint.model);
+    const effE = hint.orchestratorExecutor || getDefaultOrchExecutor();
+    const tf = _extractOrchRoleFamilyJs(low);
+    return Boolean(tf && (tf === _extractOrchRoleFamilyJs(effP) || tf === _extractOrchRoleFamilyJs(effE)));
+  }
+
+  function resolveConversationModelSelection(conv, opts = {}) {
+    if (!conv || typeof conv !== "object") return null;
+    const hostId = String(opts.hostId || state.activeHostId || "default");
+    const cid = String(opts.cid || conv.id || state.currentCid || "").trim();
+    const isFromCache = Boolean(opts.fromCache || conv._fromLocalCache);
+    const ar = !isFromCache && conv.activeRun && conv.activeRun.running ? conv.activeRun : null;
+    const fromActiveRun = Boolean(ar && ar.model);
+
+    let effModel = "";
+    let effPlanner = "";
+    let effExecutor = "";
+    let hasAuthoritativeOrch = Boolean(!isFromCache && opts.authoritative);
+
+    if (fromActiveRun) {
+      effModel = String(ar.model || "").trim();
+      const hasArOrchFields =
+        Object.prototype.hasOwnProperty.call(ar, "orchestratorPlanner") ||
+        Object.prototype.hasOwnProperty.call(ar, "orchestratorExecutor") ||
+        Object.prototype.hasOwnProperty.call(ar, "orchestrator_planner") ||
+        Object.prototype.hasOwnProperty.call(ar, "orchestrator_executor");
+      effPlanner = String(ar.orchestratorPlanner ?? ar.orchestrator_planner ?? "").trim();
+      effExecutor = String(ar.orchestratorExecutor ?? ar.orchestrator_executor ?? "").trim();
+      if (hasArOrchFields || isOrchestratorModelId(effModel)) {
+        hasAuthoritativeOrch = true;
+      } else if (cid) {
+        const hint = getLocalConvModelHint(hostId, cid);
+        if (hint && isOrchestratorModelId(hint.model) && isModelMatchingOrchHint(effModel, hint)) {
+          effModel = hint.model;
+          effPlanner = hint.orchestratorPlanner;
+          effExecutor = hint.orchestratorExecutor;
+          hasAuthoritativeOrch = false;
+        } else {
+          hasAuthoritativeOrch = true;
+        }
+      } else {
+        hasAuthoritativeOrch = true;
+      }
+    } else if (conv.model) {
+      effModel = String(conv.model || "").trim();
+      const hasServerOrchFields =
+        Object.prototype.hasOwnProperty.call(conv, "orchestratorPlanner") ||
+        Object.prototype.hasOwnProperty.call(conv, "orchestratorExecutor") ||
+        Object.prototype.hasOwnProperty.call(conv, "orchestrator_planner") ||
+        Object.prototype.hasOwnProperty.call(conv, "orchestrator_executor");
+      if (!isFromCache && opts.fromServer === true && hasServerOrchFields && conv._orchAuthoritative !== false) {
+        hasAuthoritativeOrch = true;
+      }
+      effPlanner = String(conv.orchestratorPlanner ?? conv.orchestrator_planner ?? "").trim();
+      effExecutor = String(conv.orchestratorExecutor ?? conv.orchestrator_executor ?? "").trim();
+
+      // Graceful fallback for older Link Server builds (and local cache entries) reporting bare Executor (Hydrogen) on Orchestrator chats
+      if (!hasAuthoritativeOrch && !isOrchestratorModelId(effModel) && cid) {
+        const hint = getLocalConvModelHint(hostId, cid);
+        if (hint && isOrchestratorModelId(hint.model) && isModelMatchingOrchHint(effModel, hint)) {
+          effModel = hint.model;
+          effPlanner = hint.orchestratorPlanner;
+          effExecutor = hint.orchestratorExecutor;
+        }
+      }
+    }
+
+    if (!effModel) return null;
+    const isOrch = isOrchestratorModelId(effModel);
+    if (isOrch && !effPlanner && !effExecutor && !hasAuthoritativeOrch && cid) {
+      const hint = getLocalConvModelHint(hostId, cid);
+      if (hint && hint.model === effModel) {
+        effPlanner = hint.orchestratorPlanner;
+        effExecutor = hint.orchestratorExecutor;
+      }
+    }
+    return {
+      hostId,
+      cid,
+      model: effModel,
+      planner: isOrch ? effPlanner : "",
+      executor: isOrch ? effExecutor : "",
+      isOrch,
+      hasAuthoritativeOrch,
+      isFromCache,
+    };
+  }
+
+  function applyConversationModelSelection(conv, opts = {}) {
+    const resolved = resolveConversationModelSelection(conv, opts);
+    if (!resolved || !resolved.model) return false;
+    state.selectedModel = resolved.model;
+    if (resolved.isOrch) {
+      state.orchestratorPlanner = resolved.planner;
+      state.orchestratorExecutor = resolved.executor;
+    } else {
+      state.orchestratorPlanner = state.newChatOrchPlanner || "";
+      state.orchestratorExecutor = state.newChatOrchExecutor || "";
+    }
+    if (resolved.cid && resolved.hasAuthoritativeOrch && !resolved.isFromCache) {
+      setLocalConvModelHint(
+        resolved.hostId,
+        resolved.cid,
+        resolved.model,
+        resolved.isOrch ? resolved.planner : "",
+        resolved.isOrch ? resolved.executor : ""
+      );
+    }
+    updateModelPill();
+    if (!$("model-sheet")?.classList.contains("hidden")) {
+      refreshOrchestratorCardInSheet();
+    }
+    return true;
+  }
+
+  function _buildConvObjFromStreamEvent(targetCid, ev) {
+    const obj = { id: targetCid, model: ev && ev.model ? String(ev.model) : "" };
+    if (ev && typeof ev === "object") {
+      if (Object.prototype.hasOwnProperty.call(ev, "orchestrator_planner")) {
+        obj.orchestrator_planner = ev.orchestrator_planner;
+      }
+      if (Object.prototype.hasOwnProperty.call(ev, "orchestrator_executor")) {
+        obj.orchestrator_executor = ev.orchestrator_executor;
+      }
+      if (Object.prototype.hasOwnProperty.call(ev, "orchestratorPlanner")) {
+        obj.orchestratorPlanner = ev.orchestratorPlanner;
+      }
+      if (Object.prototype.hasOwnProperty.call(ev, "orchestratorExecutor")) {
+        obj.orchestratorExecutor = ev.orchestratorExecutor;
+      }
+    }
+    return obj;
+  }
+
+  function _syncHintFromStreamEvent(hostId, targetCid, ev) {
+    if (!targetCid || !ev || !ev.model) return null;
+    const evConv = _buildConvObjFromStreamEvent(targetCid, ev);
+    const resolved = resolveConversationModelSelection(evConv, {
+      cid: targetCid,
+      hostId,
+      fromServer: true,
+    });
+    if (!resolved || !resolved.model) return null;
+    const existingHint = getLocalConvModelHint(hostId, targetCid);
+    const wouldDowngradeOrch = Boolean(
+      !resolved.hasAuthoritativeOrch &&
+      !resolved.isOrch &&
+      existingHint &&
+      isOrchestratorModelId(existingHint.model) &&
+      isModelMatchingOrchHint(ev.model, existingHint)
+    );
+    if (!wouldDowngradeOrch) {
+      setLocalConvModelHint(
+        hostId,
+        targetCid,
+        resolved.model,
+        resolved.isOrch ? resolved.planner : "",
+        resolved.isOrch ? resolved.executor : ""
+      );
+    }
+    return { evConv, resolved };
+  }
+
   function sanitizeConvForLocalCache(conv) {
     if (!conv || typeof conv !== "object") return null;
     const msgs = Array.isArray(conv.messages)
@@ -2346,27 +2694,42 @@
           return out;
         })
       : [];
-    return {
+    const clean = {
       id: String(conv.id || ""),
       title: String(conv.title || ""),
       model: String(conv.model || ""),
       source: String(conv.source || ""),
       subSource: String(conv.subSource || ""),
+      provider: String(conv.provider || ""),
       messages: msgs,
       deliverables: Array.isArray(conv.deliverables) ? conv.deliverables : [],
       unmatched_deliverables: Array.isArray(conv.unmatched_deliverables) ? conv.unmatched_deliverables : [],
       per_turn_deliverables: Boolean(conv.per_turn_deliverables),
       context_window: conv.context_window && typeof conv.context_window === "object" ? conv.context_window : null,
       swarm_summary: conv.swarm_summary && typeof conv.swarm_summary === "object" ? conv.swarm_summary : null,
+      _fromLocalCache: true,
     };
+    const orchPlanner = String(conv.orchestratorPlanner ?? conv.orchestrator_planner ?? "").trim();
+    const orchExecutor = String(conv.orchestratorExecutor ?? conv.orchestrator_executor ?? "").trim();
+    if (orchPlanner || orchExecutor || conv._orchAuthoritative === true) {
+      clean.orchestratorPlanner = orchPlanner;
+      clean.orchestratorExecutor = orchExecutor;
+      if (conv._orchAuthoritative === true) clean._orchAuthoritative = true;
+    }
+    return clean;
   }
 
   function cloneCachedConvForRender(cachedConv) {
+    let cloned = cachedConv;
     try {
-      return JSON.parse(JSON.stringify(cachedConv));
+      cloned = JSON.parse(JSON.stringify(cachedConv));
     } catch (_) {
-      return cachedConv;
+      cloned = cachedConv && typeof cachedConv === "object" ? { ...cachedConv } : cachedConv;
     }
+    if (cloned && typeof cloned === "object") {
+      cloned._fromLocalCache = true;
+    }
+    return cloned;
   }
 
   function isConvCacheEntryExpired(rec, now = Date.now()) {
@@ -2491,7 +2854,7 @@
     const lastTail = last && typeof last.text === "string" ? last.text.slice(-32) : "";
     const delivLen = Array.isArray(conv.deliverables) ? conv.deliverables.length : 0;
     const ctxUsed = conv.context_window ? Number(conv.context_window.used_tokens || 0) : 0;
-    return `${conv.title || ""}|${conv.model || ""}|${n}|${totalTextChars}|${totalThinkChars}|${totalTools}|${delivLen}|${ctxUsed}|${lastTail}`;
+    return `${conv.title || ""}|${conv.model || ""}|${conv.orchestratorPlanner || ""}|${conv.orchestratorExecutor || ""}|${conv._orchAuthoritative ? "1" : "0"}|${n}|${totalTextChars}|${totalThinkChars}|${totalTools}|${delivLen}|${ctxUsed}|${lastTail}`;
   }
 
   function estimateConvCacheBytesFast(conv) {
@@ -2680,7 +3043,7 @@
       if (listEntry.idleId && typeof window.cancelIdleCallback === "function") window.cancelIdleCallback(listEntry.idleId);
       _convListBagMem.delete(listKey);
     }
-    [`${MODELS_CACHE_PREFIX}${hId}`, `${USAGE_CACHE_PREFIX}${hId}`].forEach((dk) => {
+    [`${MODELS_CACHE_PREFIX}${hId}`, `${USAGE_CACHE_PREFIX}${hId}`, `${CONV_MODEL_HINTS_PREFIX}${hId}`].forEach((dk) => {
       const slot = _debouncedLsCache.get(dk);
       if (slot) {
         if (slot.timer) clearTimeout(slot.timer);
@@ -2688,10 +3051,12 @@
         _debouncedLsCache.delete(dk);
       }
     });
+    _convModelHintsMem.delete(hId);
     try {
       localStorage.removeItem(listKey);
       localStorage.removeItem(`${MODELS_CACHE_PREFIX}${hId}`);
       localStorage.removeItem(`${USAGE_CACHE_PREFIX}${hId}`);
+      localStorage.removeItem(`${CONV_MODEL_HINTS_PREFIX}${hId}`);
     } catch (_) {}
   }
 
@@ -2707,7 +3072,7 @@
     try {
       for (let i = 0; i < localStorage.length; i++) {
         const k = localStorage.key(i) || "";
-        if (k.startsWith(CONV_LIST_CACHE_PREFIX) || k.startsWith(MODELS_CACHE_PREFIX) || k.startsWith(USAGE_CACHE_PREFIX)) {
+        if (k.startsWith(CONV_LIST_CACHE_PREFIX) || k.startsWith(MODELS_CACHE_PREFIX) || k.startsWith(USAGE_CACHE_PREFIX) || k.startsWith(CONV_MODEL_HINTS_PREFIX)) {
           const val = localStorage.getItem(k);
           if (val) bytes += val.length * 2;
         }
@@ -2730,11 +3095,12 @@
       if (slot.idleId && typeof window.cancelIdleCallback === "function") window.cancelIdleCallback(slot.idleId);
     });
     _debouncedLsCache.clear();
+    _convModelHintsMem.clear();
     try {
       const rmKeys = [];
       for (let i = 0; i < localStorage.length; i++) {
         const k = localStorage.key(i) || "";
-        if (k.startsWith(CONV_LIST_CACHE_PREFIX) || k.startsWith(MODELS_CACHE_PREFIX) || k.startsWith(USAGE_CACHE_PREFIX)) {
+        if (k.startsWith(CONV_LIST_CACHE_PREFIX) || k.startsWith(MODELS_CACHE_PREFIX) || k.startsWith(USAGE_CACHE_PREFIX) || k.startsWith(CONV_MODEL_HINTS_PREFIX)) {
           rmKeys.push(k);
         }
       }
@@ -2792,6 +3158,11 @@
     state.convCacheUserScrolled = false;
     state.currentCid = "";
     state.currentConv = null;
+    state.revertInFlightCid = "";
+    state.lastSentOptimisticTurn = null;
+    if (state.newChatModel) state.selectedModel = state.newChatModel;
+    state.orchestratorPlanner = state.newChatOrchPlanner || "";
+    state.orchestratorExecutor = state.newChatOrchExecutor || "";
     state.currentQueue = [];
     state.editingQueueItemId = "";
     state.editingQueueDraft = "";
@@ -2817,11 +3188,17 @@
     const cachedModels = loadCachedModels(host.id);
     if (cachedModels && Array.isArray(cachedModels.groups) && cachedModels.groups.length) {
       state.models = cachedModels.groups;
+      if (cachedModels.gemini_web && typeof cachedModels.gemini_web === "object") {
+        state.geminiWebMeta = cachedModels.gemini_web;
+      } else {
+        state.geminiWebMeta = null;
+      }
       if (cachedModels.orchestrator_config && typeof cachedModels.orchestrator_config === "object") {
         state.orchestratorConfig = cachedModels.orchestrator_config;
       }
       if (!state.selectedModel && cachedModels.default_model) {
         state.selectedModel = cachedModels.default_model;
+        if (!state.newChatModel) state.newChatModel = state.selectedModel;
       }
     }
     const cachedUsage = loadCachedUsage(host.id);
@@ -2945,6 +3322,7 @@
               !state.convCacheSyncError
             ) {
               state.convCacheViewingCid = "";
+              state.convCacheUserScrolled = false;
             }
             updateHostDisplays();
             updateSendButton();
@@ -3057,6 +3435,7 @@
         !state.convCacheSyncError
       ) {
         state.convCacheViewingCid = "";
+        state.convCacheUserScrolled = false;
       }
       updateHostDisplays();
       updateSendButton();
@@ -3269,6 +3648,7 @@
           !state.convCacheSyncError
         ) {
           state.convCacheViewingCid = "";
+          state.convCacheUserScrolled = false;
         }
         clearInterval(state.wsPingTimer);
         state.wsPingTimer = setInterval(() => {
@@ -3379,10 +3759,14 @@
       }
       if (typeof data.orchestrator_planner === "string" || typeof data.orchestrator_executor === "string") {
         if (typeof data.orchestrator_planner === "string") {
-          state.orchestratorPlanner = data.orchestrator_planner.trim();
+          state.newChatOrchPlanner = data.orchestrator_planner.trim();
         }
         if (typeof data.orchestrator_executor === "string") {
-          state.orchestratorExecutor = data.orchestrator_executor.trim();
+          state.newChatOrchExecutor = data.orchestrator_executor.trim();
+        }
+        if (!state.currentCid || !isOrchestratorModelId(state.selectedModel)) {
+          state.orchestratorPlanner = state.newChatOrchPlanner;
+          state.orchestratorExecutor = state.newChatOrchExecutor;
         }
         persistConfig();
         updateModelPill();
@@ -3586,6 +3970,9 @@
     state.streamBuffer = "";
     state.streamTools = [];
     state.streamThinking = "";
+    state.streamStageText = "";
+    state.streamStageCode = "";
+    state.streamProvider = "";
     state.streamStartedAt = 0;
     state.lastStreamEventAt = 0;
     if (state.streamTraceUi) {
@@ -4033,8 +4420,15 @@
         if (state.renderedConvCid === "__anon__" || (prevCid && state.renderedConvCid === prevCid)) {
           state.renderedConvCid = cid;
         }
+        if (
+          state.lastSentOptimisticTurn &&
+          (!state.lastSentOptimisticTurn.cid || state.lastSentOptimisticTurn.cid === prevCid)
+        ) {
+          state.lastSentOptimisticTurn.cid = cid;
+        }
         if (prevCid && prevCid !== cid) {
           migrateDraftKey(prevCid, cid);
+          migrateLocalConvModelHint(state.activeHostId || "default", prevCid, cid);
         }
         updateSidecarHeaderActions();
       }
@@ -4086,6 +4480,8 @@
       state.lastStreamEventAt = Date.now();
 
       if (!state.streaming || switchingRun) {
+        state.autoTranslateFinishedCid = "";
+        state.autoTranslateFinishedAt = 0;
         state.streaming = true;
         clearLiveStreamBuffers();
         state.streamStartedAt = Number.isFinite(parsedTs) ? parsedTs : Date.now();
@@ -4158,6 +4554,9 @@
       adoptPendingCid();
       if (cid) invalidateConvEtag(cid);
       if (aliasedCid) invalidateConvEtag(aliasedCid);
+      if (ev.model && cid) {
+        _syncHintFromStreamEvent(state.activeHostId || "default", cid, ev);
+      }
       if (matchesCurrentCid()) {
         state.lastStreamEventAt = Date.now();
         clearConvError(NEW_DRAFT_KEY);
@@ -4173,7 +4572,15 @@
             setCurrentQueue(state.currentQueue.filter((it) => String(it.id) !== qidStr));
           }
         }
-        if (typeof ev.orchestrator_planner === "string" || typeof ev.orchestrator_executor === "string") {
+        if (ev.model) {
+          const evCid = state.currentCid || cid;
+          const evConv = _buildConvObjFromStreamEvent(evCid, ev);
+          applyConversationModelSelection(evConv, {
+            cid: evCid,
+            hostId: state.activeHostId || "default",
+            fromServer: true,
+          });
+        } else if (typeof ev.orchestrator_planner === "string" || typeof ev.orchestrator_executor === "string") {
           if (typeof ev.orchestrator_planner === "string") state.orchestratorPlanner = ev.orchestrator_planner.trim();
           if (typeof ev.orchestrator_executor === "string") state.orchestratorExecutor = ev.orchestrator_executor.trim();
           updateModelPill();
@@ -4192,10 +4599,43 @@
           ev.model,
           { isRunStart: ev.type === "run_start", runId: ev.run_id }
         );
+        if (ev.provider) {
+          state.streamProvider = String(ev.provider || "");
+          if (state.currentConv && state.streamProvider === "gemini_web") {
+            state.currentConv.provider = "gemini_web";
+          }
+        }
         renderQueueTray();
         syncOffloadLivePolling();
       }
       refreshConversationsThrottled(1500);
+    } else if (ev.type === "run_progress" || ev.type === "run_status" || ev.type === "gemini_web_progress") {
+      adoptPendingCid();
+      if (matchesCurrentCid()) {
+        state.lastStreamEventAt = Date.now();
+        if (!state.streaming || !$("streaming-row")) {
+          ensurePeerStreamAttached(null, ev.model, { runId: ev.run_id });
+        }
+        if (ev.provider) {
+          state.streamProvider = String(ev.provider || "");
+          if (state.currentConv && state.streamProvider === "gemini_web") {
+            state.currentConv.provider = "gemini_web";
+          }
+        }
+        if (ev.stage || ev.stage_label || ev.status_text) {
+          state.streamStageCode = String(ev.stage || "");
+          state.streamStageText = formatGeminiWebStage(ev.stage, ev.stage_label || ev.status_text);
+        }
+        if (typeof ev.elapsed_s === "number" && Number.isFinite(ev.elapsed_s) && ev.elapsed_s > 0 && !state.streamStartedAt) {
+          state.streamStartedAt = Date.now() - Math.round(ev.elapsed_s * 1000);
+        }
+        if (typeof ev.partial_text === "string" && ev.partial_text.length > 0) {
+          if (ev.replace === true || ev.partial_text.length >= state.streamBuffer.length || state.streamProvider === "gemini_web") {
+            state.streamBuffer = ev.partial_text;
+          }
+        }
+        scheduleStreamingRowUpdate();
+      }
     } else if (ev.type === "run_thinking") {
       adoptPendingCid();
       if (matchesCurrentCid()) {
@@ -4238,16 +4678,43 @@
         if (!state.streaming || !$("streaming-row")) {
           ensurePeerStreamAttached(null, ev.model);
         }
+        if (ev.provider) {
+          state.streamProvider = String(ev.provider || "");
+          if (state.currentConv && state.streamProvider === "gemini_web") {
+            state.currentConv.provider = "gemini_web";
+          }
+        }
+        if (ev.stage || ev.stage_label) {
+          state.streamStageCode = String(ev.stage || "");
+          state.streamStageText = formatGeminiWebStage(ev.stage, ev.stage_label);
+        }
+        if (typeof ev.elapsed_s === "number" && Number.isFinite(ev.elapsed_s) && ev.elapsed_s > 0 && !state.streamStartedAt) {
+          state.streamStartedAt = Date.now() - Math.round(ev.elapsed_s * 1000);
+        }
         if (typeof ev.thinking === "string" && ev.thinking.length > state.streamThinking.length) {
           state.streamThinking = ev.thinking;
         } else if (typeof ev.thinking_delta === "string" && ev.thinking_delta) {
           state.streamThinking += ev.thinking_delta;
         }
-        state.streamBuffer += ev.delta || "";
+        if (ev.replace === true && typeof ev.partial_text === "string") {
+          state.streamBuffer = ev.partial_text;
+        } else if (ev.replace === true && typeof ev.delta === "string") {
+          state.streamBuffer = ev.delta;
+        } else if (typeof ev.delta === "string" && ev.delta) {
+          state.streamBuffer += ev.delta;
+        } else if (typeof ev.partial_text === "string" && ev.partial_text.length > 0) {
+          state.streamBuffer = ev.partial_text;
+        }
         scheduleStreamingRowUpdate();
       }
     } else if (ev.type === "run_done") {
       adoptPendingCid();
+      if (state.currentConv && ev.provider === "gemini_web") {
+        state.currentConv.provider = "gemini_web";
+      }
+      if (ev.model && (cid || state.currentCid)) {
+        _syncHintFromStreamEvent(state.activeHostId || "default", cid || state.currentCid, ev);
+      }
       cancelScheduledStreamingRowUpdate();
       flushLiveThinkingReveal();
       haptic("success");
@@ -4273,6 +4740,28 @@
         clearConvError(NEW_DRAFT_KEY);
         clearConvError(state.currentCid);
         if (!isStaleDoneRun) {
+          if (_liveThinkTr.enabled && state.currentCid) {
+            const tPref = getPreferredThinkTranslateTarget();
+            const rawFinalTh = String(ev.thinking || state.streamThinking || "").trim();
+            if (rawFinalTh) {
+              const composedFinal = composeLiveTranslatedThinking(rawFinalTh, tPref, { onlyIfAllTranslated: true });
+              if (composedFinal && !isUntranslatedEchoForTarget(rawFinalTh, composedFinal, tPref)) {
+                setCachedThinkingTranslation(rawFinalTh, tPref, composedFinal, tPref);
+              }
+            }
+            if (Array.isArray(ev.thinking_steps)) {
+              for (let si = 0; si < ev.thinking_steps.length; si++) {
+                const stTxt = String((ev.thinking_steps[si] && ev.thinking_steps[si].text) || "").trim();
+                if (!stTxt) continue;
+                const stComp = composeLiveTranslatedThinking(stTxt, tPref, { onlyIfAllTranslated: true });
+                if (stComp && !isUntranslatedEchoForTarget(stTxt, stComp, tPref)) {
+                  setCachedThinkingTranslation(stTxt, tPref, stComp, tPref);
+                }
+              }
+            }
+            state.autoTranslateFinishedCid = state.currentCid;
+            state.autoTranslateFinishedAt = Date.now();
+          }
           const hadOffloadTool = Boolean(
             (Array.isArray(ev.tools) && ev.tools.some((x) => x && getOffloadToolKind(x.name))) ||
             (Array.isArray(state.streamTools) && state.streamTools.some((x) => x && getOffloadToolKind(x.name)))
@@ -4318,6 +4807,26 @@
         const isInterruptedFlag = Boolean(
           ev.interrupted || ev.reason === "interrupt" || ev.reason === "user" || ev.has_partial || isCutinHandoff
         );
+        const revertInFlight = Boolean(
+          state.revertInFlightCid &&
+          (state.revertInFlightCid === cid ||
+            state.revertInFlightCid === state.currentCid ||
+            (aliasedCid && state.revertInFlightCid === aliasedCid))
+        );
+        // Capture output presence BEFORE clearLiveStreamBuffers() so early manual-stop rescue knows if zero output arrived
+        const localHadOutput = Boolean(
+          (state.streamBuffer && state.streamBuffer.trim()) ||
+          (state.streamThinking && state.streamThinking.trim()) ||
+          (Array.isArray(state.streamTools) && state.streamTools.length > 0)
+        );
+        const evHasOutputFields = Boolean(
+          (typeof ev.response === "string" && ev.response.trim()) ||
+          (typeof ev.thinking === "string" && ev.thinking.trim()) ||
+          (Array.isArray(ev.tools) && ev.tools.length > 0) ||
+          (Array.isArray(ev.segments) && ev.segments.length > 0) ||
+          ev.has_partial === true
+        );
+        const hadZeroOutput = ev.had_output === false || (!localHadOutput && !evHasOutputFields && ev.had_output !== true);
         if (state.currentConv) {
           commitLiveAssistantStreamToConv(state.currentConv, {
             runId: evRunId || state.activeRunId,
@@ -4349,8 +4858,121 @@
             state.streaming = false;
             renderConversation({ preserveScroll: true });
             renderQueueTray();
-            if (state.currentCid && !String(state.currentCid).startsWith("pending-")) {
-              openConversation(state.currentCid, { silent: true, bypassEtag: true });
+            if (!revertInFlight) {
+              const refreshCid = state.currentCid || cid || "";
+              const trackedTurn = (
+                state.lastSentOptimisticTurn &&
+                (!state.lastSentOptimisticTurn.cid ||
+                  state.lastSentOptimisticTurn.cid === refreshCid ||
+                  state.lastSentOptimisticTurn.cid === cid ||
+                  (aliasedCid && state.lastSentOptimisticTurn.cid === aliasedCid))
+              ) ? state.lastSentOptimisticTurn : null;
+              let optimisticMsgFallback = null;
+              let fallbackPrevUserCount = null;
+              if (!trackedTurn && state.currentConv && Array.isArray(state.currentConv.messages)) {
+                const curMsgs = state.currentConv.messages;
+                for (let i = curMsgs.length - 1; i >= 0; i--) {
+                  const m = curMsgs[i];
+                  if (!m) continue;
+                  if (m.role === "user") {
+                    if (m._optimisticActiveRun || m._justSent) {
+                      optimisticMsgFallback = m;
+                      fallbackPrevUserCount = curMsgs
+                        .slice(0, i)
+                        .filter((x) => x && x.role === "user" && !x._optimisticActiveRun && !x._justSent).length;
+                    }
+                    break;
+                  }
+                }
+              }
+              const evPromptText = String(ev.display_text || ev.prompt || "").trim();
+              const lostPrompt = (trackedTurn && String(trackedTurn.text || "").trim())
+                ? String(trackedTurn.text)
+                : (evPromptText || (optimisticMsgFallback ? String(optimisticMsgFallback.text || "") : ""));
+              const lostAtts = (trackedTurn && Array.isArray(trackedTurn.attachments) && trackedTurn.attachments.length)
+                ? trackedTurn.attachments.slice()
+                : (ev.attachments || ev.images
+                  ? normalizeAttachmentsList(ev.attachments, ev.images)
+                  : (optimisticMsgFallback && Array.isArray(optimisticMsgFallback.attachments)
+                    ? normalizeAttachmentsList(optimisticMsgFallback.attachments)
+                    : []));
+              const hasLostContent = Boolean(String(lostPrompt || "").trim() || lostAtts.length > 0);
+              const shouldCheckRescue = Boolean((ev.persisted === false || hadZeroOutput) && hasLostContent);
+              const rescueCandidate = {
+                text: lostPrompt,
+                attachments: lostAtts,
+                sentAt: trackedTurn ? trackedTurn.sentAt : Date.now(),
+                prevUserCount: trackedTurn && typeof trackedTurn.prevUserCount === "number"
+                  ? trackedTurn.prevUserCount
+                  : fallbackPrevUserCount,
+              };
+              const clearTrackedTurnIfMatching = () => {
+                if (
+                  state.lastSentOptimisticTurn &&
+                  (!state.lastSentOptimisticTurn.cid ||
+                    state.lastSentOptimisticTurn.cid === refreshCid ||
+                    state.lastSentOptimisticTurn.cid === cid ||
+                    (aliasedCid && state.lastSentOptimisticTurn.cid === aliasedCid))
+                ) {
+                  state.lastSentOptimisticTurn = null;
+                }
+              };
+              if (refreshCid && !String(refreshCid).startsWith("pending-")) {
+                let rescueRan = false;
+                const runCancelRescue = (syncRes) => {
+                  if (rescueRan) return;
+                  if (syncRes && syncRes.queued) return;
+                  rescueRan = true;
+                  if (!shouldCheckRescue) return;
+                  if (
+                    state.revertInFlightCid &&
+                    (state.revertInFlightCid === refreshCid ||
+                      state.revertInFlightCid === cid ||
+                      state.revertInFlightCid === state.currentCid)
+                  ) {
+                    return;
+                  }
+                  const serverMsgs = (syncRes && Array.isArray(syncRes.rawMessages))
+                    ? syncRes.rawMessages
+                    : (state.currentConv &&
+                        (state.currentConv.id === refreshCid || state.currentConv.id === state.currentCid) &&
+                        Array.isArray(state.currentConv.messages)
+                      ? state.currentConv.messages
+                      : []);
+                  const fellBackToNew = Boolean((syncRes && syncRes.fallbackToNew) || (!state.currentCid && !state.currentConv));
+                  const persisted = Boolean(
+                    ev.persisted === true ||
+                    (!fellBackToNew && ev.persisted !== false && _isTurnPersistedInMessages(serverMsgs, rescueCandidate))
+                  );
+                  clearTrackedTurnIfMatching();
+                  if (!persisted) {
+                    const destCid = fellBackToNew ? "" : refreshCid;
+                    const restored = _restorePromptAndAttachmentsToComposer(destCid, lostPrompt, lostAtts, { onlyIfEmpty: true });
+                    if (restored) {
+                      showToast(t("toast.cancelRestoredInput"));
+                    }
+                  }
+                };
+                Promise.resolve(
+                  openConversation(refreshCid, {
+                    silent: true,
+                    bypassEtag: true,
+                    onAfterSync: shouldCheckRescue ? runCancelRescue : undefined,
+                  })
+                ).then((res) => {
+                  if (shouldCheckRescue) runCancelRescue(res);
+                }).catch(() => {});
+              } else if (shouldCheckRescue) {
+                if (state.currentConv && optimisticMsgFallback) {
+                  _removeUnpersistedOptimisticTurn(state.currentConv, { text: lostPrompt });
+                  renderConversation({ preserveScroll: true });
+                }
+                clearTrackedTurnIfMatching();
+                const restored = _restorePromptAndAttachmentsToComposer(state.currentCid || "", lostPrompt, lostAtts, { onlyIfEmpty: true });
+                if (restored) {
+                  showToast(t("toast.cancelRestoredInput"));
+                }
+              }
             }
           }
         }
@@ -4408,6 +5030,9 @@
             attachments: fallbackAtts,
             model: String(ev.model || state.selectedModel || ""),
             swarmMode: Boolean(ev.swarm_mode ?? state.swarmMode),
+            errorCode: ev.error_code || "",
+            hint: ev.hint || "",
+            provider: ev.provider || "",
           })
         );
         renderConversation({ preserveScroll: true });
@@ -4425,7 +5050,13 @@
         clearConvError(cid);
         invalidateConvEtag(state.currentCid);
         invalidateConvEtag(cid);
-        if (state.currentCid && !String(state.currentCid).startsWith("pending-")) {
+        const revertInFlight = Boolean(
+          state.revertInFlightCid &&
+          (state.revertInFlightCid === cid ||
+            state.revertInFlightCid === state.currentCid ||
+            (aliasedCid && state.revertInFlightCid === aliasedCid))
+        );
+        if (!revertInFlight && state.currentCid && !String(state.currentCid).startsWith("pending-")) {
           openConversation(state.currentCid, { silent: true, bypassEtag: true });
         }
       }
@@ -4488,19 +5119,59 @@
       }
       if (ev.orchestrator_planner !== undefined || ev.orchestrator_executor !== undefined) {
         if (ev.orchestrator_planner !== undefined) {
-          state.orchestratorPlanner = String(ev.orchestrator_planner || "").trim();
+          state.newChatOrchPlanner = String(ev.orchestrator_planner || "").trim();
         }
         if (ev.orchestrator_executor !== undefined) {
-          state.orchestratorExecutor = String(ev.orchestrator_executor || "").trim();
+          state.newChatOrchExecutor = String(ev.orchestrator_executor || "").trim();
         }
         if (state.orchestratorConfig) {
-          state.orchestratorConfig.selected_planner = state.orchestratorPlanner;
-          state.orchestratorConfig.selected_executor = state.orchestratorExecutor;
+          state.orchestratorConfig.selected_planner = state.newChatOrchPlanner;
+          state.orchestratorConfig.selected_executor = state.newChatOrchExecutor;
+        }
+        if (!state.currentCid || !isOrchestratorModelId(state.selectedModel)) {
+          state.orchestratorPlanner = state.newChatOrchPlanner;
+          state.orchestratorExecutor = state.newChatOrchExecutor;
         }
         persistConfig();
         updateModelPill();
         if (!$("model-sheet")?.classList.contains("hidden")) {
           refreshOrchestratorCardInSheet();
+        }
+      }
+    } else if (ev.type === "conv_model_updated") {
+      const targetCid = String(ev.conversation_id || "").trim();
+      const aliasCid = String(ev.aliased_cid || "").trim();
+      const nextM = String(ev.model || "").trim();
+      const nextP = String(ev.orchestrator_planner || "").trim();
+      const nextE = String(ev.orchestrator_executor || "").trim();
+      if (targetCid && nextM) {
+        const hostId = state.activeHostId || "default";
+        setLocalConvModelHint(hostId, targetCid, nextM, nextP, nextE);
+        if (aliasCid) setLocalConvModelHint(hostId, aliasCid, nextM, nextP, nextE);
+        invalidateConvEtag(targetCid);
+        if (aliasCid) invalidateConvEtag(aliasCid);
+        if (Array.isArray(state.conversations)) {
+          const hitRow = state.conversations.find((c) => c && (c.id === targetCid || (aliasCid && c.id === aliasCid)));
+          if (hitRow) {
+            hitRow.model = nextM;
+            hitRow.orchestratorPlanner = nextP;
+            hitRow.orchestratorExecutor = nextE;
+            hitRow._orchAuthoritative = true;
+          }
+        }
+        const isCurrent = Boolean(state.currentCid && (state.currentCid === targetCid || (aliasCid && state.currentCid === aliasCid)));
+        if (isCurrent) {
+          if (state.currentConv) {
+            state.currentConv.model = nextM;
+            state.currentConv.orchestratorPlanner = nextP;
+            state.currentConv.orchestratorExecutor = nextE;
+            state.currentConv._orchAuthoritative = true;
+            saveConvToLocalCache(hostId, state.currentCid, state.currentConv);
+          }
+          applyConversationModelSelection(
+            { id: state.currentCid, model: nextM, orchestratorPlanner: nextP, orchestratorExecutor: nextE },
+            { cid: state.currentCid, hostId, authoritative: true }
+          );
         }
       }
     } else if (ev.type === "tunnel_status" && ev.tunnel) {
@@ -5198,8 +5869,170 @@
     return "Carbon";
   }
 
+  const DEFAULT_GEMINI_WEB_META = {
+    available: false,
+    daemon_online: false,
+    paused: false,
+    quota_remaining_pct: null,
+    default_model: "gemini-web:task:4-neon",
+    mcp_enabled: false,
+    mcp_app_name: "AntigravityLocal",
+    mcp_url_fixed: false,
+    mcp_attach_default: false,
+    modes: [
+      { id: "task", label: "任务模式 Task", recommended: true, supports_auto: false, supports_thinking: false },
+      { id: "chat", label: "对话模式 Chat", recommended: false, supports_auto: true, supports_thinking: true },
+    ],
+    models: [
+      { slug: "4-neon", name: "Gemini 4 Neon", desc: "旗舰深度推理", modes: ["task", "chat"], chat_warning: true },
+      { slug: "4-hydrogen", name: "Gemini 4 Hydrogen", desc: "轻量高速 · Chat 推荐", modes: ["task", "chat"], chat_warning: false },
+      { slug: "4-carbon", name: "Gemini 4 Carbon", desc: "均衡多面手", modes: ["task", "chat"], chat_warning: false },
+      { slug: "auto", name: "Auto", desc: "网页端自动路由", modes: ["chat"], chat_warning: false },
+    ],
+    thinking_levels: ["low", "medium", "high"],
+  };
+
+  function isGeminiWebModelId(mid) {
+    return String(mid || "").trim().toLowerCase().startsWith("gemini-web:");
+  }
+
+  function getGeminiWebMeta() {
+    const raw = state.geminiWebMeta && typeof state.geminiWebMeta === "object" ? state.geminiWebMeta : null;
+    if (!raw) return DEFAULT_GEMINI_WEB_META;
+    return {
+      ...DEFAULT_GEMINI_WEB_META,
+      ...raw,
+      modes: Array.isArray(raw.modes) && raw.modes.length ? raw.modes : DEFAULT_GEMINI_WEB_META.modes,
+      models: Array.isArray(raw.models) && raw.models.length ? raw.models : DEFAULT_GEMINI_WEB_META.models,
+      thinking_levels: Array.isArray(raw.thinking_levels) && raw.thinking_levels.length
+        ? raw.thinking_levels
+        : DEFAULT_GEMINI_WEB_META.thinking_levels,
+    };
+  }
+
+  function formatGeminiWebSlugName(slug, compact = false) {
+    const s = String(slug || "").trim().toLowerCase();
+    if (s === "4-neon" || s === "neon") return compact ? "4 Neon" : "Gemini 4 Neon";
+    if (s === "4-hydrogen" || s === "hydrogen") return compact ? "4 Hydrogen" : "Gemini 4 Hydrogen";
+    if (s === "4-carbon" || s === "carbon") return compact ? "4 Carbon" : "Gemini 4 Carbon";
+    if (s === "auto") return "Auto";
+    const meta = getGeminiWebMeta();
+    const hit = (meta.models || []).find((m) => m && String(m.slug || "").toLowerCase() === s);
+    if (hit && hit.name) {
+      return compact ? String(hit.name).replace(/^Gemini\s+/i, "") : String(hit.name);
+    }
+    return s || "4 Neon";
+  }
+
+  function parseGeminiWebModelId(mid) {
+    const raw = String(mid || "").trim();
+    const low = raw.toLowerCase();
+    if (!low.startsWith("gemini-web:")) {
+      return {
+        isGeminiWeb: false,
+        mode: "task",
+        slug: "4-neon",
+        thinking: "",
+        displayName: "4 Neon",
+        id: "gemini-web:task:4-neon",
+      };
+    }
+    const parts = low.split(":");
+    const mode = parts[1] === "chat" ? "chat" : "task";
+    let slug = (parts[2] || "4-neon").trim() || "4-neon";
+    if (mode === "task" && slug === "auto") slug = "4-neon";
+    let thinking = mode === "chat" ? ((parts[3] || "medium").trim() || "medium") : "";
+    if (mode === "chat" && !["low", "medium", "high"].includes(thinking)) {
+      thinking = "medium";
+    }
+    const id = mode === "chat" ? `gemini-web:chat:${slug}:${thinking}` : `gemini-web:task:${slug}`;
+    return {
+      isGeminiWeb: true,
+      mode,
+      slug,
+      thinking,
+      displayName: formatGeminiWebSlugName(slug, true),
+      id,
+    };
+  }
+
+  function buildGeminiWebModelId(mode, slug, thinking = "medium") {
+    const m = String(mode || "").toLowerCase() === "chat" ? "chat" : "task";
+    let s = String(slug || "4-neon").trim().toLowerCase() || "4-neon";
+    if (m === "task") {
+      if (s === "auto") s = "4-neon";
+      return `gemini-web:task:${s}`;
+    }
+    const lv = ["low", "medium", "high"].includes(String(thinking || "").toLowerCase())
+      ? String(thinking).toLowerCase()
+      : "medium";
+    return `gemini-web:chat:${s}:${lv}`;
+  }
+
+  function getEffectiveGeminiWebUseMcp() {
+    if (state.geminiWebUseMcpUserSet && typeof state.geminiWebUseMcp === "boolean") {
+      return state.geminiWebUseMcp;
+    }
+    const meta = getGeminiWebMeta();
+    if (typeof meta.mcp_attach_default === "boolean") return meta.mcp_attach_default;
+    return Boolean(meta.mcp_enabled);
+  }
+
+  function formatGeminiWebStage(stage, stageLabel = "") {
+    const lbl = String(stageLabel || "").trim();
+    if (lbl) return lbl;
+    const st = String(stage || "").trim().toLowerCase();
+    if (!st) return "";
+    if (st === "queued" || st === "pending") return t("gweb.stageQueued");
+    if (st === "opening" || st === "opening_browser" || st === "connecting" || st === "launching") return t("gweb.stageOpening");
+    if (st === "selecting_model" || st === "switching_mode" || st === "configuring") return t("gweb.stageSelecting");
+    if (st === "injecting_mcp" || st === "attaching_mcp" || st === "mention_mcp") return t("gweb.stageInjectingMcp");
+    if (st === "submitting" || st === "sending" || st === "uploading") return t("gweb.stageSubmitting");
+    if (st === "waiting_mcp" || st === "mcp_tool" || st === "tool_running") return t("gweb.stageWaitingMcp");
+    if (st === "extracting" || st === "finalizing" || st === "saving") return t("gweb.stageExtracting");
+    if (st === "generating" || st === "streaming" || st === "running" || st === "polling") return t("gweb.stageGenerating");
+    return st;
+  }
+
+  function syncComposerModeVisibility() {
+    const isWeb = isGeminiWebModelId(state.selectedModel);
+    const swarmBtn = $("btn-swarm");
+    const offloadBtn = $("btn-offload-toggle");
+    const moreBtn = $("btn-composer-more");
+    const extraTray = $("composer-extra-tray");
+    if (swarmBtn) {
+      swarmBtn.classList.toggle("gweb-hidden", isWeb);
+    }
+    if (offloadBtn) {
+      offloadBtn.classList.toggle("gweb-hidden", isWeb);
+    }
+    if (moreBtn) {
+      const ctxVisible = Boolean($("btn-ctx-window") && !$("btn-ctx-window").classList.contains("hidden"));
+      const hideMore = isWeb && !ctxVisible;
+      moreBtn.classList.toggle("gweb-hidden", hideMore);
+      if (hideMore && extraTray && extraTray.classList.contains("is-open")) {
+        extraTray.classList.remove("is-open");
+        extraTray.setAttribute("aria-hidden", "true");
+        try { extraTray.inert = true; } catch (_) {}
+        moreBtn.classList.remove("is-open");
+        moreBtn.setAttribute("aria-expanded", "false");
+      }
+    }
+    const inp = $("prompt-input");
+    if (inp) {
+      const nextPh = isWeb ? t("chat.promptPlaceholderWeb") : t("chat.promptPlaceholder");
+      if (inp.placeholder !== nextPh) inp.placeholder = nextPh;
+    }
+  }
+
   function shortModelLabel(mid, opts = {}) {
     const m = String(mid || DEFAULT_MODEL).toLowerCase();
+    if (m.startsWith("gemini-web:")) {
+      const parsed = parseGeminiWebModelId(mid);
+      const modeTag = parsed.mode === "chat" ? "Chat" : "Task";
+      const core = `${parsed.displayName} (${modeTag})`;
+      return opts && opts.forPill ? core : `${t("gweb.shortPrefix")} · ${core}`;
+    }
     if (m.includes("orchestrator")) {
       if (opts && opts.includeCustomOrch && (state.orchestratorPlanner || state.orchestratorExecutor || hasOrchestratorConfigurator())) {
         const pair = getEffectiveOrchPair(mid);
@@ -5248,12 +6081,27 @@
   }
 
   function updateModelPill() {
+    const isWeb = isGeminiWebModelId(state.selectedModel);
+    if (!isWeb && state.selectedModel) {
+      state.lastAgyModel = String(state.selectedModel);
+    }
     const txtEl = $("model-pill-text");
+    const webBadgeEl = $("model-pill-web-badge");
     const isOrch = isOrchestratorModelId(state.selectedModel);
     if (txtEl) txtEl.textContent = shortModelLabel(state.selectedModel, { includeCustomOrch: true, forPill: true });
+    if (webBadgeEl) {
+      webBadgeEl.classList.toggle("hidden", !isWeb);
+      webBadgeEl.textContent = t("gweb.pillBadge");
+    }
     const btnEl = $("btn-model");
     if (btnEl) {
-      if (isOrch) {
+      btnEl.classList.toggle("is-gemini-web", isWeb);
+      if (isWeb) {
+        const parsed = parseGeminiWebModelId(state.selectedModel);
+        const modeTxt = parsed.mode === "chat" ? "Chat" : "Task";
+        const thinkTxt = parsed.mode === "chat" && parsed.slug !== "auto" && parsed.thinking ? ` · ${parsed.thinking}` : "";
+        btnEl.title = `${t("gweb.tabGeminiWeb")} · ${parsed.displayName} (${modeTxt}${thinkTxt})`;
+      } else if (isOrch) {
         const pair = getEffectiveOrchPair(state.selectedModel);
         btnEl.title = `Orchestrator · ${compactOrchRoleName(pair.planner, { showDefaultHigh: true })} → ${compactOrchRoleName(pair.executor, { showDefaultHigh: true })}`;
       } else {
@@ -5263,9 +6111,10 @@
     const logoEl = $("model-pill-logo");
     if (logoEl) {
       const hit = findModelRecordById(state.selectedModel);
-      const brand = inferModelBrand(hit ? hit.model : state.selectedModel, hit && hit.group ? hit.group.group : "");
+      const brand = isWeb ? "gemini" : inferModelBrand(hit ? hit.model : state.selectedModel, hit && hit.group ? hit.group.group : "");
       logoEl.innerHTML = getBrandLogoSvg(brand, 15);
     }
+    syncComposerModeVisibility();
   }
 
   function getConvCacheSyncMode() {
@@ -5952,6 +6801,27 @@
     return (el.scrollHeight - el.scrollTop - el.clientHeight) <= threshold;
   }
 
+  function recordObservedChatScroll(el) {
+    const chatEl = el || $("chat-scroll");
+    if (!chatEl) return;
+    const sTop = chatEl.scrollTop;
+    const maxScroll = Math.max(0, chatEl.scrollHeight - chatEl.clientHeight);
+    state.lastObservedScrollTop = sTop;
+    state.lastObservedMaxScroll = maxScroll;
+  }
+
+  function setChatPinnedToBottom(pinned, el) {
+    const next = Boolean(pinned);
+    state.isPinnedToBottom = next;
+    const chatEl = el || $("chat-scroll");
+    if (chatEl) {
+      chatEl.classList.toggle("is-pinned-bottom", next);
+    }
+    if (next) {
+      state.convCacheUserScrolled = false;
+    }
+  }
+
   function disarmBottomAnchor() {
     state.bottomAnchorActive = false;
     if (state.bottomAnchorTimer) {
@@ -5998,8 +6868,11 @@
     const h = chatEl.clientHeight;
     if (h > 0 && (state.lastChatClientHeight <= 0 || Math.abs(h - state.lastChatClientHeight) < 2)) {
       state.lastChatClientHeight = h;
-      const pinned = isChatNearBottom(chatEl, 80);
-      state.isPinnedToBottom = pinned;
+      const pinned = Boolean(
+        state.isPinnedToBottom ||
+        (isChatNearBottom(chatEl, 36) && !state.chatUserDraggingUp && (Date.now() - state.lastUserScrollUpAt > 250))
+      );
+      setChatPinnedToBottom(pinned, chatEl);
       if (!pinned) {
         disarmBottomAnchor();
       }
@@ -6018,18 +6891,26 @@
       // Viewport or chat-scroll shrank (soft keyboard opened, viewport resized, or multiline textarea grew).
       // Use prevH to compute exact pre-shrink distance from bottom so even synchronous scroll+resize stays accurate.
       const prevDist = chatEl.scrollHeight - chatEl.scrollTop - prevH;
-      const wasPinnedBeforeShrink = state.isPinnedToBottom && prevDist <= 100;
+      const wasPinnedBeforeShrink = Boolean(!state.chatUserDraggingUp && (state.isPinnedToBottom || prevDist <= 36));
       if (wasPinnedBeforeShrink) {
         scrollToBottomInstant();
       } else {
-        state.isPinnedToBottom = false;
+        setChatPinnedToBottom(false, chatEl);
         disarmBottomAnchor();
+        recordObservedChatScroll(chatEl);
         syncScrollUiFast(chatEl);
       }
     } else {
-      const dist = chatEl.scrollHeight - chatEl.scrollTop - nextH;
-      state.isPinnedToBottom = dist <= 80;
-      syncScrollUiFast(chatEl, chatEl.scrollTop, dist);
+      if (state.isPinnedToBottom && !state.chatUserDraggingUp) {
+        scrollToBottomInstant();
+      } else {
+        const dist = Math.max(0, chatEl.scrollHeight - chatEl.scrollTop - nextH);
+        if (dist <= 36 && !state.chatUserDraggingUp && (Date.now() - state.lastUserScrollUpAt > 250)) {
+          setChatPinnedToBottom(true, chatEl);
+        }
+        recordObservedChatScroll(chatEl);
+        syncScrollUiFast(chatEl, chatEl.scrollTop, dist);
+      }
     }
   }
 
@@ -6039,6 +6920,7 @@
     targetTop: 0,
     curFloat: 0,
     lastTs: 0,
+    trackBottom: false,
   };
 
   function cancelSmoothScroll() {
@@ -6048,6 +6930,7 @@
     }
     _smoothScrollAnim.el = null;
     _smoothScrollAnim.lastTs = 0;
+    _smoothScrollAnim.trackBottom = false;
   }
 
   function scrollToBottomInstant() {
@@ -6065,7 +6948,8 @@
       }
     }
     state.programmaticScrollTop = el.scrollTop;
-    state.isPinnedToBottom = true;
+    setChatPinnedToBottom(true, el);
+    recordObservedChatScroll(el);
     state.lastChatClientHeight = el.clientHeight;
     _lastScrollFabHidden = true;
     $("btn-scroll-bottom")?.classList.add("hidden");
@@ -6077,11 +6961,12 @@
     updateActiveTurnFromScroll(0);
   }
 
-  function smoothScrollToPosition(el, targetTop) {
+  function smoothScrollToPosition(el, targetTop, opts = {}) {
     if (!el) return;
+    const { trackBottom = false } = opts || {};
     cancelSmoothScroll();
     const maxScroll = Math.max(0, el.scrollHeight - el.clientHeight);
-    const clampedTarget = Math.max(0, Math.min(maxScroll, Math.round(targetTop)));
+    const clampedTarget = trackBottom ? maxScroll : Math.max(0, Math.min(maxScroll, Math.round(targetTop)));
     const reducedMotion = Boolean(
       typeof window !== "undefined" &&
       window.matchMedia &&
@@ -6089,15 +6974,27 @@
     );
     el.style.scrollBehavior = "auto";
     if (reducedMotion || document.hidden) {
-      state.programmaticScrollAt = Date.now();
-      el.scrollTop = clampedTarget;
-      state.programmaticScrollTop = clampedTarget;
+      if (trackBottom) {
+        scrollToBottomInstant();
+      } else {
+        state.programmaticScrollAt = Date.now();
+        el.scrollTop = clampedTarget;
+        state.programmaticScrollTop = el.scrollTop;
+        recordObservedChatScroll(el);
+      }
       return;
     }
     const startTop = el.scrollTop;
     const delta = clampedTarget - startTop;
     if (Math.abs(delta) <= 1) {
-      el.scrollTop = clampedTarget;
+      if (trackBottom) {
+        scrollToBottomInstant();
+      } else {
+        state.programmaticScrollAt = Date.now();
+        el.scrollTop = clampedTarget;
+        state.programmaticScrollTop = el.scrollTop;
+        recordObservedChatScroll(el);
+      }
       return;
     }
     const MAX_SMOOTH_HOP = 2200;
@@ -6108,12 +7005,16 @@
       initialTop = delta > 0
         ? Math.max(0, clampedTarget - PRE_HOP_OFFSET)
         : Math.min(maxScroll, clampedTarget + PRE_HOP_OFFSET);
+      state.programmaticScrollAt = Date.now();
       el.scrollTop = initialTop;
+      state.programmaticScrollTop = el.scrollTop;
+      recordObservedChatScroll(el);
     }
     _smoothScrollAnim.el = el;
     _smoothScrollAnim.targetTop = clampedTarget;
     _smoothScrollAnim.curFloat = initialTop;
     _smoothScrollAnim.lastTs = 0;
+    _smoothScrollAnim.trackBottom = Boolean(trackBottom);
 
     // Refresh-rate-independent (0-165Hz LTPO) exponential smoothing lerp
     const SMOOTH_SCROLL_LAMBDA = 13.5;
@@ -6124,11 +7025,19 @@
         cancelSmoothScroll();
         return;
       }
+      if (_smoothScrollAnim.trackBottom) {
+        _smoothScrollAnim.targetTop = Math.max(0, targetEl.scrollHeight - targetEl.clientHeight);
+      }
       if (document.hidden) {
-        state.programmaticScrollAt = Date.now();
-        targetEl.scrollTop = _smoothScrollAnim.targetTop;
-        state.programmaticScrollTop = _smoothScrollAnim.targetTop;
-        cancelSmoothScroll();
+        if (_smoothScrollAnim.trackBottom) {
+          scrollToBottomInstant();
+        } else {
+          state.programmaticScrollAt = Date.now();
+          targetEl.scrollTop = _smoothScrollAnim.targetTop;
+          state.programmaticScrollTop = targetEl.scrollTop;
+          recordObservedChatScroll(targetEl);
+          cancelSmoothScroll();
+        }
         return;
       }
       const dt = _smoothScrollAnim.lastTs
@@ -6137,10 +7046,15 @@
       _smoothScrollAnim.lastTs = now;
       const remaining = _smoothScrollAnim.targetTop - _smoothScrollAnim.curFloat;
       if (Math.abs(remaining) < 0.75) {
-        state.programmaticScrollAt = Date.now();
-        targetEl.scrollTop = _smoothScrollAnim.targetTop;
-        state.programmaticScrollTop = _smoothScrollAnim.targetTop;
-        cancelSmoothScroll();
+        if (_smoothScrollAnim.trackBottom) {
+          scrollToBottomInstant();
+        } else {
+          state.programmaticScrollAt = Date.now();
+          targetEl.scrollTop = _smoothScrollAnim.targetTop;
+          state.programmaticScrollTop = targetEl.scrollTop;
+          recordObservedChatScroll(targetEl);
+          cancelSmoothScroll();
+        }
         return;
       }
       const alpha = 1 - Math.exp(-SMOOTH_SCROLL_LAMBDA * dt);
@@ -6148,7 +7062,8 @@
       _smoothScrollAnim.curFloat = nextTop;
       state.programmaticScrollAt = Date.now();
       targetEl.scrollTop = nextTop;
-      state.programmaticScrollTop = nextTop;
+      state.programmaticScrollTop = targetEl.scrollTop;
+      recordObservedChatScroll(targetEl);
       _smoothScrollAnim.rafId = requestAnimationFrame(step);
     };
     _smoothScrollAnim.rafId = requestAnimationFrame(step);
@@ -6158,12 +7073,15 @@
     const { smooth = false } = opts || {};
     const el = $("chat-scroll");
     if (!el) return;
-    const nearBottom = el.scrollHeight - el.scrollTop - el.clientHeight < 150;
-    if (!force && !nearBottom) return;
+    const nearBottom = state.isPinnedToBottom || (
+      (el.scrollHeight - el.scrollTop - el.clientHeight <= 24) &&
+      (Date.now() - state.lastUserScrollUpAt > 400)
+    );
+    if (!force && (!nearBottom || state.chatUserDraggingUp)) return;
     if (smooth) {
       disarmBottomAnchor();
-      state.isPinnedToBottom = true;
-      smoothScrollToPosition(el, el.scrollHeight);
+      setChatPinnedToBottom(true, el);
+      smoothScrollToPosition(el, el.scrollHeight, { trackBottom: true });
       return;
     }
     scrollToBottomInstant();
@@ -6473,12 +7391,12 @@
     const { smooth = true } = opts || {};
     const idx = Number(turnIndex);
     if (!Number.isFinite(idx) || idx < 1 || idx > state.turns.length) return;
+    const scrollEl = $("chat-scroll");
     disarmBottomAnchor();
-    state.isPinnedToBottom = false;
+    setChatPinnedToBottom(false, scrollEl);
     closeTurnNavigator();
     haptic("light");
 
-    const scrollEl = $("chat-scroll");
     const targetEl = state.turnAnchorEls[idx - 1]
       || document.querySelector(`#messages-list [data-turn-index="${idx}"]`);
     if (!scrollEl || !targetEl) return;
@@ -6489,10 +7407,15 @@
     const targetTop = Math.max(0, scrollEl.scrollTop + (elRect.top - scRect.top) - topPadding);
     if (smooth) {
       smoothScrollToPosition(scrollEl, targetTop);
-    } else if (typeof scrollEl.scrollTo === "function") {
-      scrollEl.scrollTo({ top: targetTop, behavior: "instant" });
     } else {
-      scrollEl.scrollTop = targetTop;
+      state.programmaticScrollAt = Date.now();
+      if (typeof scrollEl.scrollTo === "function") {
+        scrollEl.scrollTo({ top: targetTop, behavior: "instant" });
+      } else {
+        scrollEl.scrollTop = targetTop;
+      }
+      state.programmaticScrollTop = scrollEl.scrollTop;
+      recordObservedChatScroll(scrollEl);
     }
 
     state.activeTurnIndex = idx;
@@ -6506,7 +7429,10 @@
         const r2 = targetEl.getBoundingClientRect();
         const diff = (r2.top - r1.top) - topPadding;
         if (Math.abs(diff) > 16) {
+          state.programmaticScrollAt = Date.now();
           scrollEl.scrollTop = Math.max(0, scrollEl.scrollTop + diff);
+          state.programmaticScrollTop = scrollEl.scrollTop;
+          recordObservedChatScroll(scrollEl);
         }
       });
     }
@@ -7075,6 +8001,7 @@
       if (state.ctxPopoverOpen) {
         closeContextPopover();
       }
+      syncComposerModeVisibility();
       return;
     }
 
@@ -7102,6 +8029,7 @@
     if (pctEl) {
       pctEl.textContent = `${intPct}%`;
     }
+    syncComposerModeVisibility();
   }
 
   function renderContextPopover() {
@@ -9232,6 +10160,7 @@
   function classifyClientError(errText) {
     const low = String(errText || "").toLowerCase();
     if (!low) return "unknown";
+    if (/(系统凭据|共享凭据|登录账号|保持同一主账号|已阻止自动降级)/.test(low)) return "auth";
     if (/(quota|exhausted|resource_exhausted|insufficient|limit exceeded|额度|配额|积分)/.test(low)) return "quota";
     if (/(rate limit|too many requests|\b429\b|\brpm\b|\btpm\b|频率|限流)/.test(low)) return "rate_limit";
     if (/(unauthorized|unauthenticated|\b401\b|\b403\b|permission denied|token expired|api key|登录|认证|鉴权)/.test(low)) return "auth";
@@ -9241,16 +10170,111 @@
     return "unknown";
   }
 
-  function getErrCardMeta(cat) {
+  function normalizeGeminiWebErrorCode(rawCode, rawCategory, errText) {
+    const code = String(rawCode || "").trim().toUpperCase();
+    const known = new Set([
+      "APPROVAL_REQUIRED",
+      "LOGIN_REQUIRED",
+      "LOGIN_IN_PROGRESS",
+      "CHALLENGE_REQUIRED",
+      "PAUSED",
+      "CIRCUIT_OPEN",
+      "MODEL_LOCKED",
+      "UPSTREAM_REFUSAL",
+      "DAEMON_OFFLINE",
+    ]);
+    if (known.has(code)) {
+      if (code === "LOGIN_IN_PROGRESS") return "LOGIN_REQUIRED";
+      if (code === "CIRCUIT_OPEN") return "PAUSED";
+      return code;
+    }
+    const cat = String(rawCategory || "").trim().toUpperCase();
+    if (known.has(cat)) {
+      if (cat === "LOGIN_IN_PROGRESS") return "LOGIN_REQUIRED";
+      if (cat === "CIRCUIT_OPEN") return "PAUSED";
+      return cat;
+    }
+    const txt = String(errText || "");
+    if (/APPROVAL_REQUIRED|审批卡片|始终允许/i.test(txt)) return "APPROVAL_REQUIRED";
+    if (/LOGIN_REQUIRED|LOGIN_IN_PROGRESS/i.test(txt)) return "LOGIN_REQUIRED";
+    if (/CHALLENGE_REQUIRED|人机验证|CAPTCHA/i.test(txt)) return "CHALLENGE_REQUIRED";
+    if (/CIRCUIT_OPEN|\bPAUSED\b/i.test(txt)) return "PAUSED";
+    if (/DAEMON_OFFLINE|18796.*(?:离线|未启动|offline)/i.test(txt)) return "DAEMON_OFFLINE";
+    if (/UPSTREAM_REFUSAL|MODEL_LOCKED/i.test(txt)) return "UPSTREAM_REFUSAL";
+    return "";
+  }
+
+  function getErrCardMeta(cat, errorCode = "", customHint = "") {
+    const gCode = normalizeGeminiWebErrorCode(errorCode, cat, "");
+    if (gCode === "APPROVAL_REQUIRED") {
+      return {
+        title: t("errCard.gwebApprovalTitle"),
+        hint: customHint || t("errCard.gwebApprovalHint"),
+        showSwitchModel: false,
+        actions: [
+          { action: "open-mcp", label: t("errCard.btnOpenMcp"), tone: "tonal" },
+          { action: "open-offload", label: t("errCard.btnOpenOffload"), tone: "" },
+        ],
+      };
+    }
+    if (gCode === "LOGIN_REQUIRED") {
+      return {
+        title: t("errCard.gwebLoginTitle"),
+        hint: customHint || t("errCard.gwebLoginHint"),
+        showSwitchModel: true,
+        actions: [
+          { action: "open-offload-login", label: t("errCard.btnOpenOffloadLogin"), tone: "primary" },
+        ],
+      };
+    }
+    if (gCode === "CHALLENGE_REQUIRED") {
+      return {
+        title: t("errCard.gwebChallengeTitle"),
+        hint: customHint || t("errCard.gwebChallengeHint"),
+        showSwitchModel: true,
+        actions: [
+          { action: "open-offload", label: t("errCard.btnOpenOffload"), tone: "tonal" },
+        ],
+      };
+    }
+    if (gCode === "PAUSED") {
+      return {
+        title: t("errCard.gwebPausedTitle"),
+        hint: customHint || t("errCard.gwebPausedHint"),
+        showSwitchModel: true,
+        actions: [
+          { action: "open-offload", label: t("errCard.btnOpenOffload"), tone: "primary" },
+        ],
+      };
+    }
+    if (gCode === "DAEMON_OFFLINE") {
+      return {
+        title: t("errCard.gwebOfflineTitle"),
+        hint: customHint || t("errCard.gwebOfflineHint"),
+        showSwitchModel: true,
+        actions: [
+          { action: "start-offload-daemon", label: t("errCard.btnStartDaemon"), tone: "primary" },
+          { action: "open-offload", label: t("errCard.btnOpenOffload"), tone: "tonal" },
+        ],
+      };
+    }
+    if (gCode === "UPSTREAM_REFUSAL" || gCode === "MODEL_LOCKED") {
+      return {
+        title: t("errCard.gwebRefusalTitle"),
+        hint: customHint || t("errCard.gwebRefusalHint"),
+        showSwitchModel: true,
+        actions: [],
+      };
+    }
     const c = String(cat || "unknown");
     const showSwitchModel = c === "quota" || c === "rate_limit" || c === "model" || c === "auth";
-    if (c === "quota") return { title: t("errCard.quotaTitle"), hint: t("errCard.quotaHint"), showSwitchModel };
-    if (c === "rate_limit") return { title: t("errCard.rateLimitTitle"), hint: t("errCard.rateLimitHint"), showSwitchModel };
-    if (c === "network") return { title: t("errCard.networkTitle"), hint: t("errCard.networkHint"), showSwitchModel: false };
-    if (c === "auth") return { title: t("errCard.authTitle"), hint: t("errCard.authHint"), showSwitchModel };
-    if (c === "timeout") return { title: t("errCard.timeoutTitle"), hint: t("errCard.timeoutHint"), showSwitchModel: false };
-    if (c === "model") return { title: t("errCard.modelTitle"), hint: t("errCard.modelHint"), showSwitchModel };
-    return { title: t("errCard.unknownTitle"), hint: t("errCard.unknownHint"), showSwitchModel: false };
+    if (c === "quota") return { title: t("errCard.quotaTitle"), hint: customHint || t("errCard.quotaHint"), showSwitchModel, actions: [] };
+    if (c === "rate_limit") return { title: t("errCard.rateLimitTitle"), hint: customHint || t("errCard.rateLimitHint"), showSwitchModel, actions: [] };
+    if (c === "network") return { title: t("errCard.networkTitle"), hint: customHint || t("errCard.networkHint"), showSwitchModel: false, actions: [] };
+    if (c === "auth") return { title: t("errCard.authTitle"), hint: customHint || t("errCard.authHint"), showSwitchModel, actions: [] };
+    if (c === "timeout") return { title: t("errCard.timeoutTitle"), hint: customHint || t("errCard.timeoutHint"), showSwitchModel: false, actions: [] };
+    if (c === "model") return { title: t("errCard.modelTitle"), hint: customHint || t("errCard.modelHint"), showSwitchModel, actions: [] };
+    return { title: t("errCard.unknownTitle"), hint: customHint || t("errCard.unknownHint"), showSwitchModel: false, actions: [] };
   }
 
   function getConvErrKey(cid) {
@@ -9288,8 +10312,11 @@
 
   function buildErrorCardRecord(errText, category, retryPayload = null) {
     const clean = String(errText || t("err.unknown")).trim();
+    const rawCode = retryPayload && typeof retryPayload === "object" ? retryPayload.errorCode : "";
+    const customHint = retryPayload && typeof retryPayload === "object" ? String(retryPayload.hint || "").trim() : "";
+    const errorCode = normalizeGeminiWebErrorCode(rawCode, category, clean);
     const cat = category && category !== "unknown" ? String(category) : classifyClientError(clean);
-    const meta = getErrCardMeta(cat);
+    const meta = getErrCardMeta(cat, errorCode, customHint);
     const rp = retryPayload && typeof retryPayload === "object"
       ? {
           prompt: String(retryPayload.prompt || ""),
@@ -9300,6 +10327,8 @@
       : null;
     return {
       category: cat,
+      errorCode,
+      customHint,
       title: meta.title,
       hint: meta.hint,
       showSwitchModel: meta.showSwitchModel,
@@ -9625,6 +10654,7 @@
           prompt: text,
           model: state.selectedModel,
           ...getActiveOrchestratorPayload(state.selectedModel),
+          ...(isGeminiWebModelId(state.selectedModel) ? { gemini_web_use_mcp: getEffectiveGeminiWebUseMcp() } : {}),
           attachments: [],
           swarm_mode: state.swarmMode,
           offload_mode: state.offloadMode,
@@ -9681,6 +10711,7 @@
           prompt: text,
           model: state.selectedModel,
           ...getActiveOrchestratorPayload(state.selectedModel),
+          ...(isGeminiWebModelId(state.selectedModel) ? { gemini_web_use_mcp: getEffectiveGeminiWebUseMcp() } : {}),
           attachments: [],
           swarm_mode: state.swarmMode,
           offload_mode: state.offloadMode,
@@ -9835,11 +10866,17 @@
 
   function renderErrorCardHtml(errRec) {
     if (!errRec) return "";
-    const meta = getErrCardMeta(errRec.category);
+    const meta = getErrCardMeta(errRec.category, errRec.errorCode, errRec.customHint);
     const rp = errRec.retryPayload;
     const canRetry = Boolean(rp && (rp.prompt || (rp.attachments && rp.attachments.length)));
+    const extraBtnsHtml = Array.isArray(meta.actions)
+      ? meta.actions
+          .map((a) => `<button class="msg-error-btn ${escHtml(a.tone || "tonal")} btn-gweb-err-action" type="button" data-err-action="${escHtml(a.action)}"><span>${escHtml(a.label)}</span></button>`)
+          .join("")
+      : "";
+    const retryTone = Array.isArray(meta.actions) && meta.actions.some((a) => a.tone === "primary") ? "tonal" : "primary";
     return `
-      <div class="msg-error-card" data-err-cat="${escHtml(errRec.category || "unknown")}">
+      <div class="msg-error-card" data-err-cat="${escHtml(errRec.category || "unknown")}"${errRec.errorCode ? ` data-err-code="${escHtml(errRec.errorCode)}"` : ""}>
         <div class="msg-error-head">
           <span class="msg-error-badge">${ERROR_ICON_SVG}</span>
           <div class="msg-error-titles">
@@ -9857,10 +10894,208 @@
             : ""
         }
         <div class="msg-error-actions">
-          ${canRetry ? `<button class="msg-error-btn primary btn-retry-error" type="button">${RETRY_ICON_SVG}<span>${escHtml(t("errCard.retryBtn"))}</span></button>` : ""}
+          ${extraBtnsHtml}
+          ${canRetry ? `<button class="msg-error-btn ${retryTone} btn-retry-error" type="button">${RETRY_ICON_SVG}<span>${escHtml(t("errCard.retryBtn"))}</span></button>` : ""}
           ${meta.showSwitchModel ? `<button class="msg-error-btn tonal btn-switch-model-error" type="button"><span>${escHtml(t("errCard.switchModelBtn"))}</span></button>` : ""}
         </div>
       </div>`;
+  }
+
+  function _isTurnPersistedInMessages(messages, turn) {
+    if (!Array.isArray(messages) || !messages.length || !turn) return false;
+    const targetText = String(turn.text || "").trim();
+    const targetAtts = Array.isArray(turn.attachments) ? turn.attachments : [];
+    const persistedUsers = messages.filter(
+      (m) => m && m.role === "user" && !m._optimisticActiveRun && !m._justSent
+    );
+    if (!persistedUsers.length) return false;
+
+    const prevCount = typeof turn.prevUserCount === "number" && Number.isFinite(turn.prevUserCount)
+      ? turn.prevUserCount
+      : null;
+    if (prevCount !== null && persistedUsers.length <= prevCount) {
+      return false;
+    }
+
+    const normCmpText = (s) => String(s || "").trim().replace(/^\/swarm(?:\s+|$)/i, "").trim();
+    const normTarget = normCmpText(targetText);
+    const startIdx = prevCount !== null ? Math.max(0, prevCount) : Math.max(0, persistedUsers.length - 2);
+    const targetAttNames = new Set(
+      targetAtts
+        .map((a) => String((a && (a.path || a.name)) || "").split(/[\\/]/).pop().toLowerCase())
+        .filter(Boolean)
+    );
+
+    for (let i = persistedUsers.length - 1; i >= startIdx; i--) {
+      const m = persistedUsers[i];
+      const mText = String(m.text || "").trim();
+      if (targetText) {
+        if (mText === targetText || (normTarget && normCmpText(mText) === normTarget)) {
+          if (prevCount === null && turn.sentAt && m.time) {
+            const msgMs = parseServerTimestampMs(m.time);
+            if (Number.isFinite(msgMs) && Math.abs(msgMs - turn.sentAt) > 120000) {
+              continue;
+            }
+          }
+          return true;
+        }
+      } else if (targetAtts.length > 0) {
+        const mAtts = Array.isArray(m.attachments) ? m.attachments : [];
+        if (mAtts.length > 0) {
+          if (targetAttNames.size === 0) return true;
+          const matchesAtt = mAtts.some((a) => {
+            const nm = String((a && (a.path || a.name)) || "").split(/[\\/]/).pop().toLowerCase();
+            return nm && targetAttNames.has(nm);
+          });
+          if (matchesAtt) return true;
+        }
+      }
+    }
+    return false;
+  }
+
+  function _removeUnpersistedOptimisticTurn(conv, tgt) {
+    if (!conv || !Array.isArray(conv.messages) || !conv.messages.length || !tgt) return false;
+    const msgs = conv.messages;
+    const targetText = String(tgt.text || "").trim();
+    const targetIdx = Number(tgt.msgIndex);
+    if (Number.isInteger(targetIdx) && targetIdx >= 0 && targetIdx < msgs.length) {
+      const m = msgs[targetIdx];
+      if (m && m.role === "user" && (m._optimisticActiveRun || m._justSent || String(m.text || "").trim() === targetText)) {
+        msgs.splice(targetIdx);
+        return true;
+      }
+    }
+    for (let i = msgs.length - 1; i >= 0; i--) {
+      const m = msgs[i];
+      if (!m) continue;
+      if (m.role === "user") {
+        if (m._optimisticActiveRun || m._justSent || (targetText && String(m.text || "").trim() === targetText)) {
+          msgs.splice(i);
+          return true;
+        }
+        break;
+      }
+    }
+    return false;
+  }
+
+  function _buildRestoredAttachmentsList(rawAtts, existingList = []) {
+    const out = Array.isArray(existingList) ? existingList.slice() : [];
+    if (!Array.isArray(rawAtts) || !rawAtts.length) return { list: out, added: 0 };
+    const existingPaths = new Set(
+      out
+        .map((a) => normalizeLocalMediaPathKey(a && a.path) || String((a && a.path) || ""))
+        .filter(Boolean)
+    );
+    let added = 0;
+    for (const raw of rawAtts) {
+      if (!raw) continue;
+      const rawPath = typeof raw === "string" ? raw.trim() : String(raw.path || "").trim();
+      if (!rawPath) continue;
+      const fallbackName = rawPath.split(/[\\/]/).pop() || "file";
+      const attObj = typeof raw === "string"
+        ? {
+            name: fallbackName,
+            path: rawPath,
+            size: 0,
+            mime: "",
+            is_image: isImagePathOrMeta({ path: rawPath }),
+            preview_url: `/api/files/preview?path=${encodeURIComponent(rawPath)}`,
+            download_url: `/api/files/download?path=${encodeURIComponent(rawPath)}`,
+          }
+        : {
+            name: String(raw.name || fallbackName),
+            path: rawPath,
+            size: Number(raw.size) || 0,
+            mime: String(raw.mime || ""),
+            is_image: typeof raw.is_image === "boolean" ? raw.is_image : isImagePathOrMeta(raw),
+            preview_url: String(raw.preview_url || `/api/files/preview?path=${encodeURIComponent(rawPath)}`),
+            download_url: String(raw.download_url || `/api/files/download?path=${encodeURIComponent(rawPath)}`),
+          };
+      const pk = normalizeLocalMediaPathKey(attObj.path) || attObj.path;
+      if (pk && existingPaths.has(pk)) continue;
+      const localRec = typeof lookupLocalMedia === "function" ? lookupLocalMedia(attObj) : null;
+      if (localRec) {
+        if (localRec.thumbUrl) attObj.local_thumb_url = localRec.thumbUrl;
+        if (localRec.fullUrl) attObj.local_full_url = localRec.fullUrl;
+      } else if (typeof raw === "object") {
+        if (raw.local_thumb_url) attObj.local_thumb_url = raw.local_thumb_url;
+        if (raw.local_full_url) attObj.local_full_url = raw.local_full_url;
+      }
+      out.push(attObj);
+      if (pk) existingPaths.add(pk);
+      added += 1;
+    }
+    return { list: out, added };
+  }
+
+  function _restorePromptAndAttachmentsToComposer(cid, promptText, attachments, { onlyIfEmpty = false, focus = true } = {}) {
+    const text = typeof promptText === "string" ? promptText : String(promptText || "");
+    const rawAtts = Array.isArray(attachments) ? attachments : [];
+    if (!text.trim() && !rawAtts.length) return false;
+
+    const draftKey = cid || currentDraftKey();
+    const isActiveDraft = draftKey === currentDraftKey();
+
+    if (!isActiveDraft) {
+      const existingDraft = state.drafts[draftKey];
+      const existingText = existingDraft && typeof existingDraft.text === "string" ? existingDraft.text : "";
+      if (onlyIfEmpty && existingText.trim() !== "") {
+        return false;
+      }
+      const baseAtts = existingDraft && Array.isArray(existingDraft.attachments) ? existingDraft.attachments : [];
+      const merged = _buildRestoredAttachmentsList(rawAtts, baseAtts);
+      const nextText = text || existingText;
+      if (!nextText.trim() && !merged.list.length) return false;
+      state.drafts[draftKey] = { text: nextText, attachments: merged.list };
+      persistHostDrafts();
+      return true;
+    }
+
+    const inp = $("prompt-input");
+    const curVal = inp ? String(inp.value || "") : "";
+    if (onlyIfEmpty && curVal.trim() !== "") {
+      return false;
+    }
+
+    let restoredAny = false;
+    if (inp && text) {
+      inp.value = text;
+      restoredAny = true;
+    } else if (!inp && text) {
+      restoredAny = true;
+    }
+
+    if (rawAtts.length > 0) {
+      const merged = _buildRestoredAttachmentsList(rawAtts, state.attachments);
+      if (merged.added > 0) {
+        state.attachments = merged.list;
+        restoredAny = true;
+      }
+    }
+
+    if (!restoredAny) return false;
+
+    renderAttachTray();
+    resizePromptInput({ force: true });
+    if (inp) {
+      saveCurrentDraft(draftKey);
+    } else {
+      state.drafts[draftKey] = { text, attachments: state.attachments.slice() };
+      persistHostDrafts();
+    }
+    updateSendButton();
+    if (inp && focus) {
+      try {
+        inp.focus();
+        const len = inp.value.length;
+        if (typeof inp.setSelectionRange === "function") {
+          inp.setSelectionRange(len, len);
+        }
+      } catch (_) {}
+    }
+    return true;
   }
 
   function closeRevertConfirmDialog() {
@@ -9879,7 +11114,36 @@
   function openRevertConfirmDialog(targetInfo) {
     if (!targetInfo || !state.currentCid) return;
     const msgs = (state.currentConv && Array.isArray(state.currentConv.messages)) ? state.currentConv.messages : [];
-    const undoCount = Math.max(1, msgs.length - Number(targetInfo.msgIndex || 0));
+    const msgIdx = Number(targetInfo.msgIndex || 0);
+    const msg = (msgIdx >= 0 && msgIdx < msgs.length) ? msgs[msgIdx] : null;
+    let lastUserIdx = -1;
+    for (let i = msgs.length - 1; i >= 0; i--) {
+      if (msgs[i] && msgs[i].role === "user") {
+        lastUserIdx = i;
+        break;
+      }
+    }
+    const isLastUserTurn = Boolean(lastUserIdx !== -1 && msgIdx === lastUserIdx);
+    const resolvedText = String(
+      (msg && typeof msg.text === "string" ? msg.text : targetInfo.text) || ""
+    );
+    const rawAtts = Array.isArray(targetInfo.attachments) && targetInfo.attachments.length
+      ? targetInfo.attachments
+      : (msg && Array.isArray(msg.attachments) ? msg.attachments : []);
+    const normalizedAtts = normalizeAttachmentsList(rawAtts);
+    const matchesTrackedOptimistic = Boolean(
+      isLastUserTurn &&
+      state.lastSentOptimisticTurn &&
+      (!state.lastSentOptimisticTurn.cid || state.lastSentOptimisticTurn.cid === state.currentCid) &&
+      String(state.lastSentOptimisticTurn.text || "").trim() === resolvedText.trim()
+    );
+    const isOptimistic = Boolean(
+      (msg && (msg._justSent || msg._optimisticActiveRun)) ||
+      (state.streaming && isLastUserTurn) ||
+      matchesTrackedOptimistic
+    );
+
+    const undoCount = Math.max(1, msgs.length - msgIdx);
     const isDesk = state.currentConv && state.currentConv.source === "desktop";
     const descEl = $("revert-confirm-desc");
     if (descEl) {
@@ -9892,12 +11156,11 @@
     }
     const prevEl = $("revert-confirm-preview");
     if (prevEl) {
-      const txt = String(targetInfo.text || "").trim();
+      const txt = resolvedText.trim();
       const shortTxt = txt.length > 260 ? `${txt.slice(0, 260)}…` : txt;
-      const atts = Array.isArray(targetInfo.attachments) ? targetInfo.attachments : [];
       let imgCnt = 0;
       let fileCnt = 0;
-      for (const a of atts) {
+      for (const a of normalizedAtts) {
         if (!a) continue;
         if (isImagePathOrMeta(a)) imgCnt += 1;
         else fileCnt += 1;
@@ -9923,28 +11186,75 @@
       okBtn.disabled = false;
       okBtn.textContent = t("revert.ok");
     }
-    state.pendingRevertTarget = targetInfo;
+    state.pendingRevertTarget = {
+      ...targetInfo,
+      msgIndex: msgIdx,
+      userIndex: Number(targetInfo.userIndex || 0),
+      time: String(targetInfo.time || (msg && msg.time) || ""),
+      text: resolvedText,
+      attachments: normalizedAtts,
+      isOptimistic,
+      cid: state.currentCid,
+    };
     $("revert-confirm-dialog")?.classList.remove("hidden");
     haptic("light");
   }
 
   async function confirmRevertAction() {
     const tgt = state.pendingRevertTarget;
-    const cid = state.currentCid;
+    const cid = (tgt && tgt.cid) || state.currentCid;
     if (!tgt || !cid) {
       closeRevertConfirmDialog();
       return;
     }
     const okBtn = $("btn-revert-ok");
     const wasStreaming = Boolean(state.streaming);
+    const allowUnpersisted = Boolean(tgt.isOptimistic || wasStreaming);
     if (okBtn) {
       okBtn.disabled = true;
       okBtn.textContent = wasStreaming ? t("revert.stopping") : t("revert.doing");
     }
     const restoreToInput = Boolean($("revert-restore-input")?.checked);
+    let needSilentRefresh = false;
+    state.revertInFlightCid = cid;
+
+    const finalizeUnpersistedRevert = (serverRes = null) => {
+      _removeUnpersistedOptimisticTurn(state.currentConv, tgt);
+      if (
+        state.lastSentOptimisticTurn &&
+        (!state.lastSentOptimisticTurn.cid ||
+          state.lastSentOptimisticTurn.cid === cid ||
+          (serverRes && serverRes.canonical_cid && state.lastSentOptimisticTurn.cid === serverRes.canonical_cid))
+      ) {
+        state.lastSentOptimisticTurn = null;
+      }
+      clearConvError(cid);
+      if (serverRes && serverRes.canonical_cid) clearConvError(serverRes.canonical_cid);
+      invalidateConvEtag(cid);
+      if (serverRes && serverRes.canonical_cid) invalidateConvEtag(serverRes.canonical_cid);
+      closeRevertConfirmDialog();
+      const restoredPrompt =
+        serverRes && typeof serverRes.restored_prompt === "string" && serverRes.restored_prompt
+          ? serverRes.restored_prompt
+          : String(tgt.text || "");
+      const restoredAtts =
+        serverRes && Array.isArray(serverRes.restored_attachments) && serverRes.restored_attachments.length > 0
+          ? serverRes.restored_attachments
+          : (Array.isArray(tgt.attachments) ? tgt.attachments : []);
+      let didRestore = false;
+      if (restoreToInput && (restoredPrompt || restoredAtts.length > 0)) {
+        didRestore = _restorePromptAndAttachmentsToComposer(cid, restoredPrompt, restoredAtts, { onlyIfEmpty: false });
+      }
+      renderConversation({ preserveScroll: false });
+      refreshConversationsThrottled(300);
+      haptic("success");
+      showToast(restoreToInput && didRestore ? t("toast.revertUnpersistedRestored") : t("toast.revertUnpersistedDone"));
+      needSilentRefresh = true;
+    };
+
     try {
       if (wasStreaming) {
-        await stopCurrentRun({ silentToast: true });
+        await stopCurrentRun({ silentToast: true, cid });
         await new Promise((r) => setTimeout(r, 380));
         if (okBtn) okBtn.textContent = t("revert.doing");
       }
@@ -9953,10 +11263,13 @@
         user_index: tgt.userIndex,
         time: tgt.time || "",
         text: tgt.text || "",
+        cancel_active: true,
+        allow_unpersisted: allowUnpersisted,
+        prompt_text: tgt.text || "",
       });
       let res = null;
-      const maxAttempts = wasStreaming ? 7 : 3;
-      let stoppedOnConflict = wasStreaming;
+      const maxAttempts = 10;
+      let stoppedOnConflict = false;
       for (let attempt = 0; attempt < maxAttempts; attempt++) {
         try {
           res = await apiFetch(`/api/conversations/${encodeURIComponent(cid)}/revert`, {
@@ -9969,83 +11282,44 @@
           if (!isConflict || attempt >= maxAttempts - 1) {
             throw revErr;
           }
-          if (!stoppedOnConflict) {
+          if (!stoppedOnConflict || attempt === 4) {
             stoppedOnConflict = true;
             try {
-              await apiFetch(`/api/chat/cancel/${encodeURIComponent(cid)}`, { method: "POST" });
+              await stopCurrentRun({ silentToast: true, force: true, cid });
             } catch (_) {}
           }
-          await new Promise((r) => setTimeout(r, 400));
+          await new Promise((r) => setTimeout(r, 450));
         }
       }
+
+      if (res && res.ok !== false && res.unpersisted === true) {
+        finalizeUnpersistedRevert(res);
+        return;
+      }
+
       closeRevertConfirmDialog();
+      if (
+        state.lastSentOptimisticTurn &&
+        (!state.lastSentOptimisticTurn.cid ||
+          state.lastSentOptimisticTurn.cid === cid ||
+          (res && res.canonical_cid && state.lastSentOptimisticTurn.cid === res.canonical_cid))
+      ) {
+        state.lastSentOptimisticTurn = null;
+      }
       clearConvError(cid);
-      clearConvError(res.canonical_cid || "");
-      if (res.conversation) {
+      clearConvError((res && res.canonical_cid) || "");
+      if (res && res.conversation) {
         state.currentConv = res.conversation;
         state.currentCid = res.conversation.id || cid;
       }
       invalidateConvEtag(cid);
-      invalidateConvEtag(res.canonical_cid || "");
+      invalidateConvEtag((res && res.canonical_cid) || "");
       invalidateConvEtag(state.currentCid);
-      const restoredPrompt = typeof res.restored_prompt === "string" ? res.restored_prompt : "";
-      const restoredAtts = Array.isArray(res.restored_attachments) ? res.restored_attachments : [];
-      const missingAttsCount = Number(res.missing_attachments_count) || 0;
+      const restoredPrompt = res && typeof res.restored_prompt === "string" ? res.restored_prompt : "";
+      const restoredAtts = res && Array.isArray(res.restored_attachments) ? res.restored_attachments : [];
+      const missingAttsCount = Number(res && res.missing_attachments_count) || 0;
       if (restoreToInput && (restoredPrompt || restoredAtts.length > 0)) {
-        const inp = $("prompt-input");
-        if (inp && restoredPrompt) {
-          inp.value = restoredPrompt;
-        }
-        if (restoredAtts.length > 0) {
-          const existingPaths = new Set(
-            state.attachments
-              .map((a) => normalizeLocalMediaPathKey(a && a.path) || String((a && a.path) || ""))
-              .filter(Boolean)
-          );
-          for (const raw of restoredAtts) {
-            if (!raw) continue;
-            const rawPath = typeof raw === "string" ? raw : String(raw.path || "");
-            if (!rawPath) continue;
-            const fallbackName = rawPath.split(/[\\/]/).pop() || "file";
-            const attObj = typeof raw === "string"
-              ? {
-                  name: fallbackName,
-                  path: rawPath,
-                  size: 0,
-                  mime: "",
-                  is_image: isImagePathOrMeta({ path: rawPath }),
-                  preview_url: `/api/files/preview?path=${encodeURIComponent(rawPath)}`,
-                  download_url: `/api/files/download?path=${encodeURIComponent(rawPath)}`,
-                }
-              : {
-                  name: String(raw.name || fallbackName),
-                  path: rawPath,
-                  size: Number(raw.size) || 0,
-                  mime: String(raw.mime || ""),
-                  is_image: typeof raw.is_image === "boolean" ? raw.is_image : isImagePathOrMeta(raw),
-                  preview_url: String(raw.preview_url || `/api/files/preview?path=${encodeURIComponent(rawPath)}`),
-                  download_url: String(raw.download_url || `/api/files/download?path=${encodeURIComponent(rawPath)}`),
-                };
-            const pk = normalizeLocalMediaPathKey(attObj.path) || attObj.path;
-            if (pk && existingPaths.has(pk)) continue;
-            const localRec = lookupLocalMedia(attObj);
-            if (localRec) {
-              if (localRec.thumbUrl) attObj.local_thumb_url = localRec.thumbUrl;
-              if (localRec.fullUrl) attObj.local_full_url = localRec.fullUrl;
-            }
-            state.attachments.push(attObj);
-            if (pk) existingPaths.add(pk);
-          }
-        }
-        renderAttachTray();
-        resizePromptInput({ force: true });
-        saveCurrentDraft();
-        updateSendButton();
-        if (inp) {
-          inp.focus();
-          const len = inp.value.length;
-          try { inp.setSelectionRange(len, len); } catch (_) {}
-        }
+        _restorePromptAndAttachmentsToComposer(state.currentCid || cid, restoredPrompt, restoredAtts, { onlyIfEmpty: false });
       }
       renderConversation({ preserveScroll: false });
       refreshConversationsThrottled(300);
@@ -10056,11 +11330,46 @@
         showToast(t("revert.success"));
       }
     } catch (e) {
+      const isNotFound = Boolean(
+        e && (e.status === 404 || /\bHTTP 404\b/i.test(String(e.message || "")))
+      );
+      if (isNotFound && allowUnpersisted) {
+        finalizeUnpersistedRevert(null);
+        return;
+      }
       if (okBtn) {
         okBtn.disabled = false;
         okBtn.textContent = t("revert.ok");
       }
-      showToast(t("revert.fail", { err: e.message || t("err.unknown") }));
+      const msgsNow = (state.currentConv && Array.isArray(state.currentConv.messages)) ? state.currentConv.messages : [];
+      const idxNow = Number(tgt.msgIndex);
+      const tgtStillPresent = Boolean(
+        Number.isInteger(idxNow) &&
+        idxNow >= 0 &&
+        idxNow < msgsNow.length &&
+        msgsNow[idxNow] &&
+        msgsNow[idxNow].role === "user" &&
+        String(msgsNow[idxNow].text || "").trim() === String(tgt.text || "").trim()
+      );
+      const hasRescueContent = Boolean(
+        String(tgt.text || "").trim() || (Array.isArray(tgt.attachments) && tgt.attachments.length > 0)
+      );
+      let rescued = false;
+      if ((allowUnpersisted || !tgtStillPresent) && hasRescueContent) {
+        rescued = _restorePromptAndAttachmentsToComposer(cid, tgt.text || "", tgt.attachments || [], { onlyIfEmpty: true });
+      }
+      if (rescued) {
+        showToast(t("toast.revertFailRestored", { err: (e && e.message) || t("err.unknown") }));
+      } else {
+        showToast(t("revert.fail", { err: (e && e.message) || t("err.unknown") }));
+      }
+    } finally {
+      if (state.revertInFlightCid === cid) {
+        state.revertInFlightCid = "";
+      }
+      if (needSilentRefresh && cid && !String(cid).startsWith("pending-") && state.currentCid === cid) {
+        openConversation(cid, { silent: true, bypassEtag: true });
+      }
     }
   }
 
@@ -10269,12 +11578,67 @@
     return I18N.isEn() ? "en" : "zh-CN";
   }
 
+  function isLiveThinkTranslatePreferred() {
+    if (state.liveThinkTranslateUserSet && (state.liveThinkTranslatePref === true || state.liveThinkTranslatePref === false)) {
+      return state.liveThinkTranslatePref;
+    }
+    return !I18N.isEn();
+  }
+
+  function stripCodeTokensForLangCheck(text) {
+    return String(text || "")
+      .replace(/```[\s\S]*?```/g, " ")
+      .replace(/`[^`\n]{1,220}`/g, " ")
+      .replace(/(?:[A-Za-z]:[/\\]|\/(?:Users|home|etc|var|opt|usr)\/)[^\s`'"<>|),;，。；）]{2,200}/g, " ")
+      .replace(/#L\d+(?:-L?\d+)?/g, " ")
+      .replace(/https?:\/\/\S+/g, " ");
+  }
+
+  function isTextAlreadyInTargetLang(text, targetPref = getPreferredThinkTranslateTarget()) {
+    const prose = stripCodeTokensForLangCheck(text).trim();
+    if (!prose) return true;
+    const cjk = (prose.match(/[\u4e00-\u9fff]/g) || []).length;
+    const latinWords = (prose.match(/[A-Za-z]{2,}/g) || []).length;
+    const nonWs = Math.max(1, prose.replace(/\s+/g, "").length);
+    if (targetPref === "zh-CN") {
+      if (latinWords === 0) return true;
+      return Boolean(cjk >= 4 && (cjk / nonWs >= 0.45) && latinWords <= Math.max(2, Math.floor(cjk / 6)));
+    }
+    if (targetPref === "en") {
+      return cjk === 0;
+    }
+    return false;
+  }
+
+  function isUntranslatedEchoForTarget(rawText, trText, targetPref = getPreferredThinkTranslateTarget()) {
+    const rawTrim = String(rawText || "").trim();
+    const trTrim = String(trText || "").trim();
+    if (!rawTrim || !trTrim) return false;
+    if (rawTrim !== trTrim) return false;
+    const prose = stripCodeTokensForLangCheck(rawTrim);
+    const cjk = (prose.match(/[\u4e00-\u9fff]/g) || []).length;
+    const latinWords = (prose.match(/[A-Za-z]{2,}/g) || []).length;
+    if (targetPref === "zh-CN") {
+      return latinWords >= 4 && cjk === 0;
+    }
+    if (targetPref === "en") {
+      return cjk >= 6;
+    }
+    return false;
+  }
+
   function getCachedThinkingTranslation(rawText, targetPref = getPreferredThinkTranslateTarget()) {
     const key = `${targetPref}::${rawText}`;
-    return thinkingTranslateCache.get(key) || null;
+    const hit = thinkingTranslateCache.get(key) || null;
+    if (hit && isUntranslatedEchoForTarget(rawText, hit.translated, targetPref)) {
+      thinkingTranslateCache.delete(key);
+      return null;
+    }
+    return hit;
   }
 
   function setCachedThinkingTranslation(rawText, targetPref, translated, resolvedTarget) {
+    if (isUntranslatedEchoForTarget(rawText, translated, targetPref)) return;
     const key = `${targetPref}::${rawText}`;
     thinkingTranslateCache.set(key, {
       translated: String(translated || ""),
@@ -10286,7 +11650,8 @@
     }
   }
 
-  async function translateThinkingItemsBatch(rawTexts) {
+  async function translateThinkingItemsBatch(rawTexts, opts = {}) {
+    const { strictTarget = false } = opts || {};
     const targetPref = getPreferredThinkTranslateTarget();
     const out = new Array(rawTexts.length).fill(null);
     const missingIdx = [];
@@ -10295,6 +11660,10 @@
       const raw = String(rawTexts[i] || "").trim();
       if (!raw) {
         out[i] = { translated: "", target: targetPref };
+        continue;
+      }
+      if (strictTarget && isTextAlreadyInTargetLang(raw, targetPref)) {
+        out[i] = { translated: raw, target: targetPref };
         continue;
       }
       const hit = getCachedThinkingTranslation(raw, targetPref);
@@ -10309,7 +11678,7 @@
       const resp = await apiFetch("/api/translate", {
         method: "POST",
         timeoutMs: 45000,
-        body: JSON.stringify({ texts: missingTexts, target: targetPref }),
+        body: JSON.stringify({ texts: missingTexts, target: targetPref, strict_target: Boolean(strictTarget) }),
       });
       if (!resp || resp.ok === false || !Array.isArray(resp.translations)) {
         throw new Error((resp && resp.error) || t("err.unknown"));
@@ -10318,7 +11687,9 @@
       for (let k = 0; k < missingIdx.length; k++) {
         const idx = missingIdx[k];
         const trText = String(resp.translations[k] ?? missingTexts[k]);
-        setCachedThinkingTranslation(missingTexts[k], targetPref, trText, resolvedTarget);
+        if (!isUntranslatedEchoForTarget(missingTexts[k], trText, targetPref)) {
+          setCachedThinkingTranslation(missingTexts[k], targetPref, trText, resolvedTarget);
+        }
         out[idx] = { translated: trText, target: resolvedTarget };
       }
     }
@@ -10693,13 +12064,24 @@
     let extraActionHtml = "";
     let bodyHtml = "";
 
-    const translateGroupBtnHtml = !streaming
-      ? `<button type="button" class="exec-think-translate-btn" data-translated="0" aria-label="${escHtml(t("trace.translateAria"))}" title="${escHtml(t("trace.translateAria"))}">` +
-          `${TRACE_TRANSLATE_SVG}<span class="exec-tr-lbl">${escHtml(t("trace.translate"))}</span>` +
+    const liveTrOn = Boolean(streaming && _liveThinkTr.enabled);
+    const liveTrLoading = Boolean(liveTrOn && _liveThinkTr.inFlight && !_liveThinkTr.hasAnyTranslated);
+    const liveTrSyncing = Boolean(liveTrOn && _liveThinkTr.inFlight && !liveTrLoading);
+    const liveTrLabel = liveTrOn
+      ? (liveTrLoading ? t("trace.translating") : t("trace.showOriginal"))
+      : t("trace.liveTranslate");
+    const translateGroupBtnHtml = streaming
+      ? `<button type="button" class="exec-think-translate-btn${liveTrOn ? " is-active" : ""}${liveTrLoading ? " is-loading" : ""}${liveTrSyncing ? " is-live-syncing" : ""}" data-live-translate="1" data-translated="${liveTrOn ? "1" : "0"}" data-loading="${liveTrLoading ? "1" : "0"}" aria-label="${escHtml(t("trace.translateAria"))}" title="${escHtml(t("trace.translateAria"))}">` +
+          `${TRACE_TRANSLATE_SVG}<span class="exec-tr-lbl">${escHtml(liveTrLabel)}</span>` +
         `</button>`
-      : "";
+      : `<button type="button" class="exec-think-translate-btn" data-translated="0" aria-label="${escHtml(t("trace.translateAria"))}" title="${escHtml(t("trace.translateAria"))}">` +
+          `${TRACE_TRANSLATE_SVG}<span class="exec-tr-lbl">${escHtml(t("trace.translate"))}</span>` +
+        `</button>`;
 
     if (skipBodyRender) {
+      if (translateGroupBtnHtml) {
+        extraActionHtml = `<div class="exec-group-head-actions">${translateGroupBtnHtml}</div>`;
+      }
       bodyHtml = `<div class="exec-think-body"></div>`;
     } else if (steps.length >= 2) {
       const totalChars = steps.reduce((acc, s) => acc + String(s.text || "").length, 0);
@@ -10761,6 +12143,9 @@
       if (singleDur) headTitle = singleDur;
 
       if (streaming) {
+        if (translateGroupBtnHtml) {
+          extraActionHtml = `<div class="exec-group-head-actions">${translateGroupBtnHtml}</div>`;
+        }
         let renderTxt = singleText;
         let tailHintHtml = "";
         if (singleText.length > TRACE_LIVE_THINK_RENDER_WINDOW) {
@@ -11093,6 +12478,10 @@
             name: shortTarget || focusTool.name,
           });
         }
+      } else if (state.streamStageText) {
+        primaryTitle = state.streamStageText;
+      } else if (isGeminiWebModelId(state.selectedModel) || state.streamProvider === "gemini_web") {
+        primaryTitle = t("gweb.stageGenerating");
       } else {
         primaryTitle = t("trace.thinkingRunning");
       }
@@ -11660,7 +13049,8 @@
       state.recentFlyInMsgs = [];
       state.lastDelivsFp = "";
       state.lastCanRevert = null;
-      state.isPinnedToBottom = true;
+      setChatPinnedToBottom(true, scrollEl);
+      recordObservedChatScroll(scrollEl);
 
       const isLoadingConv = Boolean(state.openConvLoadingCid && state.openConvLoadingCid === state.currentCid);
       const loadErr = (state.openConvLoadError && state.openConvLoadError.cid === state.currentCid)
@@ -11753,8 +13143,15 @@
 
     // Check scroll position BEFORE mutating DOM so silent refresh never yanks user
     const prevScrollTop = scrollEl ? scrollEl.scrollTop : 0;
+    const prevDistFromBottom = scrollEl
+      ? Math.max(0, scrollEl.scrollHeight - scrollEl.scrollTop - scrollEl.clientHeight)
+      : 0;
     const wasNearBottom = scrollEl
-      ? (scrollEl.scrollHeight - scrollEl.scrollTop - scrollEl.clientHeight < 120)
+      ? Boolean(
+          (!state.chatUserDraggingUp && state.isPinnedToBottom) ||
+          (!preserveScroll && prevDistFromBottom < 120) ||
+          prevDistFromBottom <= 36
+        )
       : true;
     const lastConvMsg = conv.messages.length ? conv.messages[conv.messages.length - 1] : null;
     const hasFreshFlyIn = Boolean(
@@ -12075,12 +13472,37 @@
 
     renderDeliverables(conv, { preserveScroll, lang, showReveal });
 
+    if (
+      !state.streaming &&
+      state.autoTranslateFinishedCid &&
+      state.autoTranslateFinishedCid === convCid
+    ) {
+      if (Date.now() - (state.autoTranslateFinishedAt || 0) >= 15000) {
+        state.autoTranslateFinishedCid = "";
+        state.autoTranslateFinishedAt = 0;
+      } else {
+        const asstRows = list.querySelectorAll('.msg-row.assistant:not(#streaming-row):not(.error-row)');
+        const lastAsstRow = asstRows.length ? asstRows[asstRows.length - 1] : null;
+        if (lastAsstRow && lastAsstRow.dataset.userUntranslated !== "1") {
+          const finTrBtn = lastAsstRow.querySelector('.exec-thinking-sec .exec-think-translate-btn[data-translated="0"]');
+          if (finTrBtn) {
+            autoTranslateThinkingGroupButton(finTrBtn, { silentToast: true, strictTarget: true });
+          }
+        }
+      }
+    }
+
     state.lastRenderedConvFp = computeConvFingerprint(conv, state.streaming);
     updateSidecarHeaderActions();
     updateSendButton();
 
+    const cacheScrollLock = Boolean(
+      state.convCacheUserScrolled &&
+      state.convCacheViewingCid &&
+      state.convCacheViewingCid === convCid
+    );
     const userLockedReading = Boolean(
-      preserveScroll && (state.convCacheUserScrolled || !wasNearBottom)
+      preserveScroll && (cacheScrollLock || !wasNearBottom)
     );
     if (!userLockedReading && (!preserveScroll || wasNearBottom)) {
       if (isInitialBottomSnap && scrollEl) {
@@ -12111,15 +13533,20 @@
           const newTopDelta = curAnchorEl.getBoundingClientRect().top - scRect.top;
           const shift = newTopDelta - scrollAnchor.topDelta;
           if (Math.abs(shift) > 0.5) {
+            state.programmaticScrollAt = Date.now();
             scrollEl.style.scrollBehavior = "auto";
             scrollEl.scrollTop += shift;
+            state.programmaticScrollTop = scrollEl.scrollTop;
           }
         }
       } else if (!canPatch) {
+        state.programmaticScrollAt = Date.now();
         scrollEl.style.scrollBehavior = "auto";
         scrollEl.scrollTop = prevScrollTop;
+        state.programmaticScrollTop = scrollEl.scrollTop;
       }
-      state.isPinnedToBottom = false;
+      setChatPinnedToBottom(false, scrollEl);
+      recordObservedChatScroll(scrollEl);
       state.lastChatClientHeight = scrollEl.clientHeight;
       syncScrollUiFast(scrollEl);
       state.activeTurnIndex = computeActiveTurnIndex() || state.turns.length;
@@ -12209,7 +13636,566 @@
     skipBody: false,
   };
 
-  function resetLiveThinkingReveal() {
+  const LIVE_THINK_TR_MAX_BATCH_CHARS = 10000;
+  const LIVE_THINK_TR_MAX_ITEMS = 16;
+
+  const _liveThinkTr = {
+    enabled: false,
+    inFlight: false,
+    queued: false,
+    timerId: 0,
+    epoch: 0,
+    lastReqAt: 0,
+    lastRawSeen: "",
+    tailRawSnapshot: "",
+    tailTranslated: "",
+    lastComposed: "",
+    hasAnyTranslated: false,
+    consecFailCount: 0,
+    lastErrorToastAt: 0,
+    targetPref: "",
+    blockPrefixCache: [], // [{ raw, translated, targetPref }]
+  };
+
+  function syncAutoLiveThinkTranslateForLang() {
+    if (state.liveThinkTranslateUserSet) return;
+    const wantOn = isLiveThinkTranslatePreferred();
+    if (_liveThinkTr.enabled === wantOn) return;
+    resetLiveThinkingTranslate({ keepEnabled: wantOn });
+    const liveSlot = resolveLiveThinkSlotEl();
+    if (liveSlot) {
+      syncLiveThinkTranslateButtonUi(liveSlot);
+    }
+  }
+
+  function resolveLiveThinkSlotEl(preferredSlot) {
+    if (preferredSlot && preferredSlot.isConnected) return preferredSlot;
+    if (_liveThink.slotEl && _liveThink.slotEl.isConnected) return _liveThink.slotEl;
+    const domSlot = document.querySelector("#streaming-row .stream-think-slot");
+    if (domSlot && domSlot.isConnected) {
+      _liveThink.slotEl = domSlot;
+      return domSlot;
+    }
+    return null;
+  }
+
+  function rememberLiveThinkPrefix(rawBlock, translatedBlock, targetPref) {
+    const raw = String(rawBlock || "").trim();
+    const tr = String(translatedBlock || "").trim();
+    if (raw.length < 16 || !tr || isUntranslatedEchoForTarget(raw, tr, targetPref)) return;
+    const list = _liveThinkTr.blockPrefixCache;
+    for (let i = list.length - 1; i >= 0; i--) {
+      if (list[i].targetPref === targetPref && (list[i].raw === raw || raw.startsWith(list[i].raw))) {
+        list.splice(i, 1);
+      }
+    }
+    list.push({ raw, translated: tr, targetPref });
+    if (list.length > 36) {
+      list.splice(0, list.length - 36);
+    }
+  }
+
+  function findLiveThinkPrefixTranslation(rawBlock, targetPref) {
+    const raw = String(rawBlock || "").trim();
+    if (raw.length < 16) return null;
+    const list = _liveThinkTr.blockPrefixCache;
+    let best = null;
+    for (let i = list.length - 1; i >= 0; i--) {
+      const entry = list[i];
+      if (!entry || entry.targetPref !== targetPref || entry.raw.length < 16) continue;
+      if (raw === entry.raw || raw.startsWith(entry.raw)) {
+        if (!best || entry.raw.length > best.raw.length) {
+          best = entry;
+        }
+      }
+    }
+    return best;
+  }
+
+  function resetLiveThinkingTranslate(opts = {}) {
+    const keepEnabled = opts && opts.keepEnabled !== undefined ? Boolean(opts.keepEnabled) : isLiveThinkTranslatePreferred();
+    const keepPrefixCache = Boolean(opts && opts.keepPrefixCache);
+    if (_liveThinkTr.timerId) {
+      clearTimeout(_liveThinkTr.timerId);
+      _liveThinkTr.timerId = 0;
+    }
+    _liveThinkTr.epoch += 1;
+    _liveThinkTr.enabled = keepEnabled;
+    _liveThinkTr.inFlight = false;
+    _liveThinkTr.queued = false;
+    _liveThinkTr.lastReqAt = 0;
+    _liveThinkTr.lastRawSeen = "";
+    _liveThinkTr.tailRawSnapshot = "";
+    _liveThinkTr.tailTranslated = "";
+    _liveThinkTr.lastComposed = "";
+    _liveThinkTr.hasAnyTranslated = false;
+    _liveThinkTr.consecFailCount = 0;
+    _liveThinkTr.targetPref = getPreferredThinkTranslateTarget();
+    if (!keepPrefixCache) {
+      _liveThinkTr.blockPrefixCache = [];
+    }
+  }
+
+  function splitLiveThinkBlocks(rawText) {
+    const txt = String(rawText || "").replace(/\r\n?/g, "\n").trim();
+    if (!txt) return [];
+    const lines = txt.split("\n");
+    const blocks = [];
+    let cur = [];
+    let inFence = false;
+    for (let i = 0; i < lines.length; i++) {
+      const ln = lines[i];
+      if (/^\s*```/.test(ln)) {
+        inFence = !inFence;
+        cur.push(ln);
+        continue;
+      }
+      if (!inFence && ln.trim() === "") {
+        if (cur.length) {
+          const joined = cur.join("\n").trim();
+          if (joined) blocks.push(joined);
+          cur = [];
+        }
+        continue;
+      }
+      cur.push(ln);
+    }
+    if (cur.length) {
+      const joined = cur.join("\n").trim();
+      if (joined) blocks.push(joined);
+    }
+    return blocks;
+  }
+
+  function composeLiveTranslatedThinkingDetailed(rawText, targetPref = getPreferredThinkTranslateTarget()) {
+    const blocks = splitLiveThinkBlocks(rawText);
+    if (!blocks.length) {
+      return { text: "", hasAnyTranslated: false, allTranslated: true, needsTranslation: false };
+    }
+    const out = [];
+    let allTranslated = true;
+    let hasAnyTranslated = false;
+    let needsTranslation = false;
+    for (let i = 0; i < blocks.length; i++) {
+      const b = blocks[i];
+      if (isTextAlreadyInTargetLang(b, targetPref)) {
+        out.push(b);
+        continue;
+      }
+      const hit = getCachedThinkingTranslation(b, targetPref);
+      if (hit && hit.translated) {
+        out.push(hit.translated);
+        hasAnyTranslated = true;
+        continue;
+      }
+      const isLast = i === blocks.length - 1;
+      if (
+        isLast &&
+        _liveThinkTr.targetPref === targetPref &&
+        _liveThinkTr.tailTranslated &&
+        _liveThinkTr.tailRawSnapshot &&
+        (b === _liveThinkTr.tailRawSnapshot || b.startsWith(_liveThinkTr.tailRawSnapshot))
+      ) {
+        if (b !== _liveThinkTr.tailRawSnapshot) {
+          allTranslated = false;
+          needsTranslation = true;
+        }
+        out.push(_liveThinkTr.tailTranslated);
+        hasAnyTranslated = true;
+        continue;
+      }
+      const prefixHit = findLiveThinkPrefixTranslation(b, targetPref);
+      if (prefixHit && prefixHit.translated) {
+        out.push(prefixHit.translated);
+        hasAnyTranslated = true;
+        if (b !== prefixHit.raw) {
+          allTranslated = false;
+          needsTranslation = true;
+        }
+        continue;
+      }
+      allTranslated = false;
+      needsTranslation = true;
+      out.push(b);
+    }
+    return {
+      text: out.join("\n\n"),
+      hasAnyTranslated,
+      allTranslated,
+      needsTranslation,
+    };
+  }
+
+  function composeLiveTranslatedThinking(rawText, targetPref = getPreferredThinkTranslateTarget(), opts = {}) {
+    const { onlyIfAllTranslated = false } = opts || {};
+    const detail = composeLiveTranslatedThinkingDetailed(rawText, targetPref);
+    if (!detail.text) return "";
+    if (onlyIfAllTranslated && !detail.allTranslated) return "";
+    return detail.text;
+  }
+
+  function syncLiveThinkTranslateButtonUi(slotEl) {
+    const hostEl = resolveLiveThinkSlotEl(slotEl);
+    if (!hostEl) return;
+    const btn = hostEl.querySelector('.exec-think-translate-btn[data-live-translate="1"]');
+    if (!btn) return;
+    const on = Boolean(_liveThinkTr.enabled);
+    const loadingInitial = Boolean(on && _liveThinkTr.inFlight && !_liveThinkTr.hasAnyTranslated);
+    const syncing = Boolean(on && _liveThinkTr.inFlight && !loadingInitial);
+    btn.dataset.translated = on ? "1" : "0";
+    btn.dataset.loading = loadingInitial ? "1" : "0";
+    btn.classList.toggle("is-active", on);
+    btn.classList.toggle("is-loading", loadingInitial);
+    btn.classList.toggle("is-live-syncing", syncing);
+    const lbl = btn.querySelector(".exec-tr-lbl");
+    if (lbl) {
+      const nextLbl = on
+        ? (loadingInitial ? t("trace.translating") : t("trace.showOriginal"))
+        : t("trace.liveTranslate");
+      if (lbl.textContent !== nextLbl) lbl.textContent = nextLbl;
+    }
+  }
+
+  function renderLiveTranslatedThinkingToDom(slotEl, rawText, animateDelta = true) {
+    const targetSlot = resolveLiveThinkSlotEl(slotEl);
+    if (!targetSlot || !targetSlot.isConnected || !rawText) return;
+    const targetPref = getPreferredThinkTranslateTarget();
+    const composed = composeLiveTranslatedThinkingDetailed(rawText, targetPref);
+    const displayTxt = composed.text;
+    if (!displayTxt) return;
+    _liveThinkTr.hasAnyTranslated = Boolean(composed.hasAnyTranslated);
+    const mdEl = targetSlot.querySelector(".exec-thinking-sec.is-live .exec-think-md");
+    if (mdEl) mdEl.classList.toggle("is-translated", composed.hasAnyTranslated);
+    if (displayTxt !== _liveThinkTr.lastComposed || _liveThink.lastRenderedText !== displayTxt) {
+      _liveThinkTr.lastComposed = composed.hasAnyTranslated ? displayTxt : "";
+      _liveThink.lastRenderedText = displayTxt;
+      _liveThink.lastDomPatchTs = typeof performance !== "undefined" ? performance.now() : Date.now();
+      applyLiveThinkingSliceToDom(targetSlot, displayTxt, displayTxt.length, animateDelta, { skipMaskSync: true });
+      const bodyEl = targetSlot.querySelector(".exec-thinking-sec.is-live .exec-think-body");
+      if (bodyEl) {
+        const maxScroll = Math.max(0, bodyEl.scrollHeight - bodyEl.clientHeight);
+        let effTop = bodyEl.scrollTop;
+        if (!_liveThink.skipBody && !_liveThink.userPausedScroll && maxScroll > 0) {
+          _liveThink.programmaticScrollAt = typeof performance !== "undefined" ? performance.now() : Date.now();
+          bodyEl.scrollTop = maxScroll;
+          _liveThink.scrollFloat = maxScroll;
+          effTop = maxScroll;
+        }
+        applyLiveThinkingEdgeMaskFromMetrics(bodyEl, effTop, maxScroll);
+      }
+    }
+    syncLiveThinkTranslateButtonUi(targetSlot);
+  }
+
+  function pumpLiveThinkingTranslation(slotEl, rawText, opts = {}) {
+    const { force = false } = opts || {};
+    if (!_liveThinkTr.enabled) return;
+    const targetSlot = resolveLiveThinkSlotEl(slotEl);
+    const raw = String(rawText || "").trim();
+    if (!targetSlot || !targetSlot.isConnected || !raw) return;
+
+    const targetPref = getPreferredThinkTranslateTarget();
+    if (_liveThinkTr.targetPref && _liveThinkTr.targetPref !== targetPref) {
+      _liveThinkTr.tailRawSnapshot = "";
+      _liveThinkTr.tailTranslated = "";
+      _liveThinkTr.lastComposed = "";
+      _liveThinkTr.hasAnyTranslated = false;
+      _liveThinkTr.blockPrefixCache = [];
+    }
+    _liveThinkTr.targetPref = targetPref;
+    const rawChanged = raw !== _liveThinkTr.lastRawSeen;
+    if (rawChanged) {
+      _liveThinkTr.consecFailCount = 0;
+    }
+    _liveThinkTr.lastRawSeen = raw;
+
+    const blocks = splitLiveThinkBlocks(raw);
+    if (!blocks.length) return;
+
+    const completedMissing = [];
+    for (let i = 0; i < blocks.length - 1; i++) {
+      const b = blocks[i];
+      if (isTextAlreadyInTargetLang(b, targetPref)) continue;
+      if (!getCachedThinkingTranslation(b, targetPref)) {
+        completedMissing.push(b);
+      }
+    }
+
+    const tail = blocks[blocks.length - 1];
+    const tailInTarget = isTextAlreadyInTargetLang(tail, targetPref);
+    const tailCached = tailInTarget ? { translated: tail, target: targetPref } : getCachedThinkingTranslation(tail, targetPref);
+    const tailAlreadyExact = Boolean(tailInTarget || tailCached || (_liveThinkTr.tailRawSnapshot === tail && _liveThinkTr.tailTranslated));
+    const tailIsFreshParagraph = Boolean(!_liveThinkTr.tailRawSnapshot || !tail.startsWith(_liveThinkTr.tailRawSnapshot));
+    const tailDelta = tailIsFreshParagraph
+      ? tail.length
+      : Math.max(0, tail.length - _liveThinkTr.tailRawSnapshot.length);
+    const now = Date.now();
+    const sinceLastReq = now - (_liveThinkTr.lastReqAt || 0);
+    const tailEndsSentence = /[.!?。！？:：\n]\s*$/.test(tail);
+    const shouldTranslateTail = Boolean(
+      !tailAlreadyExact &&
+      (
+        force ||
+        completedMissing.length > 0 ||
+        (tailIsFreshParagraph && (tail.length >= 16 || (tailEndsSentence && tail.length >= 8))) ||
+        (!_liveThinkTr.tailTranslated && tail.length >= 8) ||
+        tailDelta >= 60 ||
+        (tailDelta >= 12 && (sinceLastReq >= 750 || (tailEndsSentence && sinceLastReq >= 350)))
+      )
+    );
+
+    if (!completedMissing.length && !shouldTranslateTail) {
+      if (!tailAlreadyExact && !_liveThinkTr.inFlight && !_liveThinkTr.timerId) {
+        const waitMs = Math.max(220, 850 - sinceLastReq);
+        _liveThinkTr.timerId = setTimeout(() => {
+          _liveThinkTr.timerId = 0;
+          const slotNow = resolveLiveThinkSlotEl();
+          if (_liveThinkTr.enabled && slotNow && slotNow.isConnected) {
+            pumpLiveThinkingTranslation(slotNow, _liveThink.targetText || _liveThinkTr.lastRawSeen, { force: true });
+          }
+        }, waitMs);
+      }
+      renderLiveTranslatedThinkingToDom(targetSlot, raw, true);
+      return;
+    }
+
+    if (_liveThinkTr.inFlight) {
+      _liveThinkTr.queued = true;
+      return;
+    }
+
+    if (_liveThinkTr.timerId) {
+      clearTimeout(_liveThinkTr.timerId);
+      _liveThinkTr.timerId = 0;
+    }
+
+    // Prioritize visible/newest blocks within a safe char budget so /api/translate stays fast (<500ms)
+    const includeTail = Boolean(!tailAlreadyExact && (shouldTranslateTail || force));
+    const reqItems = [];
+    let charBudget = includeTail ? tail.length : 0;
+    for (let k = completedMissing.length - 1; k >= 0; k--) {
+      if (reqItems.length >= LIVE_THINK_TR_MAX_ITEMS - (includeTail ? 1 : 0)) break;
+      const cand = completedMissing[k];
+      if (reqItems.length > 0 && charBudget + cand.length > LIVE_THINK_TR_MAX_BATCH_CHARS) break;
+      reqItems.unshift(cand);
+      charBudget += cand.length;
+    }
+    if (includeTail) reqItems.push(tail);
+    if (!reqItems.length) {
+      renderLiveTranslatedThinkingToDom(targetSlot, raw, true);
+      return;
+    }
+
+    const myEpoch = _liveThinkTr.epoch;
+    _liveThinkTr.inFlight = true;
+    _liveThinkTr.queued = false;
+    _liveThinkTr.lastReqAt = now;
+    syncLiveThinkTranslateButtonUi(targetSlot);
+
+    apiFetch("/api/translate", {
+      method: "POST",
+      timeoutMs: 25000,
+      body: JSON.stringify({ texts: reqItems, target: targetPref, strict_target: true }),
+    })
+      .then((resp) => {
+        if (myEpoch !== _liveThinkTr.epoch || !_liveThinkTr.enabled) return;
+        if (!resp || resp.ok === false || !Array.isArray(resp.translations)) {
+          throw new Error((resp && resp.error) || t("err.unknown"));
+        }
+        const resolvedTarget = String(resp.target || targetPref);
+        const completedCount = includeTail ? reqItems.length - 1 : reqItems.length;
+        let acceptedAny = false;
+        for (let k = 0; k < completedCount; k++) {
+          const trText = String(resp.translations[k] ?? reqItems[k]);
+          if (!isUntranslatedEchoForTarget(reqItems[k], trText, targetPref)) {
+            setCachedThinkingTranslation(reqItems[k], targetPref, trText, resolvedTarget);
+            rememberLiveThinkPrefix(reqItems[k], trText, targetPref);
+            acceptedAny = true;
+          }
+        }
+        if (includeTail) {
+          const tailTr = String(resp.translations[reqItems.length - 1] ?? tail);
+          if (!isUntranslatedEchoForTarget(tail, tailTr, targetPref)) {
+            _liveThinkTr.tailRawSnapshot = tail;
+            _liveThinkTr.tailTranslated = tailTr;
+            rememberLiveThinkPrefix(tail, tailTr, targetPref);
+            if (tail.length >= 20) {
+              setCachedThinkingTranslation(tail, targetPref, tailTr, resolvedTarget);
+            }
+            acceptedAny = true;
+          }
+        }
+        _liveThinkTr.consecFailCount = acceptedAny ? 0 : (_liveThinkTr.consecFailCount + 1);
+        const latestRaw = String(state.streamThinking || _liveThink.targetText || _liveThinkTr.lastRawSeen || "").trim();
+        const liveSlotNow = resolveLiveThinkSlotEl(targetSlot);
+        if (latestRaw && liveSlotNow && liveSlotNow.isConnected) {
+          renderLiveTranslatedThinkingToDom(liveSlotNow, latestRaw, true);
+        }
+      })
+      .catch((err) => {
+        if (myEpoch !== _liveThinkTr.epoch || !_liveThinkTr.enabled) return;
+        _liveThinkTr.consecFailCount += 1;
+        const errNow = Date.now();
+        if (errNow - (_liveThinkTr.lastErrorToastAt || 0) > 60000) {
+          _liveThinkTr.lastErrorToastAt = errNow;
+          showToast(t("trace.translateFail", { err: (err && err.message) || t("err.unknown") }));
+        }
+      })
+      .finally(() => {
+        if (myEpoch !== _liveThinkTr.epoch) return;
+        _liveThinkTr.inFlight = false;
+        const liveSlotNow = resolveLiveThinkSlotEl(targetSlot);
+        syncLiveThinkTranslateButtonUi(liveSlotNow);
+        if (!_liveThinkTr.enabled || !liveSlotNow || !liveSlotNow.isConnected) return;
+        const latestRaw = String(state.streamThinking || _liveThink.targetText || "").trim();
+        if (!latestRaw) return;
+        const detailNow = composeLiveTranslatedThinkingDetailed(latestRaw, targetPref);
+        const hasMoreWork = Boolean(
+          _liveThinkTr.queued ||
+          latestRaw !== _liveThinkTr.lastRawSeen ||
+          (detailNow.needsTranslation && _liveThinkTr.consecFailCount < 2)
+        );
+        if (hasMoreWork) {
+          _liveThinkTr.queued = false;
+          if (!_liveThinkTr.timerId) {
+            const delayMs = _liveThinkTr.consecFailCount >= 2 ? 12000 : (_liveThinkTr.consecFailCount >= 1 ? 2500 : 280);
+            _liveThinkTr.timerId = setTimeout(() => {
+              _liveThinkTr.timerId = 0;
+              const slotLater = resolveLiveThinkSlotEl();
+              if (_liveThinkTr.enabled && slotLater && slotLater.isConnected) {
+                const fresh = String(state.streamThinking || _liveThink.targetText || "").trim();
+                if (fresh) pumpLiveThinkingTranslation(slotLater, fresh, { force: false });
+              }
+            }, delayMs);
+          }
+        }
+      });
+  }
+
+  function toggleLiveThinkingTranslate(slotEl, btnEl) {
+    const targetSlot = resolveLiveThinkSlotEl(slotEl || btnEl?.closest(".stream-think-slot"));
+    if (!targetSlot) return;
+    haptic("light");
+    const nextOn = !_liveThinkTr.enabled;
+    _liveThinkTr.enabled = nextOn;
+    state.liveThinkTranslatePref = nextOn;
+    state.liveThinkTranslateUserSet = true;
+    persistConfig();
+    if (_liveThinkTr.timerId) {
+      clearTimeout(_liveThinkTr.timerId);
+      _liveThinkTr.timerId = 0;
+    }
+    _liveThinkTr.epoch += 1;
+    _liveThinkTr.inFlight = false;
+    _liveThinkTr.queued = false;
+    _liveThinkTr.consecFailCount = 0;
+
+    const liveThinking = String(state.streamThinking || _liveThink.targetText || "").trim();
+    if (nextOn) {
+      // Auto-expand live thinking group if collapsed
+      const groupEl = targetSlot.querySelector(".exec-thinking-sec.is-live");
+      if (groupEl && groupEl.classList.contains("is-collapsed")) {
+        groupEl.classList.remove("is-collapsed");
+        if (state.streamTraceUi?.closedGroups) state.streamTraceUi.closedGroups.delete("thinking");
+        const headBtn = groupEl.querySelector(":scope > .exec-group-head-row > .exec-group-head");
+        const grid = groupEl.querySelector(":scope > .exec-collapse-grid");
+        if (headBtn) headBtn.setAttribute("aria-expanded", "true");
+        if (grid) grid.setAttribute("aria-hidden", "false");
+        _liveThink.skipBody = false;
+      }
+      if (_liveThink.rafId) {
+        cancelAnimationFrame(_liveThink.rafId);
+        _liveThink.rafId = 0;
+      }
+      _liveThinkTr.lastComposed = "";
+      _liveThinkTr.hasAnyTranslated = false;
+      if (liveThinking) {
+        const preDetail = composeLiveTranslatedThinkingDetailed(liveThinking, getPreferredThinkTranslateTarget());
+        _liveThinkTr.hasAnyTranslated = Boolean(preDetail.hasAnyTranslated);
+        if (preDetail.hasAnyTranslated || !preDetail.needsTranslation) {
+          renderLiveTranslatedThinkingToDom(targetSlot, liveThinking, false);
+        }
+        pumpLiveThinkingTranslation(targetSlot, liveThinking, { force: true });
+      } else {
+        syncLiveThinkTranslateButtonUi(targetSlot);
+      }
+      showToast(t("trace.liveTranslateOnToast"));
+    } else {
+      _liveThinkTr.lastComposed = "";
+      _liveThinkTr.hasAnyTranslated = false;
+      const mdEl = targetSlot.querySelector(".exec-thinking-sec.is-live .exec-think-md");
+      if (mdEl) mdEl.classList.remove("is-translated");
+      syncLiveThinkTranslateButtonUi(targetSlot);
+      if (liveThinking) {
+        _liveThink.lastRenderedText = "";
+        driveLiveThinkingReveal(targetSlot, liveThinking, { skipBody: false, snapNow: true });
+      }
+      showToast(t("trace.liveTranslateOffToast"));
+    }
+  }
+
+  function autoTranslateThinkingGroupButton(thinkTranslateGroupBtn, opts = {}) {
+    const { silentToast = false, strictTarget = true } = opts || {};
+    if (!thinkTranslateGroupBtn || thinkTranslateGroupBtn.dataset.loading === "1") return;
+    const groupEl = thinkTranslateGroupBtn.closest(".exec-group");
+    if (!groupEl) return;
+    const mdEls = Array.from(groupEl.querySelectorAll(".exec-think-md[data-think-id]"));
+    if (!mdEls.length) return;
+    const rawTexts = mdEls.map((el) => thinkingTextStore.get(el.dataset.thinkId || "") || "");
+    if (!rawTexts.some(Boolean)) return;
+
+    const lblEl = thinkTranslateGroupBtn.querySelector(".exec-tr-lbl");
+    const groupPreviewEl = groupEl.querySelector(":scope > .exec-group-head-row .exec-group-preview");
+    thinkTranslateGroupBtn.dataset.loading = "1";
+    thinkTranslateGroupBtn.classList.add("is-loading");
+    if (lblEl) lblEl.textContent = t("trace.translating");
+
+    translateThinkingItemsBatch(rawTexts, { strictTarget })
+      .then((results) => {
+        if (!groupEl.isConnected) return;
+        let resolvedTarget = "";
+        results.forEach((res, idx) => {
+          const mdEl = mdEls[idx];
+          if (!mdEl || !res || !res.translated) return;
+          if (!resolvedTarget && res.target) resolvedTarget = res.target;
+          mdEl.innerHTML = renderMarkdownCached(res.translated);
+          mdEl.classList.add("is-translated");
+          const stepItem = mdEl.closest(".exec-think-step-item");
+          if (stepItem) {
+            const prevEl = stepItem.querySelector(":scope > .exec-think-step-head .exec-think-step-preview");
+            if (prevEl) prevEl.textContent = extractThinkingPreviewSnippet(res.translated, 82);
+            const sBtn = stepItem.querySelector(".exec-think-step-translate-btn");
+            if (sBtn) {
+              sBtn.dataset.translated = "1";
+              sBtn.classList.add("is-active");
+              const sLbl = sBtn.querySelector(".exec-tr-lbl");
+              if (sLbl) sLbl.textContent = t("trace.showOriginal");
+            }
+          }
+        });
+        if (groupPreviewEl && results[0] && results[0].translated) {
+          groupPreviewEl.textContent = extractThinkingPreviewSnippet(results[0].translated, 76);
+        }
+        thinkTranslateGroupBtn.dataset.translated = "1";
+        thinkTranslateGroupBtn.classList.add("is-active");
+        if (lblEl) lblEl.textContent = t("trace.showOriginal");
+        if (!silentToast) {
+          showToast(resolvedTarget.toLowerCase().startsWith("en") ? t("trace.translatedEnToast") : t("trace.translatedToast"));
+        }
+      })
+      .catch((err) => {
+        if (lblEl) lblEl.textContent = t("trace.translate");
+        if (!silentToast) {
+          showToast(t("trace.translateFail", { err: (err && err.message) || t("err.unknown") }));
+        }
+      })
+      .finally(() => {
+        thinkTranslateGroupBtn.dataset.loading = "0";
+        thinkTranslateGroupBtn.classList.remove("is-loading");
+      });
+  }
+
+  function resetLiveThinkingReveal(opts = {}) {
     if (_liveThink.rafId) {
       cancelAnimationFrame(_liveThink.rafId);
       _liveThink.rafId = 0;
@@ -12225,6 +14211,10 @@
     _liveThink.scrollFloat = -1;
     _liveThink.slotEl = null;
     _liveThink.skipBody = false;
+    resetLiveThinkingTranslate({
+      keepEnabled: isLiveThinkTranslatePreferred(),
+      keepPrefixCache: Boolean(opts && opts.keepPrefixCache),
+    });
   }
 
   function applyLiveThinkingEdgeMaskFromMetrics(bodyEl, scrollTop, maxScroll) {
@@ -12435,7 +14425,7 @@
 
   function stepLiveThinkingFrame(now) {
     _liveThink.rafId = 0;
-    if (document.hidden) {
+    if (document.hidden || _liveThinkTr.enabled) {
       _liveThink.lastFrameTs = 0;
       return;
     }
@@ -12564,6 +14554,10 @@
     if (!target || !_liveThink.slotEl || !_liveThink.slotEl.isConnected) return;
     _liveThink.revealedLen = target.length;
     _liveThink.revealedFloat = target.length;
+    if (_liveThinkTr.enabled) {
+      renderLiveTranslatedThinkingToDom(_liveThink.slotEl, target, false);
+      return;
+    }
     if (_liveThink.lastRenderedText !== target) {
       _liveThink.lastRenderedText = target;
       _liveThink.lastDomPatchTs = typeof performance !== "undefined" ? performance.now() : Date.now();
@@ -12588,19 +14582,41 @@
     if (!slotEl || !liveThinking) return;
     const prevTarget = _liveThink.targetText || "";
     const diverged = Boolean(prevTarget && !liveThinking.startsWith(prevTarget));
-    if (diverged || _liveThink.slotEl !== slotEl) {
+    const slotChanged = _liveThink.slotEl !== slotEl;
+    if (diverged || slotChanged) {
       _liveThink.revealedLen = 0;
       _liveThink.revealedFloat = 0;
       _liveThink.lastRenderedText = "";
       _liveThink.lastDomPatchTs = 0;
       _liveThink.scrollFloat = -1;
-      const mdEl = slotEl.querySelector(".exec-thinking-sec.is-live .exec-think-md");
-      if (mdEl) mdEl.innerHTML = "";
+      if (!_liveThinkTr.enabled || slotChanged) {
+        const mdEl = slotEl.querySelector(".exec-thinking-sec.is-live .exec-think-md");
+        if (mdEl) mdEl.innerHTML = "";
+      }
     }
     const wasSkipped = _liveThink.skipBody;
     _liveThink.slotEl = slotEl;
     _liveThink.targetText = liveThinking;
     _liveThink.skipBody = Boolean(skipBody);
+
+    if (_liveThinkTr.enabled) {
+      if (_liveThink.rafId) {
+        cancelAnimationFrame(_liveThink.rafId);
+        _liveThink.rafId = 0;
+      }
+      _liveThink.lastFrameTs = 0;
+      _liveThink.revealedLen = liveThinking.length;
+      _liveThink.revealedFloat = liveThinking.length;
+      if (skipBody) {
+        syncLiveThinkTranslateButtonUi(slotEl);
+        return;
+      }
+      const preDetail = composeLiveTranslatedThinkingDetailed(liveThinking, getPreferredThinkTranslateTarget());
+      _liveThinkTr.hasAnyTranslated = Boolean(preDetail.hasAnyTranslated);
+      pumpLiveThinkingTranslation(slotEl, liveThinking, { force: Boolean(snapNow || diverged || (wasSkipped && !skipBody)) });
+      renderLiveTranslatedThinkingToDom(slotEl, liveThinking, !snapNow);
+      return;
+    }
 
     const reducedMotion = Boolean(
       typeof window !== "undefined" &&
@@ -12651,6 +14667,13 @@
     _lastStreamRenderAt = Date.now();
     const sRow = $("streaming-row");
     if (!sRow) return;
+    // Snapshot bottom-follow intent BEFORE mutating #streaming-row DOM height so large
+    // tool/thinking/markdown bursts never falsely breach the post-mutation nearBottom check,
+    // while honoring explicit small upward scrolls (state.isPinnedToBottom === false).
+    const chatScrollEl = $("chat-scroll");
+    const shouldFollowBottom = !skipAutoScroll && !state.chatUserDraggingUp && Boolean(
+      state.isPinnedToBottom || (isChatNearBottom(chatScrollEl, 24) && (Date.now() - state.lastUserScrollUpAt > 400))
+    );
     const tools = dedupeToolsList(state.streamTools || []);
     const grouped = groupNormalizedTraceTools(tools);
     const liveThinking = String(state.streamThinking || "").trim();
@@ -12677,7 +14700,8 @@
     const ixSig = liveIxs.map((x) => `${x.id}:${x.status}:${x.decision || ""}`).join("|");
 
     const streamAvatarMeta = getModelAvatarMeta(state.selectedModel);
-    const streamThinkLbl = I18N.isEn() ? "Thinking" : "思考中";
+    const isGeminiWebLive = isGeminiWebModelId(state.selectedModel) || state.streamProvider === "gemini_web";
+    const streamThinkLbl = isGeminiWebLive ? t("gweb.liveBadge") : (I18N.isEn() ? "Thinking" : "思考中");
     let flowEl = sRow.querySelector('[data-stream-flow="1"]');
     if (!flowEl) {
       sRow.innerHTML = `
@@ -12788,7 +14812,7 @@
         if (thinkSlot) {
           if (!liveThinking) {
             if (thinkSlot.innerHTML !== "") {
-              resetLiveThinkingReveal();
+              resetLiveThinkingReveal({ keepPrefixCache: Boolean(state.streaming) });
               thinkSlot.innerHTML = "";
               thinkSlot.dataset.liveThinkLang = "";
             }
@@ -12849,8 +14873,10 @@
         ixSlot.innerHTML = liveIxs.map((ix) => renderInteractionCardHtml(ix)).join("");
       }
     }
-    if (!skipAutoScroll) {
-      scrollToBottom(false);
+    if (shouldFollowBottom && !state.chatUserDraggingUp) {
+      scrollToBottomInstant();
+    } else if (chatScrollEl) {
+      syncScrollUiFast(chatScrollEl);
     }
   }
 
@@ -13397,7 +15423,7 @@
       const dispTitle = resolveConvDisplayTitle(c.id, c.title);
       const d = state.drafts[c.id];
       const dTag = hasDraftContent(d) ? `${(d.text || "").length}:${(d.attachments || []).length}` : "";
-      listFp += `${c.id}:${dispTitle || ""}:${c.preview || ""}:${c.status || ""}:${c.waitingInteraction ? 1 : 0}:${c.pinned ? 1 : 0}:${c.archived ? 1 : 0}:${c.source || ""}:${c.subSource || ""}:${c.hasMobile ? 1 : 0}:${dTag}|`;
+      listFp += `${c.id}:${dispTitle || ""}:${c.preview || ""}:${c.status || ""}:${c.waitingInteraction ? 1 : 0}:${c.pinned ? 1 : 0}:${c.archived ? 1 : 0}:${c.source || ""}:${c.subSource || ""}:${c.provider || ""}:${c.model || ""}:${c.hasMobile ? 1 : 0}:${dTag}|`;
     }
     const wantSwap = Boolean(opts.animateSwap || _pendingConvListSwapAnim);
     if (listFp === state.lastConvListFp && !wantSwap) {
@@ -13453,11 +15479,16 @@
     const renderConvRow = (c) => {
       const act = c.id === state.currentCid ? "active" : "";
       const archCls = c.archived ? " is-archived" : "";
+      const isGeminiWebConv = c.provider === "gemini_web" || isGeminiWebModelId(c.model);
       let badge = "";
       if (c.waitingInteraction) {
         badge = `<span class="ci-badge wait">${escHtml(t("drawer.badgeWaiting"))}</span>`;
       } else if (c.status === "running") {
-        badge = `<span class="ci-badge run">${escHtml(t("drawer.badgeRun"))}</span>`;
+        badge = isGeminiWebConv
+          ? `<span class="ci-badges"><span class="ci-badge gweb">${escHtml(t("drawer.badgeGeminiWeb"))}</span><span class="ci-badge run">${escHtml(t("drawer.badgeRun"))}</span></span>`
+          : `<span class="ci-badge run">${escHtml(t("drawer.badgeRun"))}</span>`;
+      } else if (isGeminiWebConv) {
+        badge = `<span class="ci-badge gweb">${escHtml(t("drawer.badgeGeminiWeb"))}</span>`;
       } else if (c.source === "external") {
         badge = `<span class="ci-badge ext">${escHtml(t("drawer.badgeExt"))}</span>`;
       } else if (c.subSource === "qq_dm") {
@@ -13894,11 +15925,16 @@
 
     // Never let a background silent refresh preempt or abort an already in-flight load for the same conversation.
     if (!switching && silent && !userPicked && state.openConvInFlightCid === cid) {
+      const prevCallbacks = (state.openConvQueuedRefresh && Array.isArray(state.openConvQueuedRefresh.callbacks))
+        ? state.openConvQueuedRefresh.callbacks.slice()
+        : [];
+      if (typeof opts.onAfterSync === "function") prevCallbacks.push(opts.onAfterSync);
       state.openConvQueuedRefresh = {
         cid,
         bypassEtag: Boolean(bypassEtag || (state.openConvQueuedRefresh && state.openConvQueuedRefresh.bypassEtag)),
+        callbacks: prevCallbacks,
       };
-      return;
+      return { ok: false, queued: true };
     }
 
     const prevKey = currentDraftKey();
@@ -13917,6 +15953,8 @@
       saveCurrentDraft(prevKey);
       state.currentCid = cid;
       state.currentConv = null;
+      state.autoTranslateFinishedCid = "";
+      state.autoTranslateFinishedAt = 0;
       state.streaming = false;
       clearLiveStreamBuffers();
       state.lastRenderedConvFp = "";
@@ -13943,6 +15981,7 @@
       state.swarmLastRenderFp = "";
       state.swarmLastError = "";
       state.swarmFetchSeq += 1;
+      state.lastSentOptimisticTurn = null;
       state.openConvLoadError = null;
       state.convCacheViewingCid = "";
       state.convCacheSyncingCid = "";
@@ -13967,9 +16006,8 @@
         state.convCacheHttpSyncedCid = "";
         state.convCacheSyncError = false;
         state.convCacheUserScrolled = false;
-        if ((!silent || userPicked) && cachedConv.model) {
-          state.selectedModel = cachedConv.model;
-          updateModelPill();
+        if ((!silent || userPicked) && (cachedConv.model || cachedConv.activeRun?.model)) {
+          applyConversationModelSelection(cachedConv, { cid, hostId: cacheHostId, fromCache: true });
         }
         setCurrentContext(cachedConv.context_window || null);
         if (cachedConv.swarm_summary && typeof cachedConv.swarm_summary === "object") {
@@ -13977,6 +16015,17 @@
         }
       } else {
         state.openConvLoadingCid = (!silent || userPicked) ? cid : "";
+        if (!silent || userPicked) {
+          const listedItem = (state.conversations || []).find((c) => c && c.id === cid);
+          if (listedItem && listedItem.model) {
+            applyConversationModelSelection(listedItem, { cid, hostId: cacheHostId, fromCache: true });
+          } else {
+            const localHint = getLocalConvModelHint(cacheHostId, cid);
+            if (localHint && localHint.model) {
+              applyConversationModelSelection(localHint, { cid, hostId: cacheHostId, fromCache: true });
+            }
+          }
+        }
       }
 
       renderQueueTray();
@@ -14075,6 +16124,7 @@
           state.convCacheHttpSyncedCid = cid;
           if (state.convCacheViewingCid === cid && (state.wsConnected || state.connPhase !== "connecting")) {
             state.convCacheViewingCid = "";
+            state.convCacheUserScrolled = false;
           }
           updateSidecarHeaderActions();
           updateSendButton();
@@ -14092,7 +16142,34 @@
       }
       if (!nextConv.id) nextConv.id = cid;
       if (!Array.isArray(nextConv.messages)) nextConv.messages = [];
+      const resolvedServerModel = resolveConversationModelSelection(nextConv, {
+        cid,
+        hostId: cacheHostId,
+        fromServer: true,
+      });
+      if (resolvedServerModel && resolvedServerModel.model) {
+        nextConv.model = resolvedServerModel.model;
+        if (resolvedServerModel.hasAuthoritativeOrch || resolvedServerModel.isOrch) {
+          nextConv.orchestratorPlanner = resolvedServerModel.isOrch ? resolvedServerModel.planner : "";
+          nextConv.orchestratorExecutor = resolvedServerModel.isOrch ? resolvedServerModel.executor : "";
+        } else {
+          delete nextConv.orchestratorPlanner;
+          delete nextConv.orchestratorExecutor;
+        }
+        nextConv._orchAuthoritative = Boolean(resolvedServerModel.hasAuthoritativeOrch);
+      }
       saveConvToLocalCache(cacheHostId, cid, nextConv);
+
+      const rawServerMessages = nextConv.messages.slice();
+      if (
+        state.lastSentOptimisticTurn &&
+        (!state.lastSentOptimisticTurn.cid ||
+          state.lastSentOptimisticTurn.cid === cid ||
+          (nextConv.canonical_cid && state.lastSentOptimisticTurn.cid === nextConv.canonical_cid)) &&
+        _isTurnPersistedInMessages(rawServerMessages, state.lastSentOptimisticTurn)
+      ) {
+        state.lastSentOptimisticTurn = null;
+      }
 
       const nextRunning = Boolean(nextConv.activeRun && nextConv.activeRun.running);
       if (state.apiEtagStreaming) {
@@ -14172,9 +16249,8 @@
       if (autoFollow || (SIDECAR && cid === getSidecarConversationId())) {
         state.sidecarAutoFollowed = true;
       }
-      if ((!silent || switching || userPicked) && nextConv.model) {
-        state.selectedModel = nextConv.model;
-        updateModelPill();
+      if ((!silent || switching || userPicked) && (nextConv.model || (nextConv.activeRun && nextConv.activeRun.model))) {
+        applyConversationModelSelection(nextConv, { cid, hostId: cacheHostId, fromServer: true });
       }
       if (nextRunning) {
         const ar = nextConv.activeRun;
@@ -14279,24 +16355,37 @@
       ) {
         if (state.convCacheViewingCid === cid && (state.wsConnected || state.connPhase !== "connecting" || nextRunning)) {
           state.convCacheViewingCid = "";
+          state.convCacheUserScrolled = false;
         }
         if (nextRunning) {
-          updateStreamingRow({ skipAutoScroll: !isChatNearBottom($("chat-scroll"), 120) });
+          const chatEl = $("chat-scroll");
+          const keepFollowing = Boolean(
+            !state.chatUserDraggingUp && (
+              state.isPinnedToBottom ||
+              (isChatNearBottom(chatEl, 24) && (Date.now() - state.lastUserScrollUpAt > 400))
+            )
+          );
+          updateStreamingRow({ skipAutoScroll: !keepFollowing });
         }
         updateSidecarHeaderActions();
         updateSendButton();
-        return;
+        const syncRes = { ok: true, conv: nextConv, rawMessages: rawServerMessages };
+        if (typeof opts.onAfterSync === "function") {
+          try { opts.onAfterSync(syncRes); } catch (_) {}
+        }
+        return syncRes;
       }
 
       const userStartedReadingCached = Boolean(
         usedLocalCache &&
-        (state.convCacheUserScrolled || !isChatNearBottom($("chat-scroll"), 110))
+        (state.convCacheUserScrolled || (!state.isPinnedToBottom && !isChatNearBottom($("chat-scroll"), 110)))
       );
       const shouldPreserveScroll = Boolean(
         userStartedReadingCached || (silent && !switching && !userPicked && alreadyRendered)
       );
       if (state.convCacheViewingCid === cid && (state.wsConnected || state.connPhase !== "connecting" || nextRunning)) {
         state.convCacheViewingCid = "";
+        state.convCacheUserScrolled = false;
       }
       renderConversation({
         preserveScroll: shouldPreserveScroll,
@@ -14305,6 +16394,11 @@
       if (!silent || switching || userPicked) {
         renderConvList();
       }
+      const syncRes = { ok: true, conv: nextConv, rawMessages: rawServerMessages };
+      if (typeof opts.onAfterSync === "function") {
+        try { opts.onAfterSync(syncRes); } catch (_) {}
+      }
+      return syncRes;
     } catch (e) {
       if (reqSeq !== state.openConvSeq) return;
       if (e && e.isExternalAbort) return;
@@ -14318,8 +16412,20 @@
         state.convCacheSyncError = true;
         updateSendButton();
       }
+      let fellBackToNew = false;
       if (state.currentCid === cid && stillEmpty && !state.streaming) {
         if (silent && !userPicked && !hadExplicitLoadError) {
+          fellBackToNew = true;
+          const prevDraftKeyForFb = currentDraftKey();
+          const hasLiveComposerContent = Boolean(
+            prevDraftKeyForFb === cid &&
+            (($("prompt-input") && $("prompt-input").value.trim()) || state.attachments.length > 0)
+          );
+          if (hasLiveComposerContent) {
+            saveCurrentDraft(NEW_DRAFT_KEY);
+            delete state.drafts[cid];
+            persistHostDrafts();
+          }
           state.currentCid = "";
           state.currentConv = null;
           state.openConvLoadError = null;
@@ -14345,6 +16451,11 @@
       if (!silent && stillEmpty) {
         showToast(t("toast.loadConvFail", { err: (e && e.message) || t("err.unknown") }));
       }
+      const errRes = { ok: false, fallbackToNew: fellBackToNew, rawMessages: [] };
+      if (typeof opts.onAfterSync === "function") {
+        try { opts.onAfterSync(errRes); } catch (_) {}
+      }
+      return errRes;
     } finally {
       if (state.openConvAbort === ctrl) {
         state.openConvAbort = null;
@@ -14360,9 +16471,16 @@
         const queued = state.openConvQueuedRefresh;
         state.openConvQueuedRefresh = null;
         if (queued && queued.cid === cid && state.currentCid === cid && !String(cid).startsWith("pending-") && !state.openConvLoadError) {
+          const queuedCbs = Array.isArray(queued.callbacks) ? queued.callbacks : [];
           setTimeout(() => {
             if (state.currentCid === cid && !String(cid).startsWith("pending-") && state.openConvInFlightCid !== cid) {
-              openConversation(cid, { silent: true, bypassEtag: Boolean(queued.bypassEtag) });
+              openConversation(cid, {
+                silent: true,
+                bypassEtag: Boolean(queued.bypassEtag),
+                onAfterSync: queuedCbs.length
+                  ? (res) => queuedCbs.forEach((fn) => { try { fn(res); } catch (_) {} })
+                  : undefined,
+              });
             }
           }, queued.bypassEtag ? 60 : (state.streaming ? 650 : 350));
         }
@@ -14417,8 +16535,15 @@
       state.swarmLastRenderFp = "";
       state.swarmLastError = "";
       state.swarmFetchSeq += 1;
+      state.lastSentOptimisticTurn = null;
       state.streaming = false;
       clearLiveStreamBuffers();
+      if (state.newChatModel) {
+        state.selectedModel = state.newChatModel;
+      }
+      state.orchestratorPlanner = state.newChatOrchPlanner || "";
+      state.orchestratorExecutor = state.newChatOrchExecutor || "";
+      updateModelPill();
       renderQueueTray();
       updateContextPill();
       updateSwarmTopbarPill();
@@ -14433,6 +16558,7 @@
       state.steeringQueueIds.clear();
       state.steeringInFlightIds.clear();
       state.activeRunId = "";
+      state.lastSentOptimisticTurn = null;
       state.currentContext = null;
       state.currentSwarmSummary = null;
       state.currentSwarm = null;
@@ -14497,6 +16623,15 @@
       renderAttachTray();
 
       const targetCid = state.currentCid;
+      const sentModelQ = state.selectedModel;
+      const sentOrchQ = getActiveOrchestratorPayload(sentModelQ);
+      setLocalConvModelHint(
+        state.activeHostId || "default",
+        targetCid,
+        sentModelQ,
+        sentOrchQ.orchestrator_planner || "",
+        sentOrchQ.orchestrator_executor || ""
+      );
       invalidateConvEtag(targetCid);
       if (normalizedMode === "interrupt") {
         state.interruptPendingUntil = Date.now() + 4500;
@@ -14508,8 +16643,9 @@
           body: JSON.stringify({
             conversation_id: targetCid,
             prompt: text,
-            model: state.selectedModel,
-            ...getActiveOrchestratorPayload(state.selectedModel),
+            model: sentModelQ,
+            ...sentOrchQ,
+            ...(isGeminiWebModelId(sentModelQ) ? { gemini_web_use_mcp: getEffectiveGeminiWebUseMcp() } : {}),
             attachments: attPaths,
             swarm_mode: state.swarmMode,
             offload_mode: state.offloadMode,
@@ -14545,6 +16681,9 @@
               }
               clearLiveStreamBuffers();
               if (state.currentConv) {
+                const prevUserCntQ = Array.isArray(state.currentConv.messages)
+                  ? state.currentConv.messages.filter((m) => m && m.role === "user" && !m._optimisticActiveRun && !m._justSent).length
+                  : 0;
                 ensureActiveRunUserMessage(state.currentConv, {
                   prompt: text,
                   attachments: prevAttachments,
@@ -14552,6 +16691,13 @@
                   queueId: res.queue_id,
                   animate: true,
                 });
+                state.lastSentOptimisticTurn = {
+                  cid: targetCid,
+                  text,
+                  attachments: normalizeAttachmentsList(prevAttachments),
+                  sentAt: Date.now(),
+                  prevUserCount: prevUserCntQ,
+                };
               }
               triggerSendButtonBounce();
               state.streaming = true;
@@ -14576,6 +16722,9 @@
               }
               clearLiveStreamBuffers();
               if (state.currentConv) {
+                const prevUserCntI = Array.isArray(state.currentConv.messages)
+                  ? state.currentConv.messages.filter((m) => m && m.role === "user" && !m._optimisticActiveRun && !m._justSent).length
+                  : 0;
                 ensureActiveRunUserMessage(state.currentConv, {
                   prompt: text,
                   attachments: prevAttachments,
@@ -14583,6 +16732,13 @@
                   queueId: res.queue_id,
                   animate: true,
                 });
+                state.lastSentOptimisticTurn = {
+                  cid: targetCid,
+                  text,
+                  attachments: normalizeAttachmentsList(prevAttachments),
+                  sentAt: Date.now(),
+                  prevUserCount: prevUserCntI,
+                };
               }
               triggerSendButtonBounce();
               state.streaming = true;
@@ -14636,18 +16792,31 @@
         id: state.currentCid || "",
         title: text.slice(0, 36) || (prevAttachments[0]?.name || t("chat.newConvTitle")),
         source: "mobile",
+        provider: isGeminiWebModelId(state.selectedModel) ? "gemini_web" : "",
         messages: [],
         deliverables: [],
       };
     }
     const targetConv = state.currentConv;
+    const prevPersistedUserCount = Array.isArray(targetConv.messages)
+      ? targetConv.messages.filter((m) => m && m.role === "user" && !m._optimisticActiveRun && !m._justSent).length
+      : 0;
     const optimisticMsg = {
       role: "user",
       text: text,
       attachments: prevAttachments,
       time: new Date().toISOString(),
+      _optimisticActiveRun: true,
     };
     markMessageJustSent(optimisticMsg);
+    const optimisticTurnRecord = {
+      cid: state.currentCid || "",
+      text: text,
+      attachments: normalizeAttachmentsList(prevAttachments),
+      sentAt: Date.now(),
+      prevUserCount: prevPersistedUserCount,
+    };
+    state.lastSentOptimisticTurn = optimisticTurnRecord;
     triggerSendButtonBounce();
     targetConv.messages.push(optimisticMsg);
     delete state.drafts[sendDraftKey];
@@ -14670,14 +16839,41 @@
     }
     renderConversation();
 
+    const sentModel = state.selectedModel;
+    const sentOrch = getActiveOrchestratorPayload(sentModel);
+    const sentIsNewChat = !state.currentCid;
+    const sentHostId = state.activeHostId || "default";
+    if (sentIsNewChat) {
+      state.newChatModel = sentModel;
+      if (isOrchestratorModelId(sentModel)) {
+        state.newChatOrchPlanner = sentOrch.orchestrator_planner || "";
+        state.newChatOrchExecutor = sentOrch.orchestrator_executor || "";
+      }
+      persistConfig();
+    } else {
+      setLocalConvModelHint(
+        sentHostId,
+        state.currentCid,
+        sentModel,
+        sentOrch.orchestrator_planner || "",
+        sentOrch.orchestrator_executor || ""
+      );
+    }
+    if (targetConv) {
+      targetConv.model = sentModel;
+      targetConv.orchestratorPlanner = sentOrch.orchestrator_planner || "";
+      targetConv.orchestratorExecutor = sentOrch.orchestrator_executor || "";
+    }
+
     try {
       const res = await apiFetch("/api/chat/send", {
         method: "POST",
         body: JSON.stringify({
           conversation_id: state.currentCid || "__new__",
           prompt: text,
-          model: state.selectedModel,
-          ...getActiveOrchestratorPayload(state.selectedModel),
+          model: sentModel,
+          ...sentOrch,
+          ...(isGeminiWebModelId(sentModel) ? { gemini_web_use_mcp: getEffectiveGeminiWebUseMcp() } : {}),
           attachments: attPaths,
           swarm_mode: state.swarmMode,
           offload_mode: state.offloadMode,
@@ -14689,12 +16885,24 @@
       });
       state.lastClientMsgKey = "";
       state.lastClientMsgId = "";
+      if (res && res.conversation_id) {
+        setLocalConvModelHint(
+          sentHostId,
+          res.conversation_id,
+          sentModel,
+          sentOrch.orchestrator_planner || "",
+          sentOrch.orchestrator_executor || ""
+        );
+      }
       if (sendSeq === state.openConvSeq) {
         if (res.queued === true && !res.deduplicated) {
           // Race condition: another device started streaming right before our normal send
           const msgIdx = targetConv.messages.lastIndexOf(optimisticMsg);
           if (msgIdx !== -1) {
             targetConv.messages.splice(msgIdx, 1);
+          }
+          if (state.lastSentOptimisticTurn === optimisticTurnRecord) {
+            state.lastSentOptimisticTurn = null;
           }
           if (Array.isArray(res.queue)) {
             setCurrentQueue(res.queue);
@@ -14715,6 +16923,12 @@
           if (state.currentConv) state.currentConv.id = nextCid;
           if (state.renderedConvCid === "__anon__" || (prevCid && state.renderedConvCid === prevCid)) {
             state.renderedConvCid = nextCid;
+          }
+          if (
+            state.lastSentOptimisticTurn &&
+            (!state.lastSentOptimisticTurn.cid || state.lastSentOptimisticTurn.cid === prevCid)
+          ) {
+            state.lastSentOptimisticTurn.cid = nextCid;
           }
           updateSidecarHeaderActions();
         }
@@ -14744,6 +16958,9 @@
       if (msgIdx !== -1) {
         targetConv.messages.splice(msgIdx, 1);
       }
+      if (state.lastSentOptimisticTurn === optimisticTurnRecord) {
+        state.lastSentOptimisticTurn = null;
+      }
       setConvError(
         sendDraftKey,
         buildErrorCardRecord(
@@ -14754,6 +16971,8 @@
             attachments: prevAttachments,
             model: state.selectedModel,
             swarmMode: state.swarmMode,
+            errorCode: (e && e.data && e.data.error_code) || (e && e.errorCode) || "",
+            hint: (e && e.data && e.data.hint) || "",
           }
         )
       );
@@ -14789,10 +17008,11 @@
 
   async function stopCurrentRun(opts = {}) {
     const silentToast = Boolean(opts && opts.silentToast === true);
-    if (!state.streaming || !state.currentCid) return false;
+    const force = Boolean(opts && opts.force === true);
+    const targetCid = (opts && typeof opts.cid === "string" && opts.cid) ? opts.cid : state.currentCid;
+    if ((!state.streaming && !force) || !targetCid) return false;
     haptic("light");
     try {
-      const targetCid = state.currentCid;
       const prevRunId = state.activeRunId;
       const res = await apiFetch(`/api/chat/cancel/${encodeURIComponent(targetCid)}`, { method: "POST" });
       cancelScheduledStreamingRowUpdate();
@@ -15174,6 +17394,14 @@
       const data = await apiFetch("/api/models");
       if (reqHostId !== (state.activeHostId || "default")) return;
       state.models = data.groups || [];
+      if (data && data.gemini_web && typeof data.gemini_web === "object") {
+        state.geminiWebMeta = data.gemini_web;
+        if (data.gemini_web.daemon_online) {
+          state.offloadAvailable = true;
+          state.offloadInstalled = true;
+        }
+        syncSettingsOffloadRowUi();
+      }
       saveCachedModels(reqHostId, data);
       state.orchestratorConfig =
         data && data.orchestrator_config && typeof data.orchestrator_config === "object"
@@ -15181,36 +17409,102 @@
           : null;
       if (state.orchestratorConfig) {
         if (typeof state.orchestratorConfig.selected_planner === "string") {
-          state.orchestratorPlanner = state.orchestratorConfig.selected_planner.trim();
+          state.newChatOrchPlanner = state.orchestratorConfig.selected_planner.trim();
         }
         if (typeof state.orchestratorConfig.selected_executor === "string") {
-          state.orchestratorExecutor = state.orchestratorConfig.selected_executor.trim();
+          state.newChatOrchExecutor = state.orchestratorConfig.selected_executor.trim();
+        }
+        if (!state.currentCid || !isOrchestratorModelId(state.selectedModel)) {
+          state.orchestratorPlanner = state.newChatOrchPlanner;
+          state.orchestratorExecutor = state.newChatOrchExecutor;
         }
         persistConfig();
       }
       if (!state.selectedModel && data.default_model) {
         state.selectedModel = data.default_model;
+        if (!state.newChatModel) state.newChatModel = state.selectedModel;
       }
       updateModelPill();
       if (!$("model-sheet")?.classList.contains("hidden")) {
         refreshOrchestratorCardInSheet();
+        syncGeminiWebPaneInSheet();
       }
     } catch (_) {}
   }
 
   let _orchSaveSeq = 0;
 
+  function _syncLocalConvModelRecords(cid, model, planner = "", executor = "") {
+    const c = String(cid || "").trim();
+    const m = String(model || "").trim();
+    if (!c || !m || c === "__new__" || c.startsWith("pending-")) return;
+    const hostId = state.activeHostId || "default";
+    const isOrch = isOrchestratorModelId(m);
+    const p = isOrch ? String(planner || "").trim() : "";
+    const e = isOrch ? String(executor || "").trim() : "";
+    setLocalConvModelHint(hostId, c, m, p, e);
+    invalidateConvEtag(c);
+    if (Array.isArray(state.conversations)) {
+      const hitRow = state.conversations.find((it) => it && it.id === c);
+      if (hitRow) {
+        hitRow.model = m;
+        hitRow.orchestratorPlanner = p;
+        hitRow.orchestratorExecutor = e;
+        hitRow._orchAuthoritative = true;
+      }
+    }
+    if (state.currentConv && state.currentConv.id === c) {
+      state.currentConv.model = m;
+      state.currentConv.orchestratorPlanner = p;
+      state.currentConv.orchestratorExecutor = e;
+      state.currentConv._orchAuthoritative = true;
+      saveConvToLocalCache(hostId, c, state.currentConv);
+    }
+  }
+
+  async function saveConversationModelToServer(cid, model, planner = "", executor = "") {
+    const c = String(cid || "").trim();
+    const m = String(model || "").trim();
+    if (!c || !m || c === "__new__" || c.startsWith("pending-")) return null;
+    const isOrch = isOrchestratorModelId(m);
+    const p = isOrch ? String(planner || "").trim() : "";
+    const e = isOrch ? String(executor || "").trim() : "";
+    _syncLocalConvModelRecords(c, m, p, e);
+    try {
+      return await apiFetch(`/api/conversations/${encodeURIComponent(c)}/model`, {
+        method: "POST",
+        body: JSON.stringify({
+          model: m,
+          orchestrator_planner: p,
+          orchestrator_executor: e,
+        }),
+      });
+    } catch (_) {
+      return null;
+    }
+  }
+
   async function saveOrchestratorPairingToServer(planner, executor, baseModel, opts = {}) {
     const seq = ++_orchSaveSeq;
-    const { reset = false, silent = true } = opts || {};
+    const { reset = false, silent = true, cid = "" } = opts || {};
+    const targetCid = String(cid || (state.currentCid && !String(state.currentCid).startsWith("pending-") ? state.currentCid : "")).trim();
+    const effModel = reset
+      ? (baseModel || "gemini-pro-orchestrator-neon")
+      : (baseModel || getBaseOrchestratorForPlanner(planner));
+    if (targetCid) {
+      _syncLocalConvModelRecords(targetCid, effModel, reset ? "" : planner, reset ? "" : executor);
+    }
     try {
       const body = reset
-        ? { reset: true, model: baseModel || "gemini-pro-orchestrator-neon" }
+        ? { reset: true, model: effModel }
         : {
             planner: String(planner || "").trim(),
             executor: String(executor || "").trim(),
-            model: baseModel || getBaseOrchestratorForPlanner(planner),
+            model: effModel,
           };
+      if (targetCid) {
+        body.conversation_id = targetCid;
+      }
       const res = await apiFetch("/api/settings/orchestrator", {
         method: "POST",
         body: JSON.stringify(body),
@@ -15218,14 +17512,18 @@
       if (seq !== _orchSaveSeq) return res;
       if (res && res.ok !== false) {
         if (typeof res.orchestrator_planner === "string") {
-          state.orchestratorPlanner = res.orchestrator_planner.trim();
+          state.newChatOrchPlanner = res.orchestrator_planner.trim();
         }
         if (typeof res.orchestrator_executor === "string") {
-          state.orchestratorExecutor = res.orchestrator_executor.trim();
+          state.newChatOrchExecutor = res.orchestrator_executor.trim();
         }
         if (state.orchestratorConfig) {
-          state.orchestratorConfig.selected_planner = state.orchestratorPlanner;
-          state.orchestratorConfig.selected_executor = state.orchestratorExecutor;
+          state.orchestratorConfig.selected_planner = state.newChatOrchPlanner;
+          state.orchestratorConfig.selected_executor = state.newChatOrchExecutor;
+        }
+        if (!state.currentCid || isOrchestratorModelId(state.selectedModel)) {
+          state.orchestratorPlanner = state.newChatOrchPlanner;
+          state.orchestratorExecutor = state.newChatOrchExecutor;
         }
         persistConfig();
         updateModelPill();
@@ -15738,6 +18036,235 @@
       .join("");
   }
 
+  function _applyGeminiWebModelSelection(nextMid, opts = {}) {
+    const { closeSheet = false, toast = false } = opts || {};
+    const parsed = parseGeminiWebModelId(nextMid);
+    const cleanId = parsed.id;
+    state.geminiWebDraftMode = parsed.mode;
+    state.geminiWebDraftSlug = parsed.slug;
+    if (parsed.thinking) state.geminiWebDraftThinking = parsed.thinking;
+
+    state.selectedModel = cleanId;
+    state.newChatModel = cleanId;
+    persistConfig();
+    updateModelPill();
+    if (state.currentCid && !String(state.currentCid).startsWith("pending-")) {
+      saveConversationModelToServer(state.currentCid, cleanId, "", "");
+    }
+    if (toast) {
+      showToast(t("gweb.selectedToast", { model: shortModelLabel(cleanId, { forPill: true }) }));
+    }
+    if (closeSheet) {
+      closeAllSheets();
+    }
+  }
+
+  function renderGeminiWebPaneHtml() {
+    const meta = getGeminiWebMeta();
+    const isCurrentWeb = isGeminiWebModelId(state.selectedModel);
+    const curParsed = isCurrentWeb ? parseGeminiWebModelId(state.selectedModel) : null;
+    const mode = state.geminiWebDraftMode === "chat" ? "chat" : "task";
+    let slug = String(state.geminiWebDraftSlug || "4-neon").toLowerCase();
+    if (mode === "task" && slug === "auto") slug = "4-neon";
+    const thinking = ["low", "medium", "high"].includes(state.geminiWebDraftThinking)
+      ? state.geminiWebDraftThinking
+      : "medium";
+    const appName = String(meta.mcp_app_name || "AntigravityLocal").trim() || "AntigravityLocal";
+    const useMcp = getEffectiveGeminiWebUseMcp();
+    const quotaPct = typeof meta.quota_remaining_pct === "number" && Number.isFinite(meta.quota_remaining_pct)
+      ? Math.max(0, Math.min(100, Math.round(meta.quota_remaining_pct)))
+      : null;
+
+    let daemonPillCls = "danger";
+    let daemonDotCls = "err";
+    let daemonLabel = t("gweb.statusOffline");
+    if (meta.paused) {
+      daemonPillCls = "warn";
+      daemonDotCls = "warn";
+      daemonLabel = t("gweb.statusPaused");
+    } else if (meta.daemon_online) {
+      daemonPillCls = "success";
+      daemonDotCls = "ok";
+      daemonLabel = t("gweb.statusOnline");
+    }
+
+    const mcpPillCls = meta.mcp_enabled ? (meta.mcp_url_fixed ? "primary" : "warn") : "";
+    const mcpDotCls = meta.mcp_enabled ? (meta.mcp_url_fixed ? "ok" : "warn") : "";
+    const mcpPillText = meta.mcp_enabled ? t("gweb.mcpOn") : t("gweb.mcpOff");
+
+    const models = Array.isArray(meta.models) && meta.models.length ? meta.models : DEFAULT_GEMINI_WEB_META.models;
+    const activeModelObj = models.find((m) => m && String(m.slug || "").toLowerCase() === slug) || null;
+    const showChatNeonWarn = mode === "chat" && (slug === "4-neon" || Boolean(activeModelObj && activeModelObj.chat_warning));
+
+    const modelCardsHtml = models
+      .map((m) => {
+        if (!m || !m.slug) return "";
+        const mSlug = String(m.slug).toLowerCase();
+        const allowedModes = Array.isArray(m.modes) && m.modes.length ? m.modes.map((x) => String(x).toLowerCase()) : ["task", "chat"];
+        const isChatOnly = !allowedModes.includes("task");
+        const isDisabled = mode === "task" && isChatOnly;
+        const cardMid = buildGeminiWebModelId(mode, mSlug, thinking);
+        const isSelected = Boolean(isCurrentWeb && curParsed && curParsed.mode === mode && curParsed.slug === mSlug);
+        const isDraftFocused = !isCurrentWeb && slug === mSlug;
+        const mName = String(m.name || formatGeminiWebSlugName(mSlug, false));
+        const mDesc = String(m.desc || "");
+        let tagHtml = "";
+        if (isDisabled) {
+          tagHtml = `<span class="gweb-model-tag muted">${escHtml(t("gweb.tagChatOnly"))}</span>`;
+        } else if (mode === "chat" && (m.chat_warning || mSlug === "4-neon")) {
+          tagHtml = `<span class="gweb-model-tag warn">${escHtml(t("gweb.tagWarn"))}</span>`;
+        } else if ((mode === "task" && mSlug === "4-neon") || (mode === "chat" && mSlug === "4-hydrogen")) {
+          tagHtml = `<span class="gweb-model-tag rec">${escHtml(t("gweb.tagRec"))}</span>`;
+        }
+        return `
+          <button
+            type="button"
+            class="gweb-model-card${isSelected ? " selected" : ""}${isDraftFocused ? " is-draft" : ""}${isDisabled ? " is-chat-only" : ""}"
+            data-gweb-slug="${escHtml(mSlug)}"
+            data-gweb-mid="${escHtml(cardMid)}"
+            ${isDisabled ? "disabled" : ""}
+          >
+            <div class="gweb-model-head">
+              <span class="m-brand-badge sm brand-gemini" aria-hidden="true">${getBrandLogoSvg("gemini", 14)}</span>
+              <span class="gweb-model-name">${escHtml(mName)}</span>
+              ${isSelected ? `<span class="m-opt-check" aria-hidden="true">${CHECK_SVG}</span>` : tagHtml}
+            </div>
+            ${mDesc ? `<div class="gweb-model-desc">${escHtml(mDesc)}</div>` : ""}
+          </button>`;
+      })
+      .join("");
+
+    const thinkingLevels = Array.isArray(meta.thinking_levels) && meta.thinking_levels.length
+      ? meta.thinking_levels
+      : ["low", "medium", "high"];
+    const thinkingLabelMap = {
+      low: t("gweb.thinkingLow"),
+      medium: t("gweb.thinkingMedium"),
+      high: t("gweb.thinkingHigh"),
+    };
+    const isAutoSlug = slug === "auto";
+    const thinkingSectionHtml = mode === "chat"
+      ? `
+        <div class="gweb-section">
+          <div class="gweb-section-head">
+            <span class="gweb-section-title">${escHtml(t("gweb.thinkingTitle"))}</span>
+            ${isAutoSlug ? `<span class="mg-tag">Auto</span>` : ""}
+          </div>
+          <div id="gweb-thinking-seg" class="m3-segmented sm seg-animated${isAutoSlug ? " is-muted" : ""}" role="radiogroup" aria-label="${escHtml(t("gweb.thinkingAria"))}">
+            <span class="seg-indicator" aria-hidden="true"></span>
+            ${thinkingLevels.map((lv) => {
+              const normLv = String(lv || "").toLowerCase();
+              const act = thinking === normLv;
+              return `<button type="button" class="seg-btn${act ? " active" : ""}" role="radio" aria-checked="${act ? "true" : "false"}" data-gweb-thinking="${escHtml(normLv)}">${escHtml(thinkingLabelMap[normLv] || normLv)}</button>`;
+            }).join("")}
+          </div>
+          ${isAutoSlug ? `<p class="gweb-section-hint">${escHtml(t("gweb.thinkingAutoNote"))}</p>` : ""}
+        </div>`
+      : "";
+
+    return `
+      <div class="gweb-status-card">
+        <div class="gweb-status-pills">
+          <span class="offload-pill ${daemonPillCls}"><span class="offload-dot ${daemonDotCls}"></span>${escHtml(daemonLabel)}</span>
+          ${quotaPct !== null ? `<span class="offload-pill offload-mono">${escHtml(t("gweb.quotaRemaining", { pct: quotaPct }))}</span>` : ""}
+          <span class="offload-pill ${mcpPillCls}"><span class="offload-dot ${mcpDotCls}"></span>${escHtml(mcpPillText)}</span>
+          ${meta.mcp_enabled && !meta.mcp_url_fixed ? `<span class="offload-pill warn">${escHtml(t("gweb.mcpNeedFixed"))}</span>` : ""}
+        </div>
+        <div class="gweb-status-actions">
+          ${!meta.daemon_online ? `<button type="button" class="m3-btn filled sm" data-gweb-action="start-daemon"${state.offloadStarting ? " disabled" : ""}>${escHtml(t("gweb.btnStartDaemon"))}</button>` : ""}
+          <button type="button" class="m3-btn tonal sm" data-gweb-action="open-mcp">${escHtml(t("gweb.btnConfigMcp"))}</button>
+        </div>
+      </div>
+
+      ${!meta.daemon_online ? `<div class="gweb-offline-banner">${escHtml(t("gweb.offlineNotice"))}</div>` : ""}
+
+      <div class="gweb-section">
+        <div class="gweb-section-head">
+          <span class="gweb-section-title">${escHtml(t("gweb.runModeTitle"))}</span>
+        </div>
+        <div id="gweb-mode-seg" class="m3-segmented sm seg-animated" role="radiogroup" aria-label="${escHtml(t("gweb.runModeAria"))}">
+          <span class="seg-indicator" aria-hidden="true"></span>
+          <button type="button" class="seg-btn${mode === "task" ? " active" : ""}" role="radio" aria-checked="${mode === "task" ? "true" : "false"}" data-gweb-mode="task">${escHtml(t("gweb.modeTask"))}</button>
+          <button type="button" class="seg-btn${mode === "chat" ? " active" : ""}" role="radio" aria-checked="${mode === "chat" ? "true" : "false"}" data-gweb-mode="chat">${escHtml(t("gweb.modeChat"))}</button>
+        </div>
+        <p class="gweb-section-hint">${escHtml(mode === "chat" ? t("gweb.modeChatHint") : t("gweb.modeTaskHint"))}</p>
+      </div>
+
+      ${showChatNeonWarn ? `
+        <div class="gweb-warn-banner" role="alert">
+          <div class="gweb-warn-text">${escHtml(t("gweb.chatNeonWarn"))}</div>
+          <div class="gweb-warn-actions">
+            <button type="button" class="gweb-quick-chip" data-gweb-quick="task">${escHtml(t("gweb.quickSwitchTask"))}</button>
+            <button type="button" class="gweb-quick-chip" data-gweb-quick="hydrogen">${escHtml(t("gweb.quickSwitchHydrogen"))}</button>
+          </div>
+        </div>` : ""}
+
+      <div class="gweb-section">
+        <div class="gweb-section-head">
+          <span class="gweb-section-title">${escHtml(t("gweb.modelsTitle"))}</span>
+        </div>
+        <div class="gweb-model-grid">${modelCardsHtml}</div>
+      </div>
+
+      ${thinkingSectionHtml}
+
+      <div class="gweb-mcp-card">
+        <div class="offload-switch-row gweb-mcp-switch-row">
+          <div class="offload-switch-text">
+            <span class="offload-switch-title">${escHtml(t("gweb.mcpSwitchTitle", { name: appName }))}</span>
+            <span class="offload-switch-desc">${escHtml(useMcp ? t("gweb.mcpSwitchDescOn", { name: appName }) : t("gweb.mcpSwitchDescOff", { name: appName }))}</span>
+          </div>
+          <button type="button" class="offload-switch${useMcp ? " on" : ""}" role="switch" aria-checked="${useMcp ? "true" : "false"}" aria-label="${escHtml(t("gweb.mcpSwitchAria"))}" data-gweb-action="toggle-session-mcp"></button>
+        </div>
+        ${!meta.mcp_enabled ? `<div class="gweb-mcp-subnote">${escHtml(t("gweb.mcpDisabledHint"))}</div>` : ""}
+      </div>`;
+  }
+
+  function syncGeminiWebPaneInSheet(opts = {}) {
+    const pane = $("gemini-web-pane");
+    if (!pane) return;
+    const prevTop = opts.preserveScroll ? pane.scrollTop : 0;
+    pane.innerHTML = renderGeminiWebPaneHtml();
+    if (opts.preserveScroll) pane.scrollTop = prevTop;
+    requestAnimationFrame(() => {
+      syncAllSegmentedGroups(pane, { animate: false });
+    });
+  }
+
+  function setModelSheetPage(page, opts = {}) {
+    const nextPage = Number(page) === 1 ? 1 : 0;
+    const { animate = true } = opts || {};
+    state.modelSheetPage = nextPage;
+    const track = $("model-sheet-track");
+    if (track) {
+      const reduced = window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+      track.dataset.page = String(nextPage);
+      if (!animate || reduced) {
+        track.style.transition = "none";
+        track.style.transform = `translate3d(${nextPage === 1 ? "-100%" : "0%"}, 0, 0)`;
+        void track.offsetWidth;
+        track.style.transition = "";
+      } else {
+        track.style.transition = "";
+        track.style.transform = `translate3d(${nextPage === 1 ? "-100%" : "0%"}, 0, 0)`;
+      }
+    }
+    const tabsEl = $("model-mode-tabs");
+    if (tabsEl) {
+      tabsEl.querySelectorAll("[data-model-page]").forEach((btn) => {
+        const act = Number(btn.dataset.modelPage) === nextPage;
+        btn.classList.toggle("active", act);
+        btn.setAttribute("aria-selected", act ? "true" : "false");
+      });
+      syncSegmentedGroup(tabsEl, { animate });
+    }
+    if (nextPage === 1) {
+      requestAnimationFrame(() => {
+        syncAllSegmentedGroups($("gemini-web-pane"), { animate: false });
+      });
+    }
+  }
+
   function openModelSheet() {
     haptic("light");
     closeTurnNavigator();
@@ -15745,15 +18272,42 @@
     closeSwarmDrawer();
     const body = $("model-groups");
     body.innerHTML = renderModelSheetSectionsHtml();
+
+    const isCurrentWeb = isGeminiWebModelId(state.selectedModel);
+    if (isCurrentWeb) {
+      const parsed = parseGeminiWebModelId(state.selectedModel);
+      state.geminiWebDraftMode = parsed.mode;
+      state.geminiWebDraftSlug = parsed.slug;
+      if (parsed.thinking) state.geminiWebDraftThinking = parsed.thinking;
+    } else if (!state.geminiWebDraftSlug) {
+      const defParsed = parseGeminiWebModelId(getGeminiWebMeta().default_model || "gemini-web:task:4-neon");
+      state.geminiWebDraftMode = defParsed.mode;
+      state.geminiWebDraftSlug = defParsed.slug;
+      state.geminiWebDraftThinking = defParsed.thinking || "medium";
+    }
+    const webPane = $("gemini-web-pane");
+    if (webPane) {
+      webPane.innerHTML = renderGeminiWebPaneHtml();
+    }
+
+    const initialPage = isCurrentWeb ? 1 : 0;
     presentSheet($("model-sheet"));
+    setModelSheetPage(initialPage, { animate: false });
     requestAnimationFrame(() => {
-      const activeCard = body.querySelector(".m-family-card.has-active, .m-option.selected");
-      if (activeCard && typeof activeCard.scrollIntoView === "function") {
-        try {
-          activeCard.scrollIntoView({ block: "nearest" });
-        } catch (_) {}
+      syncSegmentedGroup($("model-mode-tabs"), { animate: false });
+      syncAllSegmentedGroups($("gemini-web-pane"), { animate: false });
+      if (initialPage === 0) {
+        const activeCard = body.querySelector(".m-family-card.has-active, .m-option.selected");
+        if (activeCard && typeof activeCard.scrollIntoView === "function") {
+          try {
+            activeCard.scrollIntoView({ block: "nearest" });
+          } catch (_) {}
+        }
       }
     });
+    if (Date.now() - (_lastModelsFetchAt || 0) > 5000) {
+      loadModels();
+    }
   }
 
   function renderHostSheetList() {
@@ -16027,10 +18581,12 @@
 
   function isSplitPreviewSupported() {
     const filesModalOpen = Boolean($("files-modal") && !$("files-modal").classList.contains("hidden"));
+    const offloadModalOpen = Boolean($("offload-modal") && !$("offload-modal").classList.contains("hidden"));
     return Boolean(
       window.innerWidth >= 960 &&
       !document.body.classList.contains("agy-sidecar-auxpane") &&
-      !filesModalOpen
+      !filesModalOpen &&
+      !offloadModalOpen
     );
   }
 
@@ -17775,6 +20331,35 @@
     return `${y}-${String(m).padStart(2, "0")}`;
   }
 
+  function getUsageCalendarMaxMonth(data) {
+    const nowD = new Date();
+    const todayYm = `${nowD.getFullYear()}-${String(nowD.getMonth() + 1).padStart(2, "0")}`;
+    const cal = Array.isArray(data && data.daily_calendar) ? data.daily_calendar : [];
+    let lastDataYm = "";
+    for (let i = cal.length - 1; i >= 0; i--) {
+      const d = cal[i] && cal[i].date;
+      if (typeof d === "string" && /^\d{4}-\d{2}/.test(d)) {
+        const ym = d.slice(0, 7);
+        if (!lastDataYm || ym > lastDataYm) lastDataYm = ym;
+      }
+    }
+    return lastDataYm && lastDataYm > todayYm ? lastDataYm : todayYm;
+  }
+
+  function switchUsageCalendarMonth(delta) {
+    if (!delta || !state.usageData) return false;
+    const maxYm = getUsageCalendarMaxMonth(state.usageData);
+    const curYm = /^\d{4}-\d{2}$/.test(state.usageCalMonth) ? state.usageCalMonth : maxYm;
+    if (delta > 0 && curYm >= maxYm) return false;
+    let nextYm = stepCalendarMonth(curYm, delta);
+    if (delta > 0 && nextYm > maxYm) nextYm = maxYm;
+    if (nextYm === curYm) return false;
+    state.usageCalMonth = nextYm;
+    state.usageCalSelectedDate = "";
+    updateUsageCalendarInPlace({ monthDir: delta });
+    return true;
+  }
+
   function buildUsageCalendarParts(data) {
     const cal = Array.isArray(data && data.daily_calendar) ? data.daily_calendar : [];
     const isEn = I18N.isEn();
@@ -17795,11 +20380,17 @@
     const lastDate = cal[cal.length - 1].date;
     const nowD = new Date();
     const todayIso = `${nowD.getFullYear()}-${String(nowD.getMonth() + 1).padStart(2, "0")}-${String(nowD.getDate()).padStart(2, "0")}`;
+    const maxYm = getUsageCalendarMaxMonth(data);
     let activeYm = state.usageCalMonth;
     if (!/^\d{4}-\d{2}$/.test(activeYm)) {
       activeYm = lastDate.slice(0, 7);
+      if (activeYm > maxYm) activeYm = maxYm;
+      state.usageCalMonth = activeYm;
+    } else if (activeYm > maxYm) {
+      activeYm = maxYm;
       state.usageCalMonth = activeYm;
     }
+    const atMaxMonth = activeYm >= maxYm;
 
     const [yNum, mNum] = activeYm.split("-").map((v) => Number(v));
     const daysInMonth = new Date(yNum, mNum, 0).getDate();
@@ -17874,6 +20465,8 @@
     return {
       empty: false,
       activeYm,
+      maxYm,
+      atMaxMonth,
       selIso,
       wdHtml,
       cellsHtml: cells.join(""),
@@ -17892,14 +20485,16 @@
           <div class="empty-placeholder">${escHtml(t("usage.calendarEmpty"))}</div>
         </div>`;
     }
+    const nextDisabledAttr = calParts.atMaxMonth ? ' disabled aria-disabled="true"' : ' aria-disabled="false"';
+    const nextDisabledCls = calParts.atMaxMonth ? " is-disabled" : "";
     return `
-      <div id="usage-calendar-card" class="m3-card usage-card usage-calendar-card${revealCls}">
+      <div id="usage-calendar-card" class="m3-card usage-card usage-calendar-card${revealCls}" data-cal-month="${escHtml(calParts.activeYm)}" data-cal-max-month="${escHtml(calParts.maxYm)}">
         <div class="usage-cal-header">
           <span class="section-heading" style="margin:0">${escHtml(t("usage.calendarHeading"))}</span>
           <div class="usage-cal-nav">
             <button type="button" class="usage-cal-nav-btn" data-cal-nav="-1" aria-label="${escHtml(t("usage.calendarPrev"))}" title="${escHtml(t("usage.calendarPrev"))}">‹</button>
             <span class="usage-cal-month-lbl">${escHtml(calParts.activeYm)}</span>
-            <button type="button" class="usage-cal-nav-btn" data-cal-nav="1" aria-label="${escHtml(t("usage.calendarNext"))}" title="${escHtml(t("usage.calendarNext"))}">›</button>
+            <button type="button" class="usage-cal-nav-btn${nextDisabledCls}" data-cal-nav="1" aria-label="${escHtml(t("usage.calendarNext"))}" title="${escHtml(t("usage.calendarNext"))}"${nextDisabledAttr}>›</button>
           </div>
         </div>
         <div class="usage-cal-weekdays">${calParts.wdHtml}</div>
@@ -17928,6 +20523,15 @@
     }
     const calParts = buildUsageCalendarParts(data);
     if (calParts.empty) return;
+
+    card.dataset.calMonth = calParts.activeYm;
+    card.dataset.calMaxMonth = calParts.maxYm;
+    const nextNavBtn = card.querySelector('.usage-cal-nav-btn[data-cal-nav="1"]');
+    if (nextNavBtn) {
+      nextNavBtn.disabled = Boolean(calParts.atMaxMonth);
+      nextNavBtn.setAttribute("aria-disabled", calParts.atMaxMonth ? "true" : "false");
+      nextNavBtn.classList.toggle("is-disabled", Boolean(calParts.atMaxMonth));
+    }
 
     if (monthDir) {
       const lblEl = card.querySelector(".usage-cal-month-lbl");
@@ -18498,19 +21102,30 @@
 
     const animCls = animDir > 0 ? " usage-anim-enter-right" : (animDir < 0 ? " usage-anim-enter-left" : "");
     const existingStage = $("usage-panel-stage");
+    const existingExtSlot = $("usage-ext-quota-slot");
     const sameContext = !forceFull && existingStage && body.dataset.usageLang === curLang && body.dataset.usageGenAt === String(data.generated_at || "");
 
+    // Unified whole-panel stage: keep upper live quota table (#usage-ext-quota-slot)
+    // inside #usage-panel-stage so tab clicks & swipes move the ENTIRE panel cohesively.
     if (sameContext) {
       const nextStage = document.createElement("div");
       nextStage.id = "usage-panel-stage";
       nextStage.className = `usage-panel-stage${animCls}`;
+      nextStage.dataset.usageWin = win;
       nextStage.innerHTML = stageParts.join("");
+      if (existingExtSlot) {
+        existingExtSlot.classList.add("usage-quota-settled");
+        nextStage.prepend(existingExtSlot);
+      } else if (extQuotaHtml) {
+        nextStage.insertAdjacentHTML("afterbegin", `<div id="usage-ext-quota-slot" class="usage-quota-settled">${extQuotaHtml}</div>`);
+      }
       existingStage.replaceWith(nextStage);
     } else {
       body.dataset.usageLang = curLang;
       body.dataset.usageGenAt = String(data.generated_at || "");
-      const extSlotHtml = extQuotaHtml ? `<div id="usage-ext-quota-slot">${extQuotaHtml}</div>` : "";
-      body.innerHTML = `${extSlotHtml}<div id="usage-panel-stage" class="usage-panel-stage${animCls}">${stageParts.join("")}</div>`;
+      const extSettledCls = animDir ? ' class="usage-quota-settled"' : "";
+      const extSlotHtml = extQuotaHtml ? `<div id="usage-ext-quota-slot"${extSettledCls}>${extQuotaHtml}</div>` : "";
+      body.innerHTML = `<div id="usage-panel-stage" class="usage-panel-stage${animCls}" data-usage-win="${escHtml(win)}">${extSlotHtml}${stageParts.join("")}</div>`;
     }
   }
 
@@ -20190,7 +22805,7 @@
   // =========================================================================
   // 12C. GEMINI WEB OFFLOAD CONTROL PANEL (#offload-modal)
   // =========================================================================
-  const OFFLOAD_TAB_ORDER = ["overview", "tasks", "test", "policy"];
+  const OFFLOAD_TAB_ORDER = ["overview", "tasks", "test", "policy", "mcp"];
   const OFFLOAD_CHEV_SVG = `<svg class="offload-chev" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="6 9 12 15 18 9"></polyline></svg>`;
   const GEMINI_SPARKLE_SVG = `<svg viewBox="0 0 24 24" width="15" height="15" fill="currentColor" aria-hidden="true"><path d="M12 2C12.35 7.2 16.8 11.65 22 12C16.8 12.35 12.35 16.8 12 22C11.65 16.8 7.2 12.35 2 12C7.2 11.65 11.65 7.2 12 2Z"></path></svg>`;
   const OFFLOAD_SEARCH_SVG = `<svg class="offload-archive-search-ic" viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="11" cy="11" r="7"></circle><line x1="21" y1="21" x2="16.65" y2="16.65"></line></svg>`;
@@ -20331,6 +22946,192 @@
     return "";
   }
 
+  function _offloadParseJsonArrayMaybe(val) {
+    if (Array.isArray(val)) return val;
+    if (typeof val === "string") {
+      const s = val.trim();
+      if (s.startsWith("[")) {
+        try {
+          const parsed = JSON.parse(s);
+          if (Array.isArray(parsed)) return parsed;
+        } catch (_) {}
+      }
+    }
+    return [];
+  }
+
+  function _offloadExtractExt(pathOrName, extHint = "") {
+    const h = String(extHint || "").trim().toLowerCase();
+    if (h) return h.startsWith(".") ? h : `.${h}`;
+    const base = String(pathOrName || "").trim().split(/[\\/]/).pop() || "";
+    const idx = base.lastIndexOf(".");
+    return idx > 0 ? base.slice(idx).toLowerCase() : "";
+  }
+
+  function _offloadNormalizeFileEntry(item, defaultSource = "downloaded") {
+    if (!item) return null;
+    if (typeof item === "string") {
+      const p = item.trim();
+      if (!p) return null;
+      const hasSep = /[\\/]/.test(p);
+      const name = p.split(/[\\/]/).pop() || p;
+      return {
+        name,
+        path: hasSep ? p : "",
+        size: 0,
+        ext: _offloadExtractExt(name),
+        mime: "",
+        sha256: "",
+        exists: hasSep,
+        source: defaultSource,
+      };
+    }
+    if (typeof item !== "object") return null;
+    const rawPath = String(item.path || item.file_path || item.local_path || "").trim();
+    const rawName = String(
+      item.name || item.filename || (rawPath ? rawPath.split(/[\\/]/).pop() : "") || ""
+    ).trim();
+    if (!rawPath && !rawName) return null;
+    const sizeNum = Number(item.size ?? item.size_bytes ?? 0);
+    const size = Number.isFinite(sizeNum) && sizeNum > 0 ? Math.floor(sizeNum) : 0;
+    const exists = typeof item.exists === "boolean" ? item.exists : Boolean(rawPath);
+    return {
+      name: rawName || "file",
+      path: rawPath,
+      size,
+      ext: _offloadExtractExt(rawName || rawPath, item.ext || ""),
+      mime: String(item.mime || item.mime_type || "").trim(),
+      sha256: String(item.sha256 || "").trim(),
+      exists,
+      source: String(item.source || defaultSource).trim() || defaultSource,
+    };
+  }
+
+  function _offloadExtractTaskFiles(det, fallbackObj = null) {
+    const a = det && typeof det === "object" ? det : {};
+    const b = fallbackObj && typeof fallbackObj === "object" ? fallbackObj : {};
+
+    const files = [];
+    const seenPaths = new Set();
+    const pushDelivered = (rawItem, defaultSource) => {
+      const norm = _offloadNormalizeFileEntry(rawItem, defaultSource);
+      if (!norm || !norm.path) return;
+      const key = normalizeLocalMediaPathKey(norm.path) || norm.path.toLowerCase();
+      if (seenPaths.has(key)) return;
+      seenPaths.add(key);
+      files.push(norm);
+    };
+
+    const rawDelivered = _offloadParseJsonArrayMaybe(a.delivered_files);
+    const fbDelivered = _offloadParseJsonArrayMaybe(b.delivered_files);
+    const preferredDelivered = rawDelivered.length ? rawDelivered : fbDelivered;
+    for (const item of preferredDelivered) {
+      pushDelivered(item, "downloaded");
+    }
+
+    if (!files.length) {
+      const rawDl = _offloadParseJsonArrayMaybe(a.downloaded_files ?? a.downloaded_files_json);
+      const fbDl = _offloadParseJsonArrayMaybe(b.downloaded_files ?? b.downloaded_files_json);
+      const dlList = rawDl.length ? rawDl : fbDl;
+      for (const item of dlList) {
+        pushDelivered(item, "downloaded");
+      }
+      const tfp = String(a.target_file_path || b.target_file_path || "").trim();
+      if (tfp && /[\\/]/.test(tfp)) {
+        pushDelivered({ path: tfp, exists: true, source: "target_file" }, "target_file");
+      }
+    }
+
+    const attachments = [];
+    const seenAtt = new Set();
+    const rawAtt = _offloadParseJsonArrayMaybe(a.attachments ?? a.attachments_json);
+    const fbAtt = _offloadParseJsonArrayMaybe(b.attachments ?? b.attachments_json);
+    const attList = rawAtt.length ? rawAtt : fbAtt;
+    for (const item of attList) {
+      const norm = _offloadNormalizeFileEntry(item, "attachment");
+      if (!norm) continue;
+      const key = norm.path
+        ? `p:${normalizeLocalMediaPathKey(norm.path)}`
+        : `n:${norm.name.toLowerCase()}`;
+      if (seenAtt.has(key)) continue;
+      seenAtt.add(key);
+      attachments.push(norm);
+    }
+
+    const declaredCount = Number(a.file_count ?? b.file_count ?? 0);
+    const fileCount = files.length || (Number.isFinite(declaredCount) && declaredCount > 0 ? Math.floor(declaredCount) : 0);
+
+    return {
+      files,
+      attachments,
+      fileCount,
+    };
+  }
+
+  function _offloadRenderMissingOrReadonlyChipHtml(item, opts = {}) {
+    const { missing = false } = opts || {};
+    const name = String(item?.name || (item?.path ? item.path.split(/[\\/]/).pop() : "") || "file");
+    const sizeStr = item?.size ? formatSize(item.size) : "";
+    const badge = getFileBadgeInfo(item?.path || name, item?.ext || "");
+    const cls = missing ? "is-missing" : "is-readonly";
+    const tagHtml = missing
+      ? `<span class="offload-file-missing-tag">${escHtml(t("offload.fileMissing"))}</span>`
+      : "";
+    return `<span class="deliv-item ${cls}" title="${escHtml(item?.path || name)}">` +
+      `<span class="deliv-chip ${cls}" aria-disabled="true">` +
+        `<span class="file-ext-badge sm tone-${escHtml(badge.tone)}">${escHtml(badge.label)}</span>` +
+        `<span class="deliv-chip-name">${escHtml(name)}</span>` +
+        (sizeStr ? `<span class="deliv-chip-size">${escHtml(sizeStr)}</span>` : "") +
+        tagHtml +
+      `</span>` +
+    `</span>`;
+  }
+
+  function _offloadRenderFilesSectionHtml(det, fallbackObj = null) {
+    const { files, attachments } = _offloadExtractTaskFiles(det, fallbackObj);
+    if (!files.length && !attachments.length) return "";
+    const showReveal = canRevealLocalFile();
+    let html = "";
+    if (files.length) {
+      const chipsHtml = files
+        .map((f) =>
+          f.path && f.exists !== false
+            ? renderDeliverableChipsHtml([f], showReveal)
+            : _offloadRenderMissingOrReadonlyChipHtml(f, { missing: true })
+        )
+        .join("");
+      html += `
+        <div class="offload-files-block">
+          <div class="offload-files-head">
+            <span>${escHtml(t("offload.filesLabel"))}</span>
+            <span class="offload-pill accent offload-mono">${files.length}</span>
+          </div>
+          <div class="deliv-list offload-files-list">${chipsHtml}</div>
+        </div>`;
+    }
+    if (attachments.length) {
+      const attHtml = attachments
+        .map((att) => {
+          if (att.path && att.exists !== false) {
+            return renderDeliverableChipsHtml([att], showReveal);
+          }
+          return _offloadRenderMissingOrReadonlyChipHtml(att, {
+            missing: Boolean(att.path && att.exists === false),
+          });
+        })
+        .join("");
+      html += `
+        <div class="offload-files-block is-attachments">
+          <div class="offload-files-head">
+            <span>${escHtml(t("offload.attachmentsLabel"))}</span>
+            <span class="offload-pill offload-mono">${attachments.length}</span>
+          </div>
+          <div class="deliv-list offload-files-list">${attHtml}</div>
+        </div>`;
+    }
+    return html;
+  }
+
   function extractOffloadToolMeta(tool) {
     const raw = tool && typeof tool === "object" ? tool : {};
     const kind = getOffloadToolKind(raw.name) || (raw.offload && raw.offload.is_batch ? "batch" : "single");
@@ -20452,6 +23253,28 @@
       status = "done";
     }
 
+    let parsedOutObj = null;
+    for (const rawStr of [raw.output, raw.output_preview, off.output_preview, res.output]) {
+      if (typeof rawStr === "string") {
+        const trimmed = rawStr.trim();
+        if (trimmed.startsWith("{") && (trimmed.includes("downloaded_files") || trimmed.includes("delivered_files"))) {
+          try {
+            const parsed = JSON.parse(trimmed);
+            if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+              parsedOutObj = parsed;
+              break;
+            }
+          } catch (_) {}
+        }
+      }
+    }
+    const deliveredFiles = _offloadParseJsonArrayMaybe(
+      off.delivered_files ?? res.delivered_files ?? meta.delivered_files ?? raw.delivered_files ?? parsedOutObj?.delivered_files
+    );
+    const downloadedFiles = _offloadParseJsonArrayMaybe(
+      off.downloaded_files ?? res.downloaded_files ?? meta.downloaded_files ?? raw.downloaded_files ?? parsedOutObj?.downloaded_files
+    );
+
     return {
       kind: isBatch ? "batch" : "single",
       isBatch,
@@ -20467,6 +23290,8 @@
       policy,
       targetFilePath,
       targetFilename,
+      deliveredFiles,
+      downloadedFiles,
       receipt,
       taskId,
       savedTokens,
@@ -20552,6 +23377,23 @@
     const reasonHtml = m.reason && m.status !== "done"
       ? `<div class="offload-chat-reason">${escHtml(m.reason)}</div>`
       : "";
+    const chatTaskFiles = _offloadExtractTaskFiles({
+      delivered_files: m.deliveredFiles,
+      downloaded_files: m.downloadedFiles,
+      target_file_path: m.targetFilePath,
+    });
+    const chatFilesChipsHtml = chatTaskFiles.files.length
+      ? chatTaskFiles.files
+          .map((f) =>
+            f.path && f.exists !== false
+              ? renderDeliverableChipsHtml([f], canRevealLocalFile())
+              : _offloadRenderMissingOrReadonlyChipHtml(f, { missing: true })
+          )
+          .join("")
+      : "";
+    const chatFilesHtml = chatFilesChipsHtml
+      ? `<div class="offload-chat-files"><div class="deliv-list offload-files-list">${chatFilesChipsHtml}</div></div>`
+      : "";
     const targetTab = m.status === "running" ? "overview" : "tasks";
     const cardKey = _offloadChatCardKey(m, tool, opts);
     const isOpen = Boolean(offloadState.expandedChatCards && offloadState.expandedChatCards.has(cardKey));
@@ -20584,8 +23426,9 @@
             ${durPill}
           </div>
           ${reasonHtml}
+          ${chatFilesHtml}
           <div class="offload-chat-foot">
-            ${m.targetFilename ? `<span class="offload-chat-file offload-mono" title="${escHtml(m.targetFilePath || m.targetFilename)}">📄 ${escHtml(m.targetFilename)}</span>` : ""}
+            ${!chatFilesHtml && m.targetFilename ? `<span class="offload-chat-file offload-mono" title="${escHtml(m.targetFilePath || m.targetFilename)}">📄 ${escHtml(m.targetFilename)}</span>` : ""}
             <button type="button" class="offload-chat-open-btn" data-open-offload="1" data-offload-tab="${escHtml(targetTab)}" data-offload-task-id="${escHtml(m.taskId)}">
               ${GEMINI_SPARKLE_SVG}
               <span>${escHtml(t("offload.cardOpenConsole"))}</span>
@@ -20758,6 +23601,8 @@
     tasks: [],
     tasksTotal: 0,
     tasksLoading: false,
+    tasksLoadedOnce: false,
+    tasksOfflineFallback: false,
     taskDetails: {},
     taskDetailLoading: new Set(),
     taskDetailErrors: {},
@@ -20768,6 +23613,7 @@
     archivesRemoteUncleanedCount: 0,
     archivesLoading: false,
     archivesLoadedOnce: false,
+    archivesOfflineFallback: false,
     archiveDetails: {},
     archiveDetailLoading: new Set(),
     archiveDetailErrors: {},
@@ -20894,7 +23740,443 @@
     offloadState.baselineLoaded = false;
     offloadState.toastedEvents.clear();
     offloadState.expandedChatCards.clear();
+    resetGeminiMcpStateForHostSwitch();
     updateOffloadTopbarPill();
+  }
+
+  const geminiMcpState = {
+    loading: false,
+    loadedOnce: false,
+    error: "",
+    status: null,
+    audit: [],
+    auditLoading: false,
+    taskNote: null,
+    taskNoteLoading: false,
+    saving: false,
+    busyAction: "",
+    showPassword: false,
+    showSecretUrl: false,
+    appNameDraft: "",
+    appNameDirty: false,
+    extraRootsDraft: "",
+    extraRootsDirty: false,
+    checkpoints: [],
+    checkpointsLoading: false,
+    cpPathDraft: "",
+    cpPathDirty: false,
+    cpLabelDraft: "",
+  };
+
+  function resetGeminiMcpStateForHostSwitch() {
+    geminiMcpState.loading = false;
+    geminiMcpState.loadedOnce = false;
+    geminiMcpState.error = "";
+    geminiMcpState.status = null;
+    geminiMcpState.audit = [];
+    geminiMcpState.auditLoading = false;
+    geminiMcpState.taskNote = null;
+    geminiMcpState.taskNoteLoading = false;
+    geminiMcpState.saving = false;
+    geminiMcpState.busyAction = "";
+    geminiMcpState.showPassword = false;
+    geminiMcpState.showSecretUrl = false;
+    geminiMcpState.appNameDraft = "";
+    geminiMcpState.appNameDirty = false;
+    geminiMcpState.extraRootsDraft = "";
+    geminiMcpState.extraRootsDirty = false;
+    geminiMcpState.checkpoints = [];
+    geminiMcpState.checkpointsLoading = false;
+    geminiMcpState.cpPathDraft = "";
+    geminiMcpState.cpPathDirty = false;
+    geminiMcpState.cpLabelDraft = "";
+  }
+
+  function _syncGeminiMcpToWebMeta(st) {
+    if (!st || typeof st !== "object") return;
+    if (!state.geminiWebMeta || typeof state.geminiWebMeta !== "object") {
+      state.geminiWebMeta = { ...DEFAULT_GEMINI_WEB_META };
+    }
+    const mcpOn = Boolean(st.enabled);
+    state.geminiWebMeta.mcp_enabled = mcpOn;
+    state.geminiWebMeta.mcp_attach_default = mcpOn;
+    if (st.app_name) state.geminiWebMeta.mcp_app_name = String(st.app_name);
+    if (typeof st.public_url_fixed === "boolean") {
+      state.geminiWebMeta.mcp_url_fixed = st.public_url_fixed;
+    }
+    if (!$("model-sheet")?.classList.contains("hidden")) {
+      syncGeminiWebPaneInSheet({ preserveScroll: true });
+    }
+  }
+
+  function _mcpTierLabel(tier) {
+    const k = String(tier || "handoff").toLowerCase();
+    if (k === "readonly") return t("mcp.tierReadonly");
+    if (k === "patch") return t("mcp.tierPatch");
+    if (k === "full_agent") return t("mcp.tierFullAgent");
+    return t("mcp.tierHandoff");
+  }
+
+  function _mcpUrlKindLabel(kind) {
+    const k = String(kind || "none").toLowerCase();
+    if (k === "tailscale_funnel") return t("mcp.kindTailscale");
+    if (k === "cloudflare_named") return t("mcp.kindCfNamed");
+    if (k === "cloudflare_quick") return t("mcp.kindCfQuick");
+    if (k === "lan") return t("mcp.kindLan");
+    return t("mcp.kindNone");
+  }
+
+  function _mcpResolveLocalAgyModel() {
+    if (state.selectedModel && !isGeminiWebModelId(state.selectedModel)) {
+      return state.selectedModel;
+    }
+    if (state.lastAgyModel && !isGeminiWebModelId(state.lastAgyModel)) {
+      return state.lastAgyModel;
+    }
+    return DEFAULT_MODEL;
+  }
+
+  async function loadGeminiMcpStatus(opts = {}) {
+    const { silent = false } = opts || {};
+    if (!silent) geminiMcpState.loading = true;
+    try {
+      const st = await apiFetch("/api/gemini-mcp/status", { timeoutMs: 10000 });
+      if (st && typeof st === "object") {
+        geminiMcpState.status = st;
+        geminiMcpState.loadedOnce = true;
+        geminiMcpState.error = "";
+        if (!geminiMcpState.appNameDirty) {
+          geminiMcpState.appNameDraft = String(st.app_name || "AntigravityLocal");
+        }
+        _syncGeminiMcpToWebMeta(st);
+      }
+      return st;
+    } catch (err) {
+      const msg = (err && err.message) || t("err.unknown");
+      geminiMcpState.error = msg;
+      if (!silent) showToast(t("mcp.loadFail", { err: msg }));
+      return null;
+    } finally {
+      geminiMcpState.loading = false;
+    }
+  }
+
+  async function loadGeminiMcpTaskNote(opts = {}) {
+    const { silent = true } = opts || {};
+    geminiMcpState.taskNoteLoading = true;
+    try {
+      const data = await apiFetch("/api/gemini-mcp/task-note", { timeoutMs: 10000 });
+      if (data && typeof data === "object") {
+        geminiMcpState.taskNote = data;
+      }
+      return data;
+    } catch (err) {
+      if (!silent) showToast(t("mcp.actionFail", { err: (err && err.message) || t("err.unknown") }));
+      return null;
+    } finally {
+      geminiMcpState.taskNoteLoading = false;
+    }
+  }
+
+  async function loadGeminiMcpAudit(opts = {}) {
+    const { silent = true, limit = 50 } = opts || {};
+    geminiMcpState.auditLoading = true;
+    try {
+      const data = await apiFetch(`/api/gemini-mcp/audit?limit=${encodeURIComponent(limit)}`, { timeoutMs: 10000 });
+      const logs = Array.isArray(data) ? data : (Array.isArray(data?.logs) ? data.logs : []);
+      geminiMcpState.audit = logs;
+      return logs;
+    } catch (err) {
+      if (!silent) showToast(t("mcp.actionFail", { err: (err && err.message) || t("err.unknown") }));
+      return [];
+    } finally {
+      geminiMcpState.auditLoading = false;
+    }
+  }
+
+  async function loadGeminiMcpCheckpoints(opts = {}) {
+    const { silent = true, limit = 30 } = opts || {};
+    geminiMcpState.checkpointsLoading = true;
+    try {
+      const data = await apiFetch(`/api/gemini-mcp/checkpoints?limit=${encodeURIComponent(limit)}`, { timeoutMs: 10000 });
+      const list = Array.isArray(data) ? data : (Array.isArray(data?.checkpoints) ? data.checkpoints : []);
+      geminiMcpState.checkpoints = list;
+      return list;
+    } catch (err) {
+      if (!silent) showToast(t("mcp.actionFail", { err: (err && err.message) || t("err.unknown") }));
+      return [];
+    } finally {
+      geminiMcpState.checkpointsLoading = false;
+    }
+  }
+
+  async function loadGeminiMcpData(opts = {}) {
+    const { silent = false } = opts || {};
+    if (!silent && !geminiMcpState.status) {
+      geminiMcpState.loading = true;
+      if (isOffloadModalOpen() && offloadState.tab === "mcp") {
+        renderOffloadPanel({ preserveScroll: true, animateTabs: false });
+      }
+    }
+    await Promise.all([
+      loadGeminiMcpStatus({ silent }),
+      loadGeminiMcpTaskNote({ silent: true }),
+      loadGeminiMcpAudit({ silent: true }),
+      loadGeminiMcpCheckpoints({ silent: true }),
+    ]);
+    if (isOffloadModalOpen() && offloadState.tab === "mcp" && !_offloadHasFocusedInputInBody()) {
+      renderOffloadPanel({ preserveScroll: true, animateTabs: false });
+    }
+  }
+
+  async function saveGeminiMcpConfig(patch, opts = {}) {
+    const { toastMsg = "" } = opts || {};
+    if (geminiMcpState.saving) return false;
+    geminiMcpState.saving = true;
+    if (isOffloadModalOpen() && offloadState.tab === "mcp") {
+      renderOffloadPanel({ preserveScroll: true, animateTabs: false });
+    }
+    try {
+      const st = await apiFetch("/api/gemini-mcp/config", {
+        method: "POST",
+        body: JSON.stringify(patch || {}),
+        timeoutMs: 12000,
+      });
+      if (st && typeof st === "object") {
+        geminiMcpState.status = st;
+        geminiMcpState.loadedOnce = true;
+        geminiMcpState.error = "";
+        if (patch && Object.prototype.hasOwnProperty.call(patch, "app_name")) {
+          geminiMcpState.appNameDraft = String(st.app_name || patch.app_name || "AntigravityLocal");
+          geminiMcpState.appNameDirty = false;
+        }
+        _syncGeminiMcpToWebMeta(st);
+      }
+      if (toastMsg) showToast(toastMsg);
+      return true;
+    } catch (err) {
+      showToast(t("mcp.actionFail", { err: (err && err.message) || t("err.unknown") }));
+      return false;
+    } finally {
+      geminiMcpState.saving = false;
+      if (isOffloadModalOpen() && offloadState.tab === "mcp") {
+        renderOffloadPanel({ preserveScroll: true, animateTabs: false });
+      }
+    }
+  }
+
+  async function runGeminiMcpEndpointAction(actionKey, endpoint, bodyObj, successToast) {
+    if (geminiMcpState.busyAction) return null;
+    geminiMcpState.busyAction = actionKey;
+    if (isOffloadModalOpen() && offloadState.tab === "mcp") {
+      renderOffloadPanel({ preserveScroll: true, animateTabs: false });
+    }
+    try {
+      const res = await apiFetch(endpoint, {
+        method: "POST",
+        body: JSON.stringify(bodyObj || {}),
+        timeoutMs: 15000,
+      });
+      if (res && typeof res === "object" && ("enabled" in res || "mcp_url" in res || "oauth_password" in res)) {
+        geminiMcpState.status = res;
+        _syncGeminiMcpToWebMeta(res);
+      }
+      if (successToast) showToast(successToast);
+      return res;
+    } catch (err) {
+      showToast(t("mcp.actionFail", { err: (err && err.message) || t("err.unknown") }));
+      return null;
+    } finally {
+      geminiMcpState.busyAction = "";
+      if (isOffloadModalOpen() && offloadState.tab === "mcp") {
+        renderOffloadPanel({ preserveScroll: true, animateTabs: false });
+      }
+    }
+  }
+
+  async function dispatchGeminiTaskNoteToLocalAgy() {
+    if (geminiMcpState.busyAction) return;
+    const st = geminiMcpState.status || {};
+    const agyModel = _mcpResolveLocalAgyModel();
+    const workspace = String(st.workspace_root || state.workspaceRoot || "").trim();
+    geminiMcpState.busyAction = "dispatch";
+    if (isOffloadModalOpen() && offloadState.tab === "mcp") {
+      renderOffloadPanel({ preserveScroll: true, animateTabs: false });
+    }
+    try {
+      const res = await apiFetch("/api/gemini-mcp/dispatch-task-note", {
+        method: "POST",
+        body: JSON.stringify({
+          model: agyModel,
+          workspace,
+        }),
+        timeoutMs: 20000,
+      });
+      if (res && res.ok !== false && res.conversation_id) {
+        const cid = String(res.conversation_id);
+        state.selectedModel = agyModel;
+        state.newChatModel = agyModel;
+        persistConfig();
+        updateModelPill();
+        closeFullViewModal($("offload-modal"), { immediate: true });
+        showToast(t("mcp.toastDispatched"));
+        refreshConversationsThrottled(200);
+        openConversation(cid, { bypassEtag: true });
+      } else {
+        const msg = (res && (res.error || res.detail)) || t("err.unknown");
+        showToast(t("mcp.toastDispatchFail", { err: msg }));
+      }
+    } catch (err) {
+      const msg = (err && err.data && (err.data.error || err.data.detail)) || (err && err.message) || t("err.unknown");
+      showToast(t("mcp.toastDispatchFail", { err: msg }));
+    } finally {
+      geminiMcpState.busyAction = "";
+      if (isOffloadModalOpen() && offloadState.tab === "mcp") {
+        renderOffloadPanel({ preserveScroll: true, animateTabs: false });
+      }
+    }
+  }
+
+  async function rollbackGeminiMcpLastPatch() {
+    if (geminiMcpState.busyAction) return;
+    const st = geminiMcpState.status || {};
+    const patchId = String(st.last_patch_id || "").trim();
+    geminiMcpState.busyAction = "rollback";
+    if (isOffloadModalOpen() && offloadState.tab === "mcp") {
+      renderOffloadPanel({ preserveScroll: true, animateTabs: false });
+    }
+    try {
+      const res = await apiFetch("/api/gemini-mcp/rollback", {
+        method: "POST",
+        body: JSON.stringify(patchId ? { patch_id: patchId } : {}),
+        timeoutMs: 15000,
+      });
+      if (res && res.ok !== false) {
+        const restored = Array.isArray(res.restored_files) ? res.restored_files.length : 0;
+        showToast(t("mcp.toastRollbackOk", { count: restored }));
+        await Promise.all([loadGeminiMcpStatus({ silent: true }), loadGeminiMcpAudit({ silent: true })]);
+      } else {
+        showToast(t("mcp.toastRollbackFail", { err: (res && res.error) || t("err.unknown") }));
+      }
+    } catch (err) {
+      showToast(t("mcp.toastRollbackFail", { err: (err && err.message) || t("err.unknown") }));
+    } finally {
+      geminiMcpState.busyAction = "";
+      if (isOffloadModalOpen() && offloadState.tab === "mcp") {
+        renderOffloadPanel({ preserveScroll: true, animateTabs: false });
+      }
+    }
+  }
+
+  async function createGeminiMcpCheckpoint() {
+    if (geminiMcpState.busyAction) return;
+    const pathEl = $("mcp-cp-path-input");
+    const labelEl = $("mcp-cp-label-input");
+    const st = geminiMcpState.status || {};
+    const extraArr = Array.isArray(st.extra_roots) ? st.extra_roots : [];
+    const defaultPath = extraArr[0] || String(st.workspace_root || state.workspaceRoot || "").trim();
+    const targetPath = String(pathEl ? pathEl.value : (geminiMcpState.cpPathDirty ? geminiMcpState.cpPathDraft : defaultPath)).trim();
+    const label = String(labelEl ? labelEl.value : geminiMcpState.cpLabelDraft).trim();
+    geminiMcpState.busyAction = "create-checkpoint";
+    if (isOffloadModalOpen() && offloadState.tab === "mcp") {
+      renderOffloadPanel({ preserveScroll: true, animateTabs: false });
+    }
+    try {
+      const res = await apiFetch("/api/gemini-mcp/checkpoints/create", {
+        method: "POST",
+        body: JSON.stringify({ path: targetPath, label }),
+        timeoutMs: 60000,
+      });
+      if (res && res.ok !== false) {
+        geminiMcpState.cpLabelDraft = "";
+        showToast(t("mcp.toastCpCreated", {
+          count: Number(res.file_count || 0),
+          size: formatSize(Number(res.total_bytes || 0)),
+        }));
+        await Promise.all([
+          loadGeminiMcpStatus({ silent: true }),
+          loadGeminiMcpCheckpoints({ silent: true }),
+        ]);
+      } else {
+        showToast(t("mcp.toastCpFail", { err: (res && res.error) || t("err.unknown") }));
+      }
+    } catch (err) {
+      const msg = (err && err.data && err.data.error) || (err && err.message) || t("err.unknown");
+      showToast(t("mcp.toastCpFail", { err: msg }));
+    } finally {
+      geminiMcpState.busyAction = "";
+      if (isOffloadModalOpen() && offloadState.tab === "mcp") {
+        renderOffloadPanel({ preserveScroll: true, animateTabs: false });
+      }
+    }
+  }
+
+  async function restoreGeminiMcpCheckpoint(checkpointId) {
+    if (geminiMcpState.busyAction || !checkpointId) return;
+    geminiMcpState.busyAction = `restore:${checkpointId}`;
+    if (isOffloadModalOpen() && offloadState.tab === "mcp") {
+      renderOffloadPanel({ preserveScroll: true, animateTabs: false });
+    }
+    try {
+      const res = await apiFetch("/api/gemini-mcp/checkpoints/restore", {
+        method: "POST",
+        body: JSON.stringify({ checkpoint_id: checkpointId, delete_extra_files: true }),
+        timeoutMs: 60000,
+      });
+      if (res && res.ok !== false) {
+        showToast(t("mcp.toastCpRestored", {
+          restored: Number(res.restored_count || 0),
+          deleted: Number(res.deleted_extra_count || 0),
+        }));
+        await Promise.all([
+          loadGeminiMcpStatus({ silent: true }),
+          loadGeminiMcpCheckpoints({ silent: true }),
+          loadGeminiMcpAudit({ silent: true }),
+        ]);
+      } else {
+        showToast(t("mcp.toastCpRestoreFail", { err: (res && res.error) || t("err.unknown") }));
+      }
+    } catch (err) {
+      const msg = (err && err.data && err.data.error) || (err && err.message) || t("err.unknown");
+      showToast(t("mcp.toastCpRestoreFail", { err: msg }));
+    } finally {
+      geminiMcpState.busyAction = "";
+      if (isOffloadModalOpen() && offloadState.tab === "mcp") {
+        renderOffloadPanel({ preserveScroll: true, animateTabs: false });
+      }
+    }
+  }
+
+  async function deleteGeminiMcpCheckpoint(checkpointId) {
+    if (geminiMcpState.busyAction || !checkpointId) return;
+    geminiMcpState.busyAction = `delete:${checkpointId}`;
+    if (isOffloadModalOpen() && offloadState.tab === "mcp") {
+      renderOffloadPanel({ preserveScroll: true, animateTabs: false });
+    }
+    try {
+      const res = await apiFetch("/api/gemini-mcp/checkpoints/delete", {
+        method: "POST",
+        body: JSON.stringify({ checkpoint_id: checkpointId }),
+        timeoutMs: 20000,
+      });
+      if (res && res.ok !== false) {
+        showToast(t("mcp.toastCpDeleted"));
+        await Promise.all([
+          loadGeminiMcpStatus({ silent: true }),
+          loadGeminiMcpCheckpoints({ silent: true }),
+        ]);
+      } else {
+        showToast(t("mcp.actionFail", { err: (res && res.error) || t("err.unknown") }));
+      }
+    } catch (err) {
+      const msg = (err && err.data && err.data.error) || (err && err.message) || t("err.unknown");
+      showToast(t("mcp.actionFail", { err: msg }));
+    } finally {
+      geminiMcpState.busyAction = "";
+      if (isOffloadModalOpen() && offloadState.tab === "mcp") {
+        renderOffloadPanel({ preserveScroll: true, animateTabs: false });
+      }
+    }
   }
 
   function _offloadPrefersReducedMotion() {
@@ -21273,6 +24555,8 @@
     }
     offloadState.status = candidate;
     offloadState.offline = false;
+    offloadState.tasksOfflineFallback = false;
+    offloadState.archivesOfflineFallback = false;
     offloadState.error = "";
     if (!state.offloadAvailable) {
       state.offloadAvailable = true;
@@ -21415,6 +24699,18 @@
   function _offloadUpdateSubtitle() {
     const subEl = $("offload-subtitle");
     if (!subEl) return;
+    if (offloadState.tab === "mcp") {
+      const mst = geminiMcpState.status;
+      if (mst && mst.enabled) {
+        subEl.textContent = t("mcp.subEnabled", {
+          tier: _mcpTierLabel(mst.permission_tier),
+          tokens: Number(mst.active_tokens_count || 0),
+        });
+      } else {
+        subEl.textContent = t("mcp.subDisabled");
+      }
+      return;
+    }
     if (offloadState.offline || !offloadState.status) {
       subEl.textContent = offloadState.offline ? t("offload.subOffline") : t("offload.subDefault");
       return;
@@ -21453,6 +24749,8 @@
         if (Number.isFinite(Number(data.legacy_count))) {
           offloadState.tasksLegacyCount = Math.max(0, Number(data.legacy_count));
         }
+        offloadState.tasksLoadedOnce = true;
+        offloadState.tasksOfflineFallback = Boolean(data.offline_fallback);
       }
     } catch (err) {
       if (!silent) showToast(t("offload.queryFail", { err: err.message || t("err.unknown") }));
@@ -21524,6 +24822,7 @@
           offloadState.archivesRemoteUncleanedCount = Math.max(0, Number(data.remote_uncleaned_count));
         }
         offloadState.archivesLoadedOnce = true;
+        offloadState.archivesOfflineFallback = Boolean(data.offline_fallback);
       }
     } catch (err) {
       if (!silent) showToast(t("offload.queryFail", { err: err.message || t("err.unknown") }));
@@ -21730,6 +25029,8 @@
           if (Number.isFinite(Number(tRes.value.legacy_count))) {
             offloadState.tasksLegacyCount = Math.max(0, Number(tRes.value.legacy_count));
           }
+          offloadState.tasksLoadedOnce = true;
+          offloadState.tasksOfflineFallback = Boolean(tRes.value.offline_fallback);
         }
       }
       if (wantArchives) {
@@ -21746,6 +25047,7 @@
             offloadState.archivesRemoteUncleanedCount = Math.max(0, Number(aRes.value.remote_uncleaned_count));
           }
           offloadState.archivesLoadedOnce = true;
+          offloadState.archivesOfflineFallback = Boolean(aRes.value.offline_fallback);
         }
       }
       if (wantStats) {
@@ -21988,6 +25290,21 @@
       renderOffloadPanel({ preserveScroll: true, animateTabs: false });
       syncOffloadPolling();
     }
+  }
+
+  function _offloadIsOfflineReadOnly() {
+    return Boolean(offloadState.offline && !state.offloadAvailable);
+  }
+
+  function _offloadRenderOfflineReadOnlyBanner() {
+    const startBtnHtml = state.offloadInstalled
+      ? `<button type="button" class="m3-btn tonal sm" data-offload-action="start-daemon"${state.offloadStarting ? " disabled" : ""}>${escHtml(state.offloadStarting ? (I18N.isEn() ? "Starting..." : "正在启动...") : (I18N.isEn() ? "Start Service" : "启动服务"))}</button>`
+      : "";
+    return `
+      <div class="offload-banner warn offload-offline-ro-banner">
+        <span class="offload-banner-text">${escHtml(t("offload.offlineReadOnlyBanner"))}</span>
+        ${startBtnHtml}
+      </div>`;
   }
 
   function _offloadRenderOfflineCard() {
@@ -22256,6 +25573,8 @@
     const errMsg = String(det.error_message || "").trim();
     const promptPrev = String(det.prompt_preview || "").trim();
     const outputPrev = String(det.output_preview || "");
+    const filesHtml = _offloadRenderFilesSectionHtml(det, taskSummaryObj);
+    const isOfflineRo = _offloadIsOfflineReadOnly();
 
     return `
       ${isLoading && !offloadState.taskDetails[id] ? `<div class="offload-card-sub">${escHtml(t("offload.detailLoading"))}</div>` : ""}
@@ -22306,10 +25625,11 @@
           ? `<pre class="offload-output-pre">${escHtml(outputPrev)}</pre>`
           : `<div class="offload-card-sub">${escHtml(isLoading ? t("offload.detailLoading") : t("offload.outputEmpty"))}</div>`}
       </div>
+      ${filesHtml}
       <div class="offload-btn-row">
         ${outputPrev ? `<button type="button" class="m3-btn tonal sm" data-offload-copy-task="${escHtml(id)}">${escHtml(t("offload.copyOutputBtn"))}</button>` : ""}
         ${isActive ? `<button type="button" class="m3-btn outlined sm" data-offload-refresh-detail="${escHtml(id)}"${isLoading ? " disabled" : ""}>${escHtml(t("offload.refreshDetailBtn"))}</button>` : ""}
-        ${isActive ? `<button type="button" class="m3-btn danger-tonal sm" data-offload-cancel-task="${escHtml(id)}"${isCancelling ? " disabled" : ""}>${escHtml(isCancelling ? t("offload.cancellingBtn") : t("offload.cancelTaskBtn"))}</button>` : ""}
+        ${isActive && !isOfflineRo ? `<button type="button" class="m3-btn danger-tonal sm" data-offload-cancel-task="${escHtml(id)}"${isCancelling ? " disabled" : ""}>${escHtml(isCancelling ? t("offload.cancellingBtn") : t("offload.cancelTaskBtn"))}</button>` : ""}
       </div>`;
   }
 
@@ -22355,6 +25675,8 @@
     const busyAny = Boolean(offloadState.archiveBusy);
     const busyRemOne = offloadState.archiveBusy === `delete-remote:${id}`;
     const busyLocOne = offloadState.archiveBusy === `delete-local:${id}`;
+    const filesHtml = _offloadRenderFilesSectionHtml(det, archItem);
+    const isOfflineRo = _offloadIsOfflineReadOnly();
 
     return `
       ${isLoading && !hasFullDetail ? `<div class="offload-card-sub">${escHtml(t("offload.archiveDetailLoading"))}</div>` : ""}
@@ -22420,9 +25742,10 @@
           ? `<pre class="offload-archive-pre response">${escHtml(respTxt)}</pre>`
           : `<div class="offload-card-sub">${escHtml(isLoading ? t("offload.archiveDetailLoading") : t("offload.outputEmpty"))}</div>`}
       </div>
+      ${filesHtml}
       <div class="offload-btn-row">
-        <button type="button" class="m3-btn outlined sm" data-offload-archive-del-remote="${escHtml(id)}"${busyAny || remoteDeleted || !hasRemote ? " disabled" : ""}>${escHtml(busyRemOne ? t("offload.archiveDeletingBtn") : t("offload.archiveDelRemoteBtn"))}</button>
-        <button type="button" class="m3-btn danger-tonal sm" data-offload-archive-del-local="${escHtml(id)}"${busyAny ? " disabled" : ""}>${escHtml(busyLocOne ? t("offload.archiveDeletingBtn") : t("offload.archiveDelLocalBtn"))}</button>
+        <button type="button" class="m3-btn outlined sm" data-offload-archive-del-remote="${escHtml(id)}"${busyAny || isOfflineRo || remoteDeleted || !hasRemote ? " disabled" : ""}>${escHtml(busyRemOne ? t("offload.archiveDeletingBtn") : t("offload.archiveDelRemoteBtn"))}</button>
+        <button type="button" class="m3-btn danger-tonal sm" data-offload-archive-del-local="${escHtml(id)}"${busyAny || isOfflineRo ? " disabled" : ""}>${escHtml(busyLocOne ? t("offload.archiveDeletingBtn") : t("offload.archiveDelLocalBtn"))}</button>
       </div>`;
   }
 
@@ -22465,6 +25788,7 @@
       const savedTok = Number(item?.saved_tokens || 0);
       const receipt = String(item?.receipt_code || "").trim();
       const created = item?.created_at ? _offloadFmtTaskTime(item.created_at) : "";
+      const { fileCount } = _offloadExtractTaskFiles(offloadState.archiveDetails[id] || item, item);
       const metaParts = [
         dur,
         savedTok > 0 ? t("offload.savedTokMeta", { tok: fmtTokens(savedTok) }) : "",
@@ -22482,6 +25806,7 @@
                 <span class="offload-pill primary">${escHtml(_offloadModeShort(item?.mode))}</span>
                 ${item?.model ? `<span class="offload-pill">${escHtml(_offloadModelDisplayName(item.model))}</span>` : ""}
                 ${_offloadRenderThinkingPill(item?.thinking_level, item?.mode, item?.model)}
+                ${fileCount > 0 ? `<span class="offload-pill accent">${escHtml(t("offload.filesCountPill", { n: fileCount }))}</span>` : ""}
                 ${subLbl ? `<span class="offload-pill accent">${escHtml(subLbl)}</span>` : ""}
                 ${parentId ? `<span class="offload-pill offload-mono">${escHtml(t("offload.parentJobTag", { id: parentId.slice(0, 10) }))}</span>` : ""}
               </div>
@@ -22520,15 +25845,17 @@
         : t("offload.subTabArchives");
     }
     const busyAny = Boolean(offloadState.archiveBusy);
+    const isOfflineRo = _offloadIsOfflineReadOnly();
     const remAllBtn = $("offload-body")?.querySelector('[data-offload-action="delete-remote-all"]');
-    if (remAllBtn) remAllBtn.disabled = busyAny || remoteCount === 0;
+    if (remAllBtn) remAllBtn.disabled = busyAny || isOfflineRo || remoteCount === 0;
     const locAllBtn = $("offload-body")?.querySelector('[data-offload-action="delete-local-all"]');
-    if (locAllBtn) locAllBtn.disabled = busyAny || localCount === 0;
+    if (locAllBtn) locAllBtn.disabled = busyAny || isOfflineRo || localCount === 0;
   }
 
   function _offloadRenderArchivesSubView() {
     const { localCount, remoteCount } = _offloadArchiveCounts(offloadState.status);
     const busyAny = Boolean(offloadState.archiveBusy);
+    const isOfflineRo = _offloadIsOfflineReadOnly();
     const busyRemAll = offloadState.archiveBusy === "delete-remote-all";
     const busyLocAll = offloadState.archiveBusy === "delete-local-all";
     const filters = [
@@ -22550,8 +25877,8 @@
         <div id="offload-archive-summary-line" class="offload-archive-summary-line offload-mono">${escHtml(t("offload.archiveSummaryLine", { local: localCount, remote: remoteCount }))}</div>
         <p class="offload-card-sub">${escHtml(t("offload.archiveSummaryNote"))}</p>
         <div class="offload-btn-row">
-          <button type="button" class="m3-btn tonal sm" data-offload-action="delete-remote-all"${busyAny || remoteCount === 0 ? " disabled" : ""}>${escHtml(busyRemAll ? t("offload.btnCleaningRemote") : t("offload.btnCleanRemoteAll"))}</button>
-          <button type="button" class="m3-btn danger-tonal sm" data-offload-action="delete-local-all"${busyAny || localCount === 0 ? " disabled" : ""}>${escHtml(busyLocAll ? t("offload.btnCleaningLocal") : t("offload.btnCleanLocalAll"))}</button>
+          <button type="button" class="m3-btn tonal sm" data-offload-action="delete-remote-all"${busyAny || isOfflineRo || remoteCount === 0 ? " disabled" : ""}>${escHtml(busyRemAll ? t("offload.btnCleaningRemote") : t("offload.btnCleanRemoteAll"))}</button>
+          <button type="button" class="m3-btn danger-tonal sm" data-offload-action="delete-local-all"${busyAny || isOfflineRo || localCount === 0 ? " disabled" : ""}>${escHtml(busyLocAll ? t("offload.btnCleaningLocal") : t("offload.btnCleanLocalAll"))}</button>
         </div>
       </div>
 
@@ -22570,9 +25897,19 @@
   }
 
   function _offloadRenderTasksTab() {
-    if (offloadState.offline && !offloadState.status) {
+    const isOfflineRo = _offloadIsOfflineReadOnly();
+    const hasOfflineTasksData = Boolean(
+      offloadState.tasksOfflineFallback ||
+      offloadState.archivesOfflineFallback ||
+      offloadState.tasks.length ||
+      offloadState.archives.length ||
+      offloadState.tasksLoading ||
+      offloadState.archivesLoading
+    );
+    if (isOfflineRo && !offloadState.status && !hasOfflineTasksData) {
       return _offloadRenderOfflineCard();
     }
+    const offlineRoBannerHtml = isOfflineRo ? _offloadRenderOfflineReadOnlyBanner() : "";
     const subView = offloadState.tasksSubView === "archives" ? "archives" : "runs";
     const { localCount } = _offloadArchiveCounts(offloadState.status);
     const subToggleHtml = `
@@ -22583,7 +25920,7 @@
       </div>`;
 
     if (subView === "archives") {
-      return `${subToggleHtml}${_offloadRenderArchivesSubView()}`;
+      return `${offlineRoBannerHtml}${subToggleHtml}${_offloadRenderArchivesSubView()}`;
     }
 
     const filters = [
@@ -22619,6 +25956,7 @@
         const parentId = String(item?.parent_job_id || "").trim();
         const isLegacy = Boolean(item?.is_legacy || id.startsWith("leg_"));
         const created = item?.created_at ? _offloadFmtTaskTime(item.created_at) : "";
+        const { fileCount } = _offloadExtractTaskFiles(offloadState.taskDetails[id] || item, item);
         const metaParts = [
           _offloadSourceLabel(item?.source),
           dur,
@@ -22637,6 +25975,7 @@
                   <span class="offload-pill primary">${escHtml(_offloadModeShort(item?.mode))}</span>
                   ${item?.model ? `<span class="offload-pill">${escHtml(_offloadModelDisplayName(item.model))}</span>` : ""}
                   ${_offloadRenderThinkingPill(item?.thinking_level, item?.mode, item?.model)}
+                  ${fileCount > 0 ? `<span class="offload-pill accent">${escHtml(t("offload.filesCountPill", { n: fileCount }))}</span>` : ""}
                   ${isLegacy ? `<span class="offload-pill offload-legacy-pill">${escHtml(t("offload.legacyBadge"))}</span>` : ""}
                   ${subLbl ? `<span class="offload-pill accent">${escHtml(subLbl)}</span>` : ""}
                   ${parentId ? `<span class="offload-pill offload-mono">${escHtml(t("offload.parentJobTag", { id: parentId.slice(0, 10) }))}</span>` : ""}
@@ -22657,6 +25996,7 @@
     }
 
     return `
+      ${offlineRoBannerHtml}
       ${subToggleHtml}
       <div class="offload-tasks-toolbar">
         <div class="offload-chip-strip" role="tablist" aria-label="${escHtml(t("offload.filterAria"))}">${filterHtml}${legacyChipHtml}</div>
@@ -22696,6 +26036,7 @@
         ${outputPrev
           ? `<pre class="offload-output-pre">${escHtml(outputPrev)}</pre>`
           : (isActive ? `<p class="offload-card-sub">${escHtml(t("offload.testWaitingOutput"))}</p>` : (!errCode && !errMsg ? `<p class="offload-card-sub">${escHtml(t("offload.outputEmpty"))}</p>` : ""))}
+        ${_offloadRenderFilesSectionHtml(cur)}
         <div class="offload-btn-row">
           ${outputPrev ? `<button type="button" class="m3-btn tonal sm" data-offload-action="copy-test-output">${escHtml(t("offload.copyOutputBtn"))}</button>` : ""}
           ${isActive && tid ? `<button type="button" class="m3-btn danger-tonal sm" data-offload-cancel-task="${escHtml(tid)}"${isCancelling ? " disabled" : ""}>${escHtml(isCancelling ? t("offload.cancellingBtn") : t("offload.cancelTaskBtn"))}</button>` : ""}
@@ -23187,6 +26528,383 @@
       </div>`;
   }
 
+  function _offloadRenderMcpTab() {
+    if (geminiMcpState.loading && !geminiMcpState.status) {
+      return `<div class="empty-placeholder">${escHtml(t("mcp.loading"))}</div>`;
+    }
+    if (!geminiMcpState.status && geminiMcpState.error) {
+      return `
+        <div class="offload-card">
+          <div class="offload-banner danger">
+            <span class="offload-banner-text">${escHtml(t("mcp.loadFail", { err: geminiMcpState.error }))}</span>
+          </div>
+          <div class="offload-btn-row">
+            <button type="button" class="m3-btn filled sm" data-mcp-action="reload-all">${escHtml(t("mcp.retryBtn"))}</button>
+          </div>
+        </div>`;
+    }
+
+    const st = geminiMcpState.status || {};
+    const enabled = Boolean(st.enabled);
+    const tier = ["readonly", "handoff", "patch", "full_agent"].includes(String(st.permission_tier || "").toLowerCase())
+      ? String(st.permission_tier).toLowerCase()
+      : "handoff";
+    const appName = geminiMcpState.appNameDirty
+      ? geminiMcpState.appNameDraft
+      : String(st.app_name || "AntigravityLocal");
+    const extraRootsText = geminiMcpState.extraRootsDirty
+      ? geminiMcpState.extraRootsDraft
+      : (Array.isArray(st.extra_roots) ? st.extra_roots.join("\n") : "");
+    const allowPathSecret = st.allow_path_secret !== false;
+    const urlFixed = Boolean(st.public_url_fixed);
+    const urlKindLbl = _mcpUrlKindLabel(st.public_url_kind);
+    const mcpUrl = String(st.mcp_url || "").trim();
+    const mcpSecretUrl = String(st.mcp_secret_url || "").trim();
+    const oauthPwd = String(st.oauth_password || "").trim();
+    const maskedSecretUrl = mcpSecretUrl
+      ? mcpSecretUrl.replace(/(\/mcp\/)([^/?#]+)/i, "$1••••••••••••••••")
+      : "--";
+    const maskedPwd = oauthPwd ? "•".repeat(Math.min(18, Math.max(10, oauthPwd.length))) : "--";
+    const activeTokens = Number(st.active_tokens_count || 0) || 0;
+    const toolsList = Array.isArray(st.tools) ? st.tools : [];
+    const enabledToolsCount = toolsList.filter((x) => x && x.enabled !== false).length;
+    const wsRoot = String(st.workspace_root || state.workspaceRoot || "").trim();
+    const busy = Boolean(geminiMcpState.saving || geminiMcpState.busyAction);
+
+    const tierDescKey = tier === "readonly"
+      ? "mcp.tierReadonlyDesc"
+      : (tier === "patch" ? "mcp.tierPatchDesc" : (tier === "full_agent" ? "mcp.tierFullAgentDesc" : "mcp.tierHandoffDesc"));
+
+    const toolsStripHtml = toolsList.length
+      ? `<div class="offload-field">
+           <div class="offload-label"><span>${escHtml(t("mcp.toolsListLabel", { enabled: enabledToolsCount, total: toolsList.length }))}</span></div>
+           <div class="mcp-tools-strip">${toolsList.map((tool) => {
+             const isOn = tool.enabled !== false;
+             const cls = isOn ? (tool.read_only ? "is-on is-ro" : "is-on is-rw") : "is-off";
+             return `<span class="mcp-tool-chip ${cls}" title="${escHtml(tool.description || "")}">${escHtml(tool.name || "")}</span>`;
+           }).join("")}</div>
+         </div>`
+      : "";
+
+    const taskNote = geminiMcpState.taskNote || { exists: Boolean(st.task_note_exists), content: "", size_bytes: 0, mtime: "" };
+    const noteExists = Boolean(taskNote.exists && String(taskNote.content || "").trim());
+    const noteSizeStr = taskNote.size_bytes ? formatSize(Number(taskNote.size_bytes) || 0) : "";
+    const noteMtimeStr = taskNote.mtime ? _offloadFmtTaskTime(taskNote.mtime) : "";
+    const targetAgyModel = _mcpResolveLocalAgyModel();
+    const targetAgyLabel = shortModelLabel(targetAgyModel, { includeCustomOrch: true });
+
+    const auditLogs = Array.isArray(geminiMcpState.audit) ? geminiMcpState.audit : [];
+    const hasBackup = Boolean(st.last_patch_id || Number(st.patch_backups_count || 0) > 0);
+    const autoCpOn = st.auto_checkpoint_before_cmd !== false;
+    const checkpoints = Array.isArray(geminiMcpState.checkpoints) ? geminiMcpState.checkpoints : [];
+    const extraRootsArr = Array.isArray(st.extra_roots) ? st.extra_roots.filter(Boolean) : [];
+    const cpQuickPaths = [];
+    for (const p of extraRootsArr) {
+      if (!cpQuickPaths.includes(p)) cpQuickPaths.push(p);
+    }
+    if (wsRoot && !cpQuickPaths.includes(wsRoot)) cpQuickPaths.push(wsRoot);
+    const cpPathVal = geminiMcpState.cpPathDirty
+      ? geminiMcpState.cpPathDraft
+      : (extraRootsArr[0] || wsRoot || "");
+    const cpLabelVal = geminiMcpState.cpLabelDraft || "";
+    const _cpTriggerMeta = (trig) => {
+      const k = String(trig || "manual").toLowerCase();
+      if (k === "auto_cmd") return { label: t("mcp.cpTrigAuto"), cls: "is-auto" };
+      if (k === "pre_restore") return { label: t("mcp.cpTrigSafety"), cls: "is-safety" };
+      if (k === "mcp_tool") return { label: t("mcp.cpTrigMcp"), cls: "" };
+      return { label: t("mcp.cpTrigManual"), cls: "" };
+    };
+    const cpPickChipsHtml = cpQuickPaths.length
+      ? `<div class="mcp-cp-picks">${cpQuickPaths.map((p) => {
+          const clean = String(p).replace(/[\\/]+$/, "");
+          const parts = clean.split(/[\\/]/).filter(Boolean);
+          const shortLbl = parts.length ? parts[parts.length - 1] : clean;
+          const isActive = cpPathVal.trim().replace(/[\\/]+$/, "") === clean;
+          return `<button type="button" class="mcp-cp-pick-chip${isActive ? " is-active" : ""}" data-mcp-cp-pick="${escHtml(p)}" title="${escHtml(p)}">${escHtml(shortLbl)}</button>`;
+        }).join("")}</div>`
+      : "";
+    const checkpointsHtml = checkpoints.length
+      ? `<div class="mcp-audit-list">${checkpoints.slice(0, 30).map((cp) => {
+          const cid = String(cp?.checkpoint_id || "");
+          const trig = _cpTriggerMeta(cp?.trigger);
+          const fcnt = Number(cp?.file_count || 0);
+          const totalSz = formatSize(Number(cp?.total_bytes || 0));
+          const skippedLarge = Number(cp?.skipped_large_count || 0);
+          const tsStr = cp?.created_at ? _offloadFmtTaskTime(cp.created_at) : "";
+          const restoringThis = geminiMcpState.busyAction === `restore:${cid}`;
+          return `
+            <div class="mcp-audit-item">
+              <div class="mcp-audit-head">
+                <span class="mcp-audit-tool">${escHtml(cp?.label || cid)}</span>
+                <div class="mcp-audit-badges">
+                  <span class="mcp-audit-tag ${trig.cls}">${escHtml(trig.label)}</span>
+                  <span class="mcp-audit-tag offload-mono">${escHtml(t("mcp.cpMeta", { count: fcnt, size: totalSz }))}</span>
+                </div>
+              </div>
+              ${cp?.target_dir ? `<div class="mcp-audit-files offload-mono">${escHtml(cp.target_dir)}</div>` : ""}
+              <div class="mcp-cp-item-foot">
+                <span class="mcp-audit-time offload-mono">${escHtml(tsStr)}${skippedLarge > 0 ? ` · ${escHtml(t("mcp.cpSkippedLarge", { count: skippedLarge }))}` : ""}</span>
+                <div class="mcp-cp-item-actions">
+                  <button type="button" class="m3-btn tonal sm" data-mcp-cp-restore="${escHtml(cid)}" data-mcp-cp-label="${escHtml(cp?.label || cid)}" data-mcp-cp-dir="${escHtml(cp?.target_dir || "")}"${busy ? " disabled" : ""}>${escHtml(restoringThis ? t("mcp.btnCpRestoring") : t("mcp.btnCpRestore"))}</button>
+                  <button type="button" class="m3-btn outlined sm" data-mcp-cp-delete="${escHtml(cid)}" data-mcp-cp-label="${escHtml(cp?.label || cid)}"${busy ? " disabled" : ""}>${escHtml(t("mcp.btnCpDelete"))}</button>
+                </div>
+              </div>
+            </div>`;
+        }).join("")}</div>`
+      : `<div class="offload-card-sub">${escHtml(t("mcp.cpEmpty"))}</div>`;
+    const auditItemsHtml = auditLogs.length
+      ? `<div class="mcp-audit-list">${auditLogs.slice(0, 30).map((item) => {
+          const ok = item && item.ok !== false;
+          const durMs = Number(item?.duration_ms || 0);
+          const durStr = durMs > 0 ? (durMs >= 1000 ? `${(durMs / 1000).toFixed(1)}s` : `${Math.round(durMs)}ms`) : "";
+          const tsStr = item?.timestamp ? _offloadFmtTaskTime(item.timestamp) : "";
+          const filesTxt = Array.isArray(item?.files_touched) && item.files_touched.length
+            ? item.files_touched.join(", ")
+            : "";
+          return `
+            <div class="mcp-audit-item${ok ? "" : " is-err"}">
+              <div class="mcp-audit-head">
+                <span class="mcp-audit-tool offload-mono">${escHtml(item?.tool || "tool")}</span>
+                <div class="mcp-audit-badges">
+                  ${item?.auth_mode ? `<span class="mcp-audit-tag">${escHtml(item.auth_mode)}</span>` : ""}
+                  ${durStr ? `<span class="mcp-audit-tag offload-mono">${escHtml(durStr)}</span>` : ""}
+                  <span class="mcp-audit-status ${ok ? "ok" : "err"}">${ok ? "OK" : "ERR"}</span>
+                </div>
+              </div>
+              ${item?.args_summary ? `<div class="mcp-audit-summary offload-mono">${escHtml(item.args_summary)}</div>` : ""}
+              ${filesTxt ? `<div class="mcp-audit-files offload-mono">${escHtml(filesTxt)}</div>` : ""}
+              ${item?.error ? `<div class="mcp-audit-err">${escHtml(item.error)}</div>` : ""}
+              ${tsStr ? `<div class="mcp-audit-time offload-mono">${escHtml(tsStr)}</div>` : ""}
+            </div>`;
+        }).join("")}</div>`
+      : `<div class="offload-card-sub">${escHtml(t("mcp.auditEmpty"))}</div>`;
+
+    return `
+      <!-- Card 1: Master Switch & Permission Tier -->
+      <div class="offload-card">
+        <div class="offload-card-head">
+          <span class="offload-card-title">${escHtml(t("mcp.masterTitle"))}</span>
+          <span class="offload-pill ${enabled ? "success" : ""}">
+            <span class="offload-dot ${enabled ? "ok" : ""}"></span>
+            ${escHtml(enabled ? t("mcp.statusOn") : t("mcp.statusOff"))}
+          </span>
+        </div>
+        <div class="offload-switch-group">
+          <div class="offload-switch-row highlight">
+            <div class="offload-switch-text">
+              <span class="offload-switch-title">${escHtml(t("mcp.toggleTitle"))}</span>
+              <span class="offload-switch-desc">${escHtml(enabled ? t("mcp.toggleDescOn") : t("mcp.toggleDescOff"))}</span>
+            </div>
+            <button type="button" class="offload-switch${enabled ? " on" : ""}" role="switch" aria-checked="${enabled ? "true" : "false"}" aria-label="${escHtml(t("mcp.toggleAria"))}" data-mcp-action="toggle-enabled"${busy ? " disabled" : ""}></button>
+          </div>
+        </div>
+
+        <div class="offload-field">
+          <div class="offload-label">
+            <span>${escHtml(t("mcp.tierLabel"))}</span>
+            <span class="offload-pill ${tier === "full_agent" ? "danger" : (tier === "patch" ? "warn" : "primary")}">${escHtml(_mcpTierLabel(tier))}</span>
+          </div>
+          <div id="mcp-tier-seg" class="m3-segmented sm seg-animated" role="radiogroup" aria-label="${escHtml(t("mcp.tierAria"))}">
+            <span class="seg-indicator" aria-hidden="true"></span>
+            <button type="button" class="seg-btn${tier === "readonly" ? " active" : ""}" role="radio" aria-checked="${tier === "readonly" ? "true" : "false"}" data-mcp-tier="readonly"${busy ? " disabled" : ""}>${escHtml(t("mcp.tierReadonly"))}</button>
+            <button type="button" class="seg-btn${tier === "handoff" ? " active" : ""}" role="radio" aria-checked="${tier === "handoff" ? "true" : "false"}" data-mcp-tier="handoff"${busy ? " disabled" : ""}>${escHtml(t("mcp.tierHandoff"))}</button>
+            <button type="button" class="seg-btn${tier === "patch" ? " active" : ""}" role="radio" aria-checked="${tier === "patch" ? "true" : "false"}" data-mcp-tier="patch"${busy ? " disabled" : ""}>${escHtml(t("mcp.tierPatch"))}</button>
+            <button type="button" class="seg-btn${tier === "full_agent" ? " active" : ""}" role="radio" aria-checked="${tier === "full_agent" ? "true" : "false"}" data-mcp-tier="full_agent"${busy ? " disabled" : ""}>${escHtml(t("mcp.tierFullAgent"))}</button>
+          </div>
+          <p class="offload-card-sub">${escHtml(t(tierDescKey))}</p>
+        </div>
+
+        ${tier === "patch" ? `
+          <div class="offload-banner warn" role="alert">
+            <span class="offload-banner-text">${escHtml(t("mcp.tierPatchWarn"))}</span>
+          </div>` : ""}
+
+        ${tier === "full_agent" ? `
+          <div class="offload-banner danger" role="alert">
+            <span class="offload-banner-text">${escHtml(t("mcp.tierFullAgentWarn"))}</span>
+          </div>` : ""}
+
+        ${toolsStripHtml}
+      </div>
+
+      <!-- Card 2: Public Fixed HTTPS Endpoint & Auth -->
+      <div class="offload-card">
+        <div class="offload-card-head">
+          <span class="offload-card-title">${escHtml(t("mcp.endpointCardTitle"))}</span>
+          <span class="offload-pill ${urlFixed ? "success" : "warn"}">
+            <span class="offload-dot ${urlFixed ? "ok" : "warn"}"></span>
+            ${escHtml(urlFixed ? t("mcp.urlFixedBadge", { kind: urlKindLbl }) : t("mcp.urlNotFixedBadge", { kind: urlKindLbl }))}
+          </span>
+        </div>
+
+        ${!urlFixed ? `
+          <div class="offload-banner warn" role="alert">
+            <div class="offload-banner-text">
+              <div class="mcp-warn-strong">${escHtml(t("mcp.notFixedWarnTitle"))}</div>
+              <div>${escHtml(t("mcp.notFixedWarnBody"))}</div>
+            </div>
+          </div>` : ""}
+
+        <div class="mcp-guide-box">
+          <div class="mcp-guide-title">${escHtml(t("mcp.guideTitle"))}</div>
+          <div class="mcp-guide-step">${escHtml(t("mcp.guideStep1"))}</div>
+          <div class="mcp-guide-step">${escHtml(t("mcp.guideStep2"))}</div>
+          <div class="mcp-guide-step">${escHtml(t("mcp.guideStep3"))}</div>
+        </div>
+
+        <div class="offload-field">
+          <div class="offload-label"><span>${escHtml(t("mcp.oauthUrlLabel"))}</span></div>
+          <div class="mcp-secret-box">
+            <span class="mcp-secret-val offload-mono">${escHtml(mcpUrl || "--")}</span>
+            <div class="mcp-secret-btns">
+              <button type="button" class="m3-btn tonal sm" data-mcp-copy="mcp_url"${!mcpUrl ? " disabled" : ""}>${escHtml(t("mcp.btnCopy"))}</button>
+            </div>
+          </div>
+        </div>
+
+        <div class="offload-switch-group">
+          <div class="offload-switch-row">
+            <div class="offload-switch-text">
+              <span class="offload-switch-title">${escHtml(t("mcp.pathSecretSwitch"))}</span>
+              <span class="offload-switch-desc">${escHtml(t("mcp.pathSecretDesc"))}</span>
+            </div>
+            <button type="button" class="offload-switch${allowPathSecret ? " on" : ""}" role="switch" aria-checked="${allowPathSecret ? "true" : "false"}" data-mcp-action="toggle-path-secret"${busy ? " disabled" : ""}></button>
+          </div>
+        </div>
+
+        ${allowPathSecret ? `
+          <div class="offload-field">
+            <div class="offload-label"><span>${escHtml(t("mcp.secretUrlLabel"))}</span></div>
+            <div class="mcp-secret-box">
+              <span class="mcp-secret-val offload-mono">${escHtml(geminiMcpState.showSecretUrl ? (mcpSecretUrl || "--") : maskedSecretUrl)}</span>
+              <div class="mcp-secret-btns">
+                <button type="button" class="m3-btn outlined sm" data-mcp-action="toggle-secret-vis">${escHtml(geminiMcpState.showSecretUrl ? t("mcp.btnHide") : t("mcp.btnShow"))}</button>
+                <button type="button" class="m3-btn tonal sm" data-mcp-copy="mcp_secret_url"${!mcpSecretUrl ? " disabled" : ""}>${escHtml(t("mcp.btnCopy"))}</button>
+                <button type="button" class="m3-btn danger-tonal sm" data-mcp-action="rotate-secret"${busy ? " disabled" : ""}>${escHtml(t("mcp.btnRotateSecret"))}</button>
+              </div>
+            </div>
+          </div>` : ""}
+
+        <div class="offload-field">
+          <div class="offload-label"><span>${escHtml(t("mcp.passwordLabel"))}</span></div>
+          <div class="mcp-secret-box">
+            <span class="mcp-secret-val offload-mono">${escHtml(geminiMcpState.showPassword ? (oauthPwd || "--") : maskedPwd)}</span>
+            <div class="mcp-secret-btns">
+              <button type="button" class="m3-btn outlined sm" data-mcp-action="toggle-pwd-vis">${escHtml(geminiMcpState.showPassword ? t("mcp.btnHide") : t("mcp.btnShow"))}</button>
+              <button type="button" class="m3-btn tonal sm" data-mcp-copy="oauth_password"${!oauthPwd ? " disabled" : ""}>${escHtml(t("mcp.btnCopy"))}</button>
+              <button type="button" class="m3-btn outlined sm" data-mcp-action="reset-password"${busy ? " disabled" : ""}>${escHtml(t("mcp.btnResetPassword"))}</button>
+            </div>
+          </div>
+        </div>
+
+        <div class="offload-field">
+          <div class="offload-label"><span>${escHtml(t("mcp.appNameLabel"))}</span></div>
+          <div class="mcp-inline-input-row">
+            <input id="mcp-app-name-input" class="offload-input offload-mono" type="text" maxlength="48" autocomplete="off" spellcheck="false" value="${escHtml(appName)}" placeholder="${escHtml(t("mcp.appNamePlaceholder"))}" />
+            <button type="button" class="m3-btn filled sm" data-mcp-action="save-app-name"${busy ? " disabled" : ""}>${escHtml(t("mcp.btnSave"))}</button>
+          </div>
+        </div>
+
+        ${wsRoot ? `
+          <div class="offload-url-box">
+            <span class="offload-url-label">${escHtml(t("mcp.workspaceLabel"))}</span>
+            <span class="offload-url-val offload-mono">${escHtml(wsRoot)}</span>
+          </div>` : ""}
+
+        <div class="offload-field">
+          <div class="offload-label"><span>${escHtml(t("mcp.extraRootsLabel"))}</span></div>
+          <textarea id="mcp-extra-roots-input" class="offload-textarea offload-mono" rows="3" autocomplete="off" spellcheck="false" placeholder="${escHtml(t("mcp.extraRootsPlaceholder"))}">${escHtml(extraRootsText)}</textarea>
+          <div class="offload-btn-row">
+            <button type="button" class="m3-btn filled sm" data-mcp-action="save-extra-roots"${busy ? " disabled" : ""}>${escHtml(t("mcp.btnSave"))}</button>
+          </div>
+          <p class="offload-card-sub">${escHtml(t("mcp.extraRootsHint"))}</p>
+        </div>
+
+        <div class="offload-circuit-row">
+          <div class="offload-circuit-info">
+            <span class="offload-switch-title">${escHtml(t("mcp.tokensLabel"))}</span>
+            <span class="offload-switch-desc offload-mono">${escHtml(t("mcp.tokensCount", { count: activeTokens }))}</span>
+          </div>
+          <button type="button" class="m3-btn danger-tonal sm" data-mcp-action="revoke-tokens"${busy || activeTokens === 0 ? " disabled" : ""}>${escHtml(t("mcp.btnRevokeTokens"))}</button>
+        </div>
+      </div>
+
+      <!-- Card 3: GEMINI_TASK.md Cross-Device Handoff -->
+      <div class="offload-card mcp-handoff-card">
+        <div class="offload-card-head">
+          <span class="offload-card-title">${escHtml(t("mcp.taskNoteCardTitle"))}</span>
+          <div class="offload-pill-row">
+            <span class="offload-pill ${noteExists ? "success" : ""}">${escHtml(noteExists ? t("mcp.taskNoteExists", { size: noteSizeStr || "MD" }) : t("mcp.taskNoteMissing"))}</span>
+            ${noteMtimeStr ? `<span class="offload-pill offload-mono">${escHtml(noteMtimeStr)}</span>` : ""}
+            <button type="button" class="m3-btn outlined sm" data-mcp-action="refresh-task-note"${geminiMcpState.taskNoteLoading ? " disabled" : ""}>${escHtml(t("mcp.btnRefresh"))}</button>
+          </div>
+        </div>
+        ${noteExists
+          ? `<pre class="offload-output-pre mcp-task-note-pre">${escHtml(String(taskNote.content || ""))}</pre>`
+          : `<p class="offload-card-sub">${escHtml(t("mcp.taskNoteEmptyDesc"))}</p>`}
+        <div class="offload-btn-row">
+          <button type="button" class="m3-btn filled sm" data-mcp-action="dispatch-task-note"${!noteExists || busy ? " disabled" : ""}>
+            ${escHtml(geminiMcpState.busyAction === "dispatch" ? t("mcp.btnDispatching") : t("mcp.btnDispatch"))}
+          </button>
+          ${noteExists ? `<button type="button" class="m3-btn tonal sm" data-mcp-copy="task_note">${escHtml(t("mcp.btnCopy"))}</button>` : ""}
+        </div>
+        <p class="offload-card-sub">${escHtml(t("mcp.dispatchTargetHint", { model: targetAgyLabel }))}</p>
+      </div>
+
+      <!-- Card 3.5: Time-Machine Whole-Directory Checkpoints & Rollback -->
+      <div class="offload-card mcp-cp-card">
+        <div class="offload-card-head">
+          <span class="offload-card-title">${escHtml(t("mcp.cpCardTitle"))}</span>
+          <div class="offload-pill-row">
+            <span class="offload-pill offload-mono">${escHtml(t("mcp.cpCount", { count: checkpoints.length }))}</span>
+            <button type="button" class="m3-btn outlined sm" data-mcp-action="refresh-checkpoints"${geminiMcpState.checkpointsLoading ? " disabled" : ""}>${escHtml(t("mcp.btnRefresh"))}</button>
+          </div>
+        </div>
+        <div class="offload-switch-group">
+          <div class="offload-switch-row">
+            <div class="offload-switch-text">
+              <span class="offload-switch-title">${escHtml(t("mcp.cpAutoSwitch"))}</span>
+              <span class="offload-switch-desc">${escHtml(t("mcp.cpAutoDesc"))}</span>
+            </div>
+            <button type="button" class="offload-switch${autoCpOn ? " on" : ""}" role="switch" aria-checked="${autoCpOn ? "true" : "false"}" data-mcp-action="toggle-auto-cp"${busy ? " disabled" : ""}></button>
+          </div>
+        </div>
+        <div class="offload-field">
+          <div class="offload-label"><span>${escHtml(t("mcp.cpPathLabel"))}</span></div>
+          ${cpPickChipsHtml}
+          <input id="mcp-cp-path-input" class="offload-input offload-mono" type="text" maxlength="512" autocomplete="off" spellcheck="false" value="${escHtml(cpPathVal)}" placeholder="${escHtml(t("mcp.cpPathPlaceholder"))}" />
+        </div>
+        <div class="offload-field">
+          <div class="offload-label"><span>${escHtml(t("mcp.cpLabelLabel"))}</span></div>
+          <div class="mcp-inline-input-row">
+            <input id="mcp-cp-label-input" class="offload-input" type="text" maxlength="120" autocomplete="off" value="${escHtml(cpLabelVal)}" placeholder="${escHtml(t("mcp.cpLabelPlaceholder"))}" />
+            <button type="button" class="m3-btn filled sm" data-mcp-action="create-checkpoint"${busy ? " disabled" : ""}>
+              ${escHtml(geminiMcpState.busyAction === "create-checkpoint" ? t("mcp.btnCpCreating") : t("mcp.btnCpCreate"))}
+            </button>
+          </div>
+        </div>
+        <p class="offload-card-sub">${escHtml(t("mcp.cpHint"))}</p>
+        ${checkpointsHtml}
+      </div>
+
+      <!-- Card 4: Recent Tool Call Audit & safe_patch Rollback -->
+      <div class="offload-card">
+        <div class="offload-card-head">
+          <span class="offload-card-title">${escHtml(t("mcp.auditCardTitle"))}</span>
+          <div class="offload-pill-row">
+            <span class="offload-pill offload-mono">${escHtml(t("mcp.auditCount", { count: auditLogs.length }))}</span>
+            <button type="button" class="m3-btn outlined sm" data-mcp-action="refresh-audit"${geminiMcpState.auditLoading ? " disabled" : ""}>${escHtml(t("mcp.btnRefresh"))}</button>
+          </div>
+        </div>
+        <div class="offload-btn-row">
+          <button type="button" class="m3-btn ${hasBackup ? "danger-tonal" : "outlined"} sm" data-mcp-action="rollback"${!hasBackup || busy ? " disabled" : ""}>
+            ${escHtml(hasBackup ? t("mcp.btnRollback") : t("mcp.btnRollbackEmpty"))}${st.last_patch_id ? ` (${escHtml(String(st.last_patch_id).slice(0, 12))})` : ""}
+          </button>
+        </div>
+        ${auditItemsHtml}
+      </div>`;
+  }
+
   function switchOffloadTab(nextTab, opts = {}) {
     if (!OFFLOAD_TAB_ORDER.includes(nextTab) || nextTab === offloadState.tab) return false;
     const prevIdx = OFFLOAD_TAB_ORDER.indexOf(offloadState.tab);
@@ -23197,10 +26915,10 @@
     haptic("light");
     offloadState.tab = nextTab;
     renderOffloadPanel({ preserveScroll: false, animateTabs: opts.animateTabs !== false, animDir });
-    if (nextTab === "tasks" && !offloadState.offline) {
+    if (nextTab === "tasks") {
       const loader = offloadState.tasksSubView === "archives"
-        ? loadOffloadArchives({ silent: true })
-        : loadOffloadTasks({ silent: true });
+        ? loadOffloadArchives({ silent: offloadState.archivesLoadedOnce })
+        : loadOffloadTasks({ silent: offloadState.tasksLoadedOnce });
       loader.then(() => {
         if (isOffloadModalOpen() && offloadState.tab === "tasks" && !_offloadHasFocusedInputInBody()) {
           renderOffloadPanel({ preserveScroll: true, animateTabs: false });
@@ -23213,6 +26931,8 @@
           renderOffloadPanel({ preserveScroll: true, animateTabs: false });
         }
       });
+    } else if (nextTab === "mcp") {
+      loadGeminiMcpData({ silent: geminiMcpState.loadedOnce });
     }
     syncOffloadPolling();
     return true;
@@ -23232,14 +26952,15 @@
       syncSegmentedGroup(tabsEl, { animate: animateTabs });
     }
     _offloadUpdateSubtitle();
-    if (!offloadState.status && offloadState.loading && !offloadState.offline) {
+    if (offloadState.tab !== "mcp" && !offloadState.status && offloadState.loading && !offloadState.offline) {
       body.innerHTML = `<div class="empty-placeholder">${escHtml(t("offload.loading"))}</div>`;
       return;
     }
     const prevScrollTop = preserveScroll ? body.scrollTop : 0;
     let html = "";
-    if (offloadState.offline && !state.offloadAvailable) html = _offloadRenderOfflineCard();
+    if (offloadState.tab === "mcp") html = _offloadRenderMcpTab();
     else if (offloadState.tab === "tasks") html = _offloadRenderTasksTab();
+    else if (offloadState.offline && !state.offloadAvailable) html = _offloadRenderOfflineCard();
     else if (offloadState.tab === "test") html = _offloadRenderTestTab();
     else if (offloadState.tab === "policy") html = _offloadRenderPolicyTab();
     else html = _offloadRenderOverviewTab();
@@ -23262,7 +26983,7 @@
   function syncSettingsOffloadRowUi() {
     const row = $("settings-open-offload");
     if (!row) return;
-    const visible = Boolean(state.offloadAvailable || state.offloadInstalled);
+    const visible = Boolean(state.offloadAvailable || state.offloadInstalled || state.geminiWebMeta);
     row.classList.toggle("hidden", !visible);
     row.classList.toggle("is-offline", visible && !state.offloadAvailable);
     row.disabled = Boolean(state.offloadStarting);
@@ -23368,9 +27089,12 @@
     if (!state.offloadAvailable && state.offloadInstalled) {
       offloadState.offline = true;
     }
-    const hasCachedStatus = Boolean(offloadState.loadedOnce || offloadState.status || offloadState.offline);
+    const hasCachedStatus = Boolean(offloadState.loadedOnce || offloadState.status || offloadState.offline || offloadState.tab === "mcp");
     if (hasCachedStatus) {
       renderOffloadPanel({ preserveScroll: false, animateTabs: false });
+    }
+    if (offloadState.tab === "mcp") {
+      loadGeminiMcpData({ silent: geminiMcpState.loadedOnce });
     }
     loadOffloadData({
       silent: hasCachedStatus,
@@ -24634,6 +28358,9 @@
         state.selectedModel = baseId;
         state.orchestratorPlanner = isExactPreset ? "" : nextPlanner;
         state.orchestratorExecutor = isExactPreset ? "" : nextExecutor;
+        state.newChatModel = baseId;
+        state.newChatOrchPlanner = state.orchestratorPlanner;
+        state.newChatOrchExecutor = state.orchestratorExecutor;
         if (state.orchestratorConfig) {
           state.orchestratorConfig.selected_planner = state.orchestratorPlanner;
           state.orchestratorConfig.selected_executor = state.orchestratorExecutor;
@@ -24664,6 +28391,9 @@
         state.selectedModel = baseId;
         state.orchestratorPlanner = isExactPreset ? "" : nextPlanner;
         state.orchestratorExecutor = isExactPreset ? "" : nextExecutor;
+        state.newChatModel = baseId;
+        state.newChatOrchPlanner = state.orchestratorPlanner;
+        state.newChatOrchExecutor = state.orchestratorExecutor;
         if (state.orchestratorConfig) {
           state.orchestratorConfig.selected_planner = state.orchestratorPlanner;
           state.orchestratorConfig.selected_executor = state.orchestratorExecutor;
@@ -24684,6 +28414,9 @@
           state.selectedModel = defBase;
           state.orchestratorPlanner = "";
           state.orchestratorExecutor = "";
+          state.newChatModel = defBase;
+          state.newChatOrchPlanner = "";
+          state.newChatOrchExecutor = "";
           if (state.orchestratorConfig) {
             state.orchestratorConfig.selected_planner = "";
             state.orchestratorConfig.selected_executor = "";
@@ -24706,6 +28439,9 @@
           state.selectedModel = baseId;
           state.orchestratorPlanner = isExactPreset ? "" : curPair.planner;
           state.orchestratorExecutor = isExactPreset ? "" : curPair.executor;
+          state.newChatModel = baseId;
+          state.newChatOrchPlanner = state.orchestratorPlanner;
+          state.newChatOrchExecutor = state.orchestratorExecutor;
           if (state.orchestratorConfig) {
             state.orchestratorConfig.selected_planner = state.orchestratorPlanner;
             state.orchestratorConfig.selected_executor = state.orchestratorExecutor;
@@ -24727,8 +28463,26 @@
 
       const nextMid = btn.dataset.mid;
       state.selectedModel = nextMid;
+      state.newChatModel = nextMid;
+      if (isOrchestratorModelId(nextMid)) {
+        state.orchestratorPlanner = "";
+        state.orchestratorExecutor = "";
+        state.newChatOrchPlanner = "";
+        state.newChatOrchExecutor = "";
+      } else {
+        state.orchestratorPlanner = state.newChatOrchPlanner || "";
+        state.orchestratorExecutor = state.newChatOrchExecutor || "";
+      }
       persistConfig();
       updateModelPill();
+      if (state.currentCid && !String(state.currentCid).startsWith("pending-")) {
+        saveConversationModelToServer(
+          state.currentCid,
+          nextMid,
+          isOrchestratorModelId(nextMid) ? state.orchestratorPlanner : "",
+          isOrchestratorModelId(nextMid) ? state.orchestratorExecutor : ""
+        );
+      }
 
       // Immediate tactile visual feedback + active family sync before smoothly closing sheet
       const container = $("model-groups");
@@ -24774,6 +28528,240 @@
         closeAllSheets();
         showToast(t("toast.switchedModel", { model: shortModelLabel(state.selectedModel, { includeCustomOrch: true }) }));
       }, 190);
+    });
+
+    // Dual-mode tabs + horizontal touch/mouse swipe inside #model-sheet
+    let modelSheetLastSwipeAt = 0;
+    $("model-mode-tabs")?.addEventListener("click", (e) => {
+      const btn = e.target.closest("[data-model-page]");
+      if (!btn) return;
+      const nextPage = Number(btn.dataset.modelPage) === 1 ? 1 : 0;
+      if (nextPage === state.modelSheetPage) return;
+      haptic("light");
+      setModelSheetPage(nextPage, { animate: true });
+    });
+
+    const modelPagerEl = $("model-sheet-pager");
+    if (modelPagerEl) {
+      const MODEL_SWIPE_LOCK_PX = 12;
+      let modelSwipe = null;
+
+      const isModelSwipeBlockedTarget = (el) => {
+        if (!el || !el.closest) return false;
+        return Boolean(el.closest('input, textarea, select, option, [contenteditable]:not([contenteditable="false"]), .m3-segmented'));
+      };
+
+      const startModelDrag = (clientX, clientY, targetEl, isMouse = false) => {
+        if (isModelSwipeBlockedTarget(targetEl)) return;
+        const w = Math.max(200, modelPagerEl.clientWidth || 320);
+        modelSwipe = {
+          startX: clientX,
+          startY: clientY,
+          lastX: clientX,
+          lastY: clientY,
+          startT: performance.now(),
+          lock: null,
+          width: w,
+          basePage: state.modelSheetPage === 1 ? 1 : 0,
+          isMouse,
+        };
+      };
+
+      const moveModelDrag = (clientX, clientY, ev) => {
+        if (!modelSwipe || modelSwipe.lock === "vertical") return;
+        const dx = clientX - modelSwipe.startX;
+        const dy = clientY - modelSwipe.startY;
+        modelSwipe.lastX = clientX;
+        modelSwipe.lastY = clientY;
+
+        if (modelSwipe.lock === null) {
+          if (Math.abs(dx) < MODEL_SWIPE_LOCK_PX && Math.abs(dy) < MODEL_SWIPE_LOCK_PX) return;
+          if (Math.abs(dx) > Math.abs(dy) * 1.25) {
+            modelSwipe.lock = "horizontal";
+          } else {
+            modelSwipe.lock = "vertical";
+            return;
+          }
+        }
+
+        if (modelSwipe.lock === "horizontal") {
+          if (ev && ev.cancelable) ev.preventDefault();
+          const track = $("model-sheet-track");
+          if (track) {
+            const atEdge = (modelSwipe.basePage === 0 && dx > 0) || (modelSwipe.basePage === 1 && dx < 0);
+            const effDx = atEdge ? dx * 0.22 : Math.max(-modelSwipe.width, Math.min(modelSwipe.width, dx));
+            const basePx = -modelSwipe.basePage * modelSwipe.width;
+            track.style.transition = "none";
+            track.style.transform = `translate3d(${(basePx + effDx).toFixed(1)}px, 0, 0)`;
+          }
+        }
+      };
+
+      const endModelDrag = (clientX, clientY) => {
+        if (!modelSwipe) return;
+        const sw = modelSwipe;
+        modelSwipe = null;
+        if (sw.lock !== "horizontal") return;
+        const dx = clientX - sw.startX;
+        const dy = clientY - sw.startY;
+        const dt = Math.max(1, performance.now() - sw.startT);
+        const absDx = Math.abs(dx);
+        const absDy = Math.abs(dy);
+        const vx = absDx / dt;
+        const shouldSwitch = (absDx >= Math.min(54, sw.width * 0.2) || (absDx >= 26 && vx >= 0.35)) && absDx > absDy * 1.15;
+        let targetPage = sw.basePage;
+        if (shouldSwitch) {
+          if (dx < 0 && sw.basePage === 0) targetPage = 1;
+          else if (dx > 0 && sw.basePage === 1) targetPage = 0;
+        }
+        modelSheetLastSwipeAt = performance.now();
+        if (targetPage !== sw.basePage) haptic("light");
+        setModelSheetPage(targetPage, { animate: true });
+      };
+
+      modelPagerEl.addEventListener("touchstart", (e) => {
+        if (!e.touches || e.touches.length !== 1) {
+          modelSwipe = null;
+          return;
+        }
+        const t0 = e.touches[0];
+        startModelDrag(t0.clientX, t0.clientY, e.target, false);
+      }, { passive: true });
+
+      modelPagerEl.addEventListener("touchmove", (e) => {
+        if (!modelSwipe || modelSwipe.isMouse || !e.touches || e.touches.length !== 1) return;
+        const t0 = e.touches[0];
+        moveModelDrag(t0.clientX, t0.clientY, e);
+      }, { passive: false });
+
+      modelPagerEl.addEventListener("touchend", (e) => {
+        if (!modelSwipe || modelSwipe.isMouse) return;
+        const tEnd = (e.changedTouches && e.changedTouches[0]) || { clientX: modelSwipe.lastX, clientY: modelSwipe.lastY };
+        endModelDrag(tEnd.clientX, tEnd.clientY);
+      }, { passive: true });
+
+      modelPagerEl.addEventListener("touchcancel", () => {
+        if (!modelSwipe || modelSwipe.isMouse) return;
+        const basePage = modelSwipe.basePage;
+        modelSwipe = null;
+        setModelSheetPage(basePage, { animate: true });
+      }, { passive: true });
+
+      modelPagerEl.addEventListener("pointerdown", (e) => {
+        if (e.pointerType !== "mouse" || e.button !== 0) return;
+        startModelDrag(e.clientX, e.clientY, e.target, true);
+      });
+      window.addEventListener("pointermove", (e) => {
+        if (!modelSwipe || !modelSwipe.isMouse) return;
+        moveModelDrag(e.clientX, e.clientY, e);
+      });
+      window.addEventListener("pointerup", (e) => {
+        if (!modelSwipe || !modelSwipe.isMouse) return;
+        endModelDrag(e.clientX, e.clientY);
+      });
+    }
+
+    $("gemini-web-pane")?.addEventListener("click", async (e) => {
+      if (modelSheetLastSwipeAt && performance.now() - modelSheetLastSwipeAt < 220) return;
+
+      const actBtn = e.target.closest("[data-gweb-action]");
+      if (actBtn) {
+        const act = String(actBtn.dataset.gwebAction || "");
+        haptic("light");
+        if (act === "open-mcp") {
+          closeAllSheets({ immediate: true });
+          openOffloadModal({ tab: "mcp" });
+          return;
+        }
+        if (act === "start-daemon") {
+          await startLocalOffloadDaemon({ openAfterStart: false });
+          await loadModels();
+          return;
+        }
+        if (act === "toggle-session-mcp") {
+          const nextVal = !getEffectiveGeminiWebUseMcp();
+          state.geminiWebUseMcp = nextVal;
+          state.geminiWebUseMcpUserSet = true;
+          persistConfig();
+          syncGeminiWebPaneInSheet({ preserveScroll: true });
+          return;
+        }
+      }
+
+      const quickBtn = e.target.closest("[data-gweb-quick]");
+      if (quickBtn) {
+        const q = String(quickBtn.dataset.gwebQuick || "");
+        haptic("light");
+        if (q === "task") {
+          state.geminiWebDraftMode = "task";
+          if (state.geminiWebDraftSlug === "auto") state.geminiWebDraftSlug = "4-neon";
+        } else if (q === "hydrogen") {
+          state.geminiWebDraftSlug = "4-hydrogen";
+        }
+        if (isGeminiWebModelId(state.selectedModel)) {
+          _applyGeminiWebModelSelection(
+            buildGeminiWebModelId(state.geminiWebDraftMode, state.geminiWebDraftSlug, state.geminiWebDraftThinking),
+            { closeSheet: false, toast: false }
+          );
+        }
+        syncGeminiWebPaneInSheet({ preserveScroll: true });
+        return;
+      }
+
+      const modeBtn = e.target.closest("[data-gweb-mode]");
+      if (modeBtn) {
+        const nextMode = modeBtn.dataset.gwebMode === "chat" ? "chat" : "task";
+        if (nextMode === state.geminiWebDraftMode) return;
+        haptic("light");
+        const fellBackAuto = nextMode === "task" && state.geminiWebDraftSlug === "auto";
+        state.geminiWebDraftMode = nextMode;
+        if (fellBackAuto) {
+          state.geminiWebDraftSlug = "4-neon";
+          showToast(t("gweb.modeTaskAutoFallback"));
+        }
+        if (isGeminiWebModelId(state.selectedModel)) {
+          _applyGeminiWebModelSelection(
+            buildGeminiWebModelId(state.geminiWebDraftMode, state.geminiWebDraftSlug, state.geminiWebDraftThinking),
+            { closeSheet: false, toast: false }
+          );
+        }
+        syncGeminiWebPaneInSheet({ preserveScroll: true });
+        return;
+      }
+
+      const thinkBtn = e.target.closest("[data-gweb-thinking]");
+      if (thinkBtn) {
+        const lv = String(thinkBtn.dataset.gwebThinking || "").toLowerCase();
+        if (!["low", "medium", "high"].includes(lv) || lv === state.geminiWebDraftThinking) return;
+        haptic("light");
+        state.geminiWebDraftThinking = lv;
+        if (isGeminiWebModelId(state.selectedModel) && state.geminiWebDraftMode === "chat") {
+          _applyGeminiWebModelSelection(
+            buildGeminiWebModelId("chat", state.geminiWebDraftSlug, lv),
+            { closeSheet: false, toast: false }
+          );
+        }
+        syncGeminiWebPaneInSheet({ preserveScroll: true });
+        return;
+      }
+
+      const cardBtn = e.target.closest(".gweb-model-card[data-gweb-slug]");
+      if (cardBtn && !cardBtn.disabled && !cardBtn.classList.contains("is-chat-only") && !_modelPicking) {
+        const pickedSlug = String(cardBtn.dataset.gwebSlug || "").toLowerCase();
+        if (!pickedSlug) return;
+        _modelPicking = true;
+        haptic("light");
+        const nextMid = buildGeminiWebModelId(state.geminiWebDraftMode, pickedSlug, state.geminiWebDraftThinking);
+        _applyGeminiWebModelSelection(nextMid, { closeSheet: false, toast: false });
+        syncGeminiWebPaneInSheet({ preserveScroll: true });
+        clearTimeout(_modelPickTimer);
+        _modelPickTimer = setTimeout(() => {
+          _modelPickTimer = null;
+          _modelPicking = false;
+          closeAllSheets();
+          showToast(t("gweb.selectedToast", { model: shortModelLabel(state.selectedModel, { forPill: true }) }));
+        }, 180);
+      }
     });
 
     $("host-sheet-list").addEventListener("click", (e) => {
@@ -26064,6 +30052,27 @@
         return;
       }
 
+      const errActBtn = e.target.closest(".btn-gweb-err-action[data-err-action]");
+      if (errActBtn) {
+        const act = String(errActBtn.dataset.errAction || "");
+        haptic("light");
+        if (act === "open-mcp") {
+          openOffloadModal({ tab: "mcp" });
+        } else if (act === "open-offload") {
+          openOffloadModal({ tab: "overview" });
+        } else if (act === "open-offload-login") {
+          openOffloadModal({ tab: "overview" });
+          setTimeout(() => {
+            if (isOffloadModalOpen() && !offloadState.offline) {
+              runOffloadBrowserAction("open-login");
+            }
+          }, 220);
+        } else if (act === "start-offload-daemon") {
+          startLocalOffloadDaemon({ openAfterStart: false });
+        }
+        return;
+      }
+
       const switchModelBtn = e.target.closest(".btn-switch-model-error");
       if (switchModelBtn) {
         openModelSheet();
@@ -26220,6 +30229,11 @@
       const thinkTranslateGroupBtn = e.target.closest(".exec-think-translate-btn");
       if (thinkTranslateGroupBtn) {
         e.stopPropagation();
+        if (thinkTranslateGroupBtn.dataset.liveTranslate === "1" || thinkTranslateGroupBtn.closest("#streaming-row")) {
+          const liveSlot = thinkTranslateGroupBtn.closest(".stream-think-slot") || _liveThink.slotEl;
+          toggleLiveThinkingTranslate(liveSlot, thinkTranslateGroupBtn);
+          return;
+        }
         if (thinkTranslateGroupBtn.dataset.loading === "1") return;
         const groupEl = thinkTranslateGroupBtn.closest(".exec-group");
         if (!groupEl) return;
@@ -26258,6 +30272,10 @@
           thinkTranslateGroupBtn.dataset.translated = "0";
           thinkTranslateGroupBtn.classList.remove("is-active");
           if (lblEl) lblEl.textContent = t("trace.translate");
+          const parentAsstRow = thinkTranslateGroupBtn.closest(".msg-row.assistant");
+          if (parentAsstRow) parentAsstRow.dataset.userUntranslated = "1";
+          state.autoTranslateFinishedCid = "";
+          state.autoTranslateFinishedAt = 0;
           return;
         }
 
@@ -26736,33 +30754,80 @@
     // --- Scroll State, Active Turn Tracking, Bottom-Anchor Guard & Scroll FAB ---
     const chatScrollEl = $("chat-scroll");
     state.lastChatClientHeight = chatScrollEl ? chatScrollEl.clientHeight : 0;
+    setChatPinnedToBottom(state.isPinnedToBottom, chatScrollEl);
+    recordObservedChatScroll(chatScrollEl);
     let scrollRafId = 0;
     let lastTurnCheckAt = 0;
     let turnSettleTimer = 0;
+    let touchStartY = 0;
+    let touchActive = false;
+    let touchInnerThinkBody = null;
+
+    const findScrollableInnerThinkBody = (target) => {
+      const body = target && target.closest ? target.closest(".exec-think-body") : null;
+      if (!body) return null;
+      return body.scrollHeight > body.clientHeight + 2 ? body : null;
+    };
+
+    const markUserScrolledUp = () => {
+      cancelSmoothScroll();
+      disarmBottomAnchor();
+      setChatPinnedToBottom(false, chatScrollEl);
+      state.lastUserScrollUpAt = Date.now();
+      if (state.convCacheViewingCid && state.convCacheViewingCid === state.currentCid) {
+        state.convCacheUserScrolled = true;
+      }
+    };
 
     chatScrollEl.addEventListener("wheel", (e) => {
-      cancelSmoothScroll();
-      if (state.convCacheViewingCid && state.convCacheViewingCid === state.currentCid) {
-        state.convCacheUserScrolled = true;
-      }
+      const innerThink = findScrollableInnerThinkBody(e.target);
       if (e.deltaY < 0) {
-        disarmBottomAnchor();
-        state.isPinnedToBottom = false;
-      }
-    }, { passive: true });
-    chatScrollEl.addEventListener("touchstart", () => {
-      cancelSmoothScroll();
-      if (state.convCacheViewingCid && state.convCacheViewingCid === state.currentCid) {
-        state.convCacheUserScrolled = true;
-      }
-      disarmBottomAnchor();
-    }, { passive: true });
-    chatScrollEl.addEventListener("pointerdown", (e) => {
-      if (e.pointerType === "mouse" || e.pointerType === "touch") {
+        if (innerThink && innerThink.scrollTop > 1) return;
+        markUserScrolledUp();
+      } else if (e.deltaY > 0) {
         cancelSmoothScroll();
-        if (state.convCacheViewingCid && state.convCacheViewingCid === state.currentCid) {
-          state.convCacheUserScrolled = true;
+      }
+    }, { passive: true });
+    chatScrollEl.addEventListener("touchstart", (e) => {
+      if (!e.touches || !e.touches.length) return;
+      touchActive = true;
+      touchStartY = e.touches[0].clientY;
+      touchInnerThinkBody = findScrollableInnerThinkBody(e.target);
+      state.chatUserDraggingUp = false;
+      // Stop any running smooth scroll on touch, but do NOT unpin on a stationary tap
+      // (tapping [翻译]/[原文] or file chips inside #chat-scroll must preserve bottom-pin).
+      if (_smoothScrollAnim.rafId && _smoothScrollAnim.el === chatScrollEl && !e.target?.closest?.("button, a, summary")) {
+        cancelSmoothScroll();
+      }
+    }, { passive: true });
+    chatScrollEl.addEventListener("touchmove", (e) => {
+      if (!touchActive || !e.touches || !e.touches.length) return;
+      const dy = e.touches[0].clientY - touchStartY;
+      // Finger dragging downward (dy > 0) scrolls the chat viewport UP toward history.
+      if (dy > 10) {
+        if (touchInnerThinkBody && touchInnerThinkBody.isConnected && touchInnerThinkBody.scrollTop > 1) {
+          return;
         }
+        state.chatUserDraggingUp = true;
+        markUserScrolledUp();
+      } else if (dy < -10) {
+        state.chatUserDraggingUp = false;
+        cancelSmoothScroll();
+      }
+    }, { passive: true });
+    const endChatTouch = () => {
+      touchActive = false;
+      touchInnerThinkBody = null;
+      state.chatUserDraggingUp = false;
+    };
+    chatScrollEl.addEventListener("touchend", endChatTouch, { passive: true });
+    chatScrollEl.addEventListener("touchcancel", endChatTouch, { passive: true });
+    chatScrollEl.addEventListener("pointerdown", (e) => {
+      if (e.pointerType !== "mouse") return;
+      const rect = chatScrollEl.getBoundingClientRect();
+      const onScrollbar = e.target === chatScrollEl || (e.clientX >= rect.right - 22);
+      if (onScrollbar) {
+        cancelSmoothScroll();
         disarmBottomAnchor();
       }
     }, { passive: true });
@@ -26774,8 +30839,10 @@
         const sTop = chatScrollEl.scrollTop;
         const sHeight = chatScrollEl.scrollHeight;
         const cHeight = chatScrollEl.clientHeight;
-        const distFromBottom = sHeight - sTop - cHeight;
+        const maxScroll = Math.max(0, sHeight - cHeight);
+        const distFromBottom = Math.max(0, maxScroll - sTop);
         const now = performance.now ? performance.now() : Date.now();
+        const nowMs = Date.now();
         const shouldCheckTurn = state.turns.length > 0 && (distFromBottom <= 24 || now - lastTurnCheckAt >= 120);
         let nextActiveTurn = 0;
         if (shouldCheckTurn) {
@@ -26783,27 +30850,49 @@
           nextActiveTurn = computeActiveTurnIndex(distFromBottom);
         }
 
-        // Phase 2: Pure state + DOM writes
-        if (
-          state.convCacheViewingCid &&
-          state.convCacheViewingCid === state.currentCid &&
-          distFromBottom > 95 &&
-          (Date.now() - state.programmaticScrollAt > 120)
-        ) {
-          state.convCacheUserScrolled = true;
-        }
+        // Phase 2: Distinguish genuine user scroll-up from hands-free DOM growth/shrink
+        const inSmoothAnim = Boolean(_smoothScrollAnim.rafId && _smoothScrollAnim.el === chatScrollEl);
+        const recentProgrammatic = (nowMs - state.programmaticScrollAt < 140) || inSmoothAnim;
+        const clampedByShrink = maxScroll < state.lastObservedMaxScroll - 2 && distFromBottom <= 12;
+        const movedUpSinceLast = sTop < state.lastObservedScrollTop - 2;
+        const jumpedWayUp = !inSmoothAnim && !clampedByShrink && distFromBottom > 24 &&
+          movedUpSinceLast && (sTop < state.programmaticScrollTop - 24);
+        const movedUpByUser = !clampedByShrink && distFromBottom > 12 && (
+          (!recentProgrammatic && movedUpSinceLast) ||
+          jumpedWayUp
+        );
 
         if (state.lastChatClientHeight <= 0 || Math.abs(cHeight - state.lastChatClientHeight) < 2) {
           state.lastChatClientHeight = cHeight;
-          state.isPinnedToBottom = distFromBottom <= 80;
+          if (movedUpByUser) {
+            setChatPinnedToBottom(false, chatScrollEl);
+            disarmBottomAnchor();
+            state.lastUserScrollUpAt = nowMs;
+            if (state.convCacheViewingCid && state.convCacheViewingCid === state.currentCid) {
+              state.convCacheUserScrolled = true;
+            }
+          } else if (
+            distFromBottom <= 36 &&
+            !state.chatUserDraggingUp &&
+            (nowMs - state.lastUserScrollUpAt > 250) &&
+            (!inSmoothAnim || _smoothScrollAnim.trackBottom)
+          ) {
+            setChatPinnedToBottom(true, chatScrollEl);
+            if (clampedByShrink) {
+              state.programmaticScrollTop = sTop;
+            }
+          }
         }
         if (
           state.bottomAnchorActive &&
-          distFromBottom > 100 &&
-          (Date.now() - state.programmaticScrollAt > 90 || sTop < state.programmaticScrollTop - 20)
+          movedUpByUser &&
+          distFromBottom > 80
         ) {
           disarmBottomAnchor();
         }
+
+        state.lastObservedScrollTop = sTop;
+        state.lastObservedMaxScroll = maxScroll;
 
         syncScrollUiFast(chatScrollEl, sTop, distFromBottom);
 
@@ -26824,12 +30913,25 @@
     }, { passive: true });
     $("btn-scroll-bottom").addEventListener("click", () => scrollToBottom(true, { smooth: true }));
 
-    // Keep viewport pinned to bottom ONLY when anchored (initial open) or when already at bottom during viewport/composer resize
+    // Keep viewport pinned to bottom when anchored (initial open / post-render) OR while actively
+    // streaming & pinned (covers live thinking rAF growth, async translation resize, tool bursts)
     if (typeof ResizeObserver === "function") {
       const msgListEl = $("messages-list");
       if (msgListEl) {
         new ResizeObserver(() => {
-          snapBottomIfAnchored();
+          if (state.bottomAnchorActive) {
+            snapBottomIfAnchored();
+          } else if (
+            state.streaming &&
+            state.isPinnedToBottom &&
+            !state.chatUserDraggingUp &&
+            !(_smoothScrollAnim.rafId && _smoothScrollAnim.el === chatScrollEl) &&
+            (Date.now() - state.lastUserScrollUpAt > 250)
+          ) {
+            if (chatScrollEl && (chatScrollEl.scrollHeight - chatScrollEl.scrollTop - chatScrollEl.clientHeight) > 1) {
+              scrollToBottomInstant();
+            }
+          }
         }).observe(msgListEl);
       }
       if (chatScrollEl) {
@@ -26907,6 +31009,8 @@
         const tag = (e.target && e.target.tagName) || "";
         if (tag !== "INPUT" && tag !== "TEXTAREA") {
           disarmBottomAnchor();
+          setChatPinnedToBottom(false);
+          state.lastUserScrollUpAt = Date.now();
         }
       }
       if (e.key === "Escape") {
@@ -27090,11 +31194,8 @@
       const navBtn = e.target.closest("[data-cal-nav]");
       if (navBtn) {
         const delta = Number(navBtn.dataset.calNav || 0);
-        if (delta) {
+        if (delta && switchUsageCalendarMonth(delta)) {
           haptic("light");
-          state.usageCalMonth = stepCalendarMonth(state.usageCalMonth, delta);
-          state.usageCalSelectedDate = "";
-          updateUsageCalendarInPlace({ monthDir: delta });
         }
         return;
       }
@@ -27172,58 +31273,347 @@
       });
     });
 
-    // Horizontal swipe gesture inside Usage Dashboard to switch time windows effortlessly
+    // Dedicated Calendar Month Swipe (touch + mouse drag-safe) & Conflict-Free Range-Tab Swipe
     const usageSwipeZone = $("usage-modal")?.querySelector(".view-body");
     if (usageSwipeZone) {
+      const isReducedMotion = () => Boolean(window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches);
+      const getEventElement = (ev) => {
+        const raw = ev && ev.target;
+        if (!raw) return null;
+        return raw.nodeType === 1 ? raw : (raw.parentElement || null);
+      };
+      const CALENDAR_SWIPE_SELECTOR = "#usage-calendar-card, .usage-calendar-card, .usage-cal-grid-wrap";
+
+      let swipeClickSuppressUntil = 0;
+      let lastCalTouchAt = 0;
+
+      usageSwipeZone.addEventListener("click", (e) => {
+        if (performance.now() < swipeClickSuppressUntil) {
+          swipeClickSuppressUntil = 0;
+          e.preventDefault();
+          e.stopImmediatePropagation();
+        }
+      }, true);
+      usageSwipeZone.addEventListener("touchstart", () => {
+        swipeClickSuppressUntil = 0;
+      }, { capture: true, passive: true });
+      usageSwipeZone.addEventListener("mousedown", () => {
+        swipeClickSuppressUntil = 0;
+      }, true);
+
+      // --- 1. Dedicated Calendar Month Horizontal Swipe (delegated on usageSwipeZone, survives re-renders) ---
+      let calSwipe = null;
+      let calSpringTimer = null;
+
+      const springBackCalendarGrid = (gridEl) => {
+        if (!gridEl || !gridEl.isConnected) return;
+        if (calSpringTimer) {
+          clearTimeout(calSpringTimer);
+          calSpringTimer = null;
+        }
+        gridEl.classList.remove("usage-cal-dragging");
+        if (isReducedMotion()) {
+          gridEl.style.transform = "";
+          gridEl.classList.remove("usage-cal-spring-back");
+          return;
+        }
+        gridEl.classList.add("usage-cal-spring-back");
+        void gridEl.offsetWidth;
+        gridEl.style.transform = "translate3d(0, 0, 0)";
+        calSpringTimer = setTimeout(() => {
+          calSpringTimer = null;
+          if (!gridEl.isConnected) return;
+          gridEl.classList.remove("usage-cal-spring-back");
+          gridEl.style.transform = "";
+        }, 250);
+      };
+
+      const startCalendarDrag = (clientX, clientY, targetEl, isMouse) => {
+        if (!targetEl || !targetEl.closest) return null;
+        const calCard = targetEl.closest("#usage-calendar-card");
+        if (!calCard) return null;
+        if (targetEl.closest(".usage-cal-nav-btn")) return null;
+        if (isMouse && !targetEl.closest(".usage-cal-grid-wrap")) return null;
+        const gridEl = calCard.querySelector(".usage-cal-grid");
+        if (!gridEl) return null;
+        const maxYm = state.usageData ? getUsageCalendarMaxMonth(state.usageData) : (calCard.dataset.calMaxMonth || "");
+        const curYm = state.usageCalMonth || calCard.dataset.calMonth || maxYm;
+        return {
+          x: clientX,
+          y: clientY,
+          t: performance.now(),
+          axis: null,
+          dragX: 0,
+          isMouse: Boolean(isMouse),
+          grid: gridEl,
+          atMaxMonth: Boolean(curYm && maxYm && curYm >= maxYm),
+        };
+      };
+
+      const moveCalendarDrag = (cs, clientX, clientY, ev) => {
+        const dx = clientX - cs.x;
+        const dy = clientY - cs.y;
+        if (cs.axis === null) {
+          if (Math.abs(dy) > 10 && Math.abs(dy) >= Math.abs(dx)) {
+            cs.axis = "y";
+            return;
+          }
+          if (Math.abs(dx) > 10 && Math.abs(dx) > Math.abs(dy) * 1.25) {
+            cs.axis = "x";
+            if (calSpringTimer) {
+              clearTimeout(calSpringTimer);
+              calSpringTimer = null;
+            }
+            if (cs.grid && cs.grid.isConnected && !isReducedMotion()) {
+              cs.grid.classList.remove("usage-cal-enter-right", "usage-cal-enter-left", "usage-cal-spring-back");
+              cs.grid.classList.add("usage-cal-dragging");
+            }
+          } else {
+            return;
+          }
+        }
+        if (cs.axis !== "x") return;
+        if (ev && ev.cancelable) ev.preventDefault();
+        if (!cs.grid || !cs.grid.isConnected || isReducedMotion()) return;
+        const rawDrag = dx < 0 && cs.atMaxMonth
+          ? Math.max(-44, dx * 0.28)
+          : Math.max(-120, Math.min(120, dx * 0.72));
+        cs.dragX = rawDrag;
+        cs.grid.style.transform = `translate3d(${rawDrag.toFixed(1)}px, 0, 0)`;
+      };
+
+      const finishCalendarDrag = (cs, clientX, clientY, cancelled) => {
+        if (!cs) return;
+        if (cancelled) {
+          if (cs.axis === "x" || cs.dragX !== 0) springBackCalendarGrid(cs.grid);
+          return;
+        }
+        const dx = clientX - cs.x;
+        const dy = clientY - cs.y;
+        const dt = performance.now() - cs.t;
+        if (cs.axis === "x") {
+          swipeClickSuppressUntil = performance.now() + 360;
+        }
+        const isHorizontal = cs.axis === "x" || (cs.axis !== "y" && Math.abs(dx) > Math.abs(dy) * 1.25);
+        const passed = Math.abs(dx) >= 44 || (Math.abs(dx) >= 24 && dt < 240);
+        if (isHorizontal && passed && dt <= 900) {
+          const delta = dx > 0 ? -1 : 1;
+          if (delta > 0 && cs.atMaxMonth) {
+            springBackCalendarGrid(cs.grid);
+            return;
+          }
+          swipeClickSuppressUntil = performance.now() + 360;
+          if (switchUsageCalendarMonth(delta)) {
+            haptic("light");
+            return;
+          }
+        }
+        if (cs.axis === "x" || cs.dragX !== 0) {
+          springBackCalendarGrid(cs.grid);
+        }
+      };
+
+      usageSwipeZone.addEventListener("touchstart", (e) => {
+        if (!e.touches || e.touches.length !== 1) {
+          calSwipe = null;
+          return;
+        }
+        const tEl = getEventElement(e);
+        const t0 = e.touches[0];
+        const nextCal = startCalendarDrag(t0.clientX, t0.clientY, tEl, false);
+        if (nextCal) {
+          lastCalTouchAt = performance.now();
+          calSwipe = nextCal;
+        } else {
+          calSwipe = null;
+        }
+      }, { passive: true });
+
+      usageSwipeZone.addEventListener("touchmove", (e) => {
+        if (!calSwipe || !e.touches || e.touches.length !== 1) return;
+        const t0 = e.touches[0];
+        moveCalendarDrag(calSwipe, t0.clientX, t0.clientY, e);
+      }, { passive: false });
+
+      usageSwipeZone.addEventListener("touchend", (e) => {
+        if (!calSwipe) return;
+        const cs = calSwipe;
+        calSwipe = null;
+        const tEnd = (e.changedTouches && e.changedTouches[0]) || null;
+        if (!tEnd) {
+          finishCalendarDrag(cs, cs.x, cs.y, true);
+          return;
+        }
+        finishCalendarDrag(cs, tEnd.clientX, tEnd.clientY, false);
+      }, { passive: true });
+
+      usageSwipeZone.addEventListener("touchcancel", () => {
+        if (!calSwipe) return;
+        const cs = calSwipe;
+        calSwipe = null;
+        finishCalendarDrag(cs, cs.x, cs.y, true);
+      }, { passive: true });
+
+      // Desktop mouse drag support on calendar grid (zero interference with day clicks)
+      let calMouse = null;
+      const onCalMouseMove = (e) => {
+        if (!calMouse) return;
+        moveCalendarDrag(calMouse, e.clientX, e.clientY, e);
+      };
+      const onCalMouseUp = (e) => {
+        window.removeEventListener("mousemove", onCalMouseMove);
+        window.removeEventListener("mouseup", onCalMouseUp);
+        if (!calMouse) return;
+        const cs = calMouse;
+        calMouse = null;
+        finishCalendarDrag(cs, e.clientX, e.clientY, false);
+      };
+      usageSwipeZone.addEventListener("mousedown", (e) => {
+        if (e.button !== 0) return;
+        if (performance.now() - lastCalTouchAt < 650) return;
+        const tEl = getEventElement(e);
+        const nextMouse = startCalendarDrag(e.clientX, e.clientY, tEl, true);
+        if (!nextMouse) return;
+        calMouse = nextMouse;
+        window.addEventListener("mousemove", onCalMouseMove);
+        window.addEventListener("mouseup", onCalMouseUp);
+      });
+
+      // --- 2. Outer Whole-Panel Range-Tab Horizontal Swipe (yields completely to #usage-calendar-card) ---
       let uSwipe = null;
+      let uSpringTimer = null;
+
+      const springBackUsageStage = (stageEl) => {
+        if (!stageEl || !stageEl.isConnected) return;
+        if (uSpringTimer) {
+          clearTimeout(uSpringTimer);
+          uSpringTimer = null;
+        }
+        stageEl.classList.remove("usage-stage-dragging");
+        if (isReducedMotion()) {
+          stageEl.style.transform = "";
+          stageEl.style.opacity = "";
+          stageEl.classList.remove("usage-stage-spring-back");
+          return;
+        }
+        stageEl.classList.add("usage-stage-spring-back");
+        void stageEl.offsetWidth;
+        stageEl.style.transform = "translate3d(0, 0, 0)";
+        stageEl.style.opacity = "";
+        uSpringTimer = setTimeout(() => {
+          uSpringTimer = null;
+          if (!stageEl.isConnected) return;
+          stageEl.classList.remove("usage-stage-spring-back");
+          stageEl.style.transform = "";
+          stageEl.style.opacity = "";
+        }, 250);
+      };
+
       usageSwipeZone.addEventListener("touchstart", (e) => {
         if (!e.touches || e.touches.length !== 1) {
           uSwipe = null;
           return;
         }
-        const tEl = e.target;
-        if (tEl && tEl.closest && tEl.closest(".m3-segmented, input, textarea, select")) {
+        const tEl = getEventElement(e);
+        // Zero gesture conflict: yield completely when gesture begins inside the calendar card
+        if (tEl && tEl.closest && tEl.closest(`${CALENDAR_SWIPE_SELECTOR}, .m3-segmented, input, textarea, select`)) {
           uSwipe = null;
           return;
         }
         const t0 = e.touches[0];
-        uSwipe = { x: t0.clientX, y: t0.clientY, t: performance.now(), cancelled: false };
+        const curWin = normalizeUsageWindow(state.usageWindow);
+        const curIdx = USAGE_TAB_ORDER.indexOf(curWin);
+        uSwipe = {
+          x: t0.clientX,
+          y: t0.clientY,
+          t: performance.now(),
+          axis: null,
+          dragX: 0,
+          curIdx,
+          stage: $("usage-panel-stage"),
+        };
       }, { passive: true });
+
       usageSwipeZone.addEventListener("touchmove", (e) => {
-        if (!uSwipe || uSwipe.cancelled || !e.touches || e.touches.length !== 1) return;
+        if (!uSwipe || !e.touches || e.touches.length !== 1) return;
         const t0 = e.touches[0];
         const dx = t0.clientX - uSwipe.x;
         const dy = t0.clientY - uSwipe.y;
-        if (Math.abs(dy) > 24 && Math.abs(dy) > Math.abs(dx)) {
-          uSwipe.cancelled = true;
+        if (uSwipe.axis === null) {
+          if (Math.abs(dy) > 10 && Math.abs(dy) >= Math.abs(dx)) {
+            uSwipe.axis = "y";
+            return;
+          }
+          if (Math.abs(dx) > 10 && Math.abs(dx) > Math.abs(dy) * 1.25) {
+            uSwipe.axis = "x";
+            if (uSpringTimer) {
+              clearTimeout(uSpringTimer);
+              uSpringTimer = null;
+            }
+            if (uSwipe.stage && uSwipe.stage.isConnected && !isReducedMotion()) {
+              uSwipe.stage.classList.remove("usage-anim-enter-right", "usage-anim-enter-left", "usage-stage-spring-back");
+              uSwipe.stage.classList.add("usage-stage-dragging");
+            }
+          } else {
+            return;
+          }
         }
-      }, { passive: true });
+        if (uSwipe.axis !== "x") return;
+        if (e.cancelable) e.preventDefault();
+        if (!uSwipe.stage || !uSwipe.stage.isConnected || isReducedMotion()) return;
+        const atEdge = (uSwipe.curIdx <= 0 && dx > 0) || (uSwipe.curIdx >= USAGE_TAB_ORDER.length - 1 && dx < 0);
+        const dragX = atEdge
+          ? Math.max(-44, Math.min(44, dx * 0.24))
+          : Math.max(-88, Math.min(88, dx * 0.44));
+        uSwipe.dragX = dragX;
+        const fadeRatio = Math.min(1, Math.abs(dragX) / 140);
+        uSwipe.stage.style.transform = `translate3d(${dragX.toFixed(1)}px, 0, 0)`;
+        uSwipe.stage.style.opacity = String((1 - fadeRatio * 0.16).toFixed(3));
+      }, { passive: false });
+
       usageSwipeZone.addEventListener("touchend", (e) => {
-        if (!uSwipe || uSwipe.cancelled) {
-          uSwipe = null;
-          return;
-        }
+        if (!uSwipe) return;
+        const us = uSwipe;
+        uSwipe = null;
         const tEnd = (e.changedTouches && e.changedTouches[0]) || null;
         if (!tEnd) {
-          uSwipe = null;
+          if (us.axis === "x" || us.dragX !== 0) springBackUsageStage(us.stage);
           return;
         }
-        const dx = tEnd.clientX - uSwipe.x;
-        const dy = tEnd.clientY - uSwipe.y;
-        const dt = performance.now() - uSwipe.t;
-        uSwipe = null;
-        if (Math.abs(dx) < 44 || Math.abs(dx) <= Math.abs(dy) * 1.35 || dt > 800) return;
-        const curWin = normalizeUsageWindow(state.usageWindow);
-        const curIdx = USAGE_TAB_ORDER.indexOf(curWin);
-        if (curIdx < 0) return;
-        const nextIdx = dx < 0 ? curIdx + 1 : curIdx - 1;
-        if (nextIdx < 0 || nextIdx >= USAGE_TAB_ORDER.length) return;
-        haptic("light");
-        state.usageWindow = USAGE_TAB_ORDER[nextIdx];
-        renderUsageView({ animDir: nextIdx > curIdx ? 1 : -1, animateTab: true });
+        const dx = tEnd.clientX - us.x;
+        const dy = tEnd.clientY - us.y;
+        const dt = performance.now() - us.t;
+        if (us.axis === "x") {
+          swipeClickSuppressUntil = performance.now() + 360;
+        }
+        const isHorizontal = us.axis === "x" || (us.axis !== "y" && Math.abs(dx) > Math.abs(dy) * 1.25);
+        const passed = Math.abs(dx) >= 44 || (Math.abs(dx) >= 24 && dt < 240);
+        if (isHorizontal && passed && dt <= 900) {
+          const curWin = normalizeUsageWindow(state.usageWindow);
+          const curIdx = USAGE_TAB_ORDER.indexOf(curWin);
+          if (curIdx >= 0) {
+            const nextIdx = dx < 0 ? curIdx + 1 : curIdx - 1;
+            if (nextIdx >= 0 && nextIdx < USAGE_TAB_ORDER.length) {
+              swipeClickSuppressUntil = performance.now() + 360;
+              haptic("light");
+              state.usageWindow = USAGE_TAB_ORDER[nextIdx];
+              renderUsageView({ animDir: nextIdx > curIdx ? 1 : -1, animateTab: true });
+              return;
+            }
+          }
+        }
+        if (us.axis === "x" || us.dragX !== 0) {
+          springBackUsageStage(us.stage);
+        }
       }, { passive: true });
+
       usageSwipeZone.addEventListener("touchcancel", () => {
+        if (!uSwipe) return;
+        const us = uSwipe;
         uSwipe = null;
+        if (us.axis === "x" || us.dragX !== 0) {
+          springBackUsageStage(us.stage);
+        }
       }, { passive: true });
     }
 
@@ -28330,6 +32720,10 @@
 
     $("btn-offload-refresh")?.addEventListener("click", () => {
       haptic("light");
+      if (offloadState.tab === "mcp") {
+        loadGeminiMcpData({ silent: false });
+        return;
+      }
       loadOffloadData({
         silent: false,
         refresh: true,
@@ -28502,6 +32896,29 @@
     const offloadBodyEl = $("offload-body");
     offloadBodyEl?.addEventListener("click", async (e) => {
       if (offloadLastSwipeAt && performance.now() - offloadLastSwipeAt < 250) return;
+
+      const delivRevealBtn = e.target.closest(".deliv-reveal-btn");
+      if (delivRevealBtn) {
+        e.stopPropagation();
+        if (delivRevealBtn.dataset.path) revealFileInFolder(delivRevealBtn.dataset.path);
+        return;
+      }
+
+      const delivChip = e.target.closest(".deliv-chip");
+      if (delivChip) {
+        e.stopPropagation();
+        if (
+          !delivChip.classList.contains("is-missing") &&
+          !delivChip.classList.contains("is-readonly") &&
+          delivChip.dataset.path
+        ) {
+          openFilePreview({
+            path: delivChip.dataset.path,
+            name: delivChip.dataset.name || "",
+          });
+        }
+        return;
+      }
 
       const subViewBtn = e.target.closest("[data-offload-subview]");
       if (subViewBtn) {
@@ -28915,6 +33332,197 @@
         return;
       }
 
+      const mcpTierBtn = e.target.closest("[data-mcp-tier]");
+      if (mcpTierBtn && !mcpTierBtn.disabled) {
+        const nextTier = String(mcpTierBtn.dataset.mcpTier || "");
+        const curTier = String(geminiMcpState.status?.permission_tier || "handoff").toLowerCase();
+        if (!["readonly", "handoff", "patch", "full_agent"].includes(nextTier) || nextTier === curTier) return;
+        haptic("light");
+        const applyTier = async () => {
+          const seg = mcpTierBtn.closest(".m3-segmented");
+          seg?.querySelectorAll("[data-mcp-tier]").forEach((b) => {
+            const act = b === mcpTierBtn;
+            b.classList.toggle("active", act);
+            b.setAttribute("aria-checked", act ? "true" : "false");
+          });
+          if (seg) syncSegmentedGroup(seg, { animate: true });
+          await saveGeminiMcpConfig(
+            { permission_tier: nextTier },
+            { toastMsg: t("mcp.tierSwitched", { tier: _mcpTierLabel(nextTier) }) }
+          );
+        };
+        if (nextTier === "full_agent") {
+          openOffloadConfirmDialog({
+            title: t("mcp.confirmFullAgentTitle"),
+            desc: t("mcp.confirmFullAgentDesc"),
+            okLabel: t("mcp.confirmFullAgentOk"),
+            onConfirm: applyTier,
+          });
+        } else {
+          await applyTier();
+        }
+        return;
+      }
+
+      const mcpCopyBtn = e.target.closest("[data-mcp-copy]");
+      if (mcpCopyBtn && !mcpCopyBtn.disabled) {
+        const field = String(mcpCopyBtn.dataset.mcpCopy || "");
+        let txt = "";
+        if (field === "mcp_url") txt = String(geminiMcpState.status?.mcp_url || "");
+        else if (field === "mcp_secret_url") txt = String(geminiMcpState.status?.mcp_secret_url || "");
+        else if (field === "oauth_password") txt = String(geminiMcpState.status?.oauth_password || "");
+        else if (field === "task_note") txt = String(geminiMcpState.taskNote?.content || "");
+        if (txt) {
+          bridgeCopyText(txt);
+          haptic("light");
+          showToast(t("mcp.copied"));
+        }
+        return;
+      }
+
+      const mcpCpPickBtn = e.target.closest("[data-mcp-cp-pick]");
+      if (mcpCpPickBtn) {
+        const picked = String(mcpCpPickBtn.dataset.mcpCpPick || "").trim();
+        if (picked) {
+          haptic("light");
+          geminiMcpState.cpPathDraft = picked;
+          geminiMcpState.cpPathDirty = true;
+          renderOffloadPanel({ preserveScroll: true, animateTabs: false });
+        }
+        return;
+      }
+
+      const mcpCpRestoreBtn = e.target.closest("[data-mcp-cp-restore]");
+      if (mcpCpRestoreBtn && !mcpCpRestoreBtn.disabled) {
+        const cid = String(mcpCpRestoreBtn.dataset.mcpCpRestore || "").trim();
+        const lbl = String(mcpCpRestoreBtn.dataset.mcpCpLabel || cid);
+        const dir = String(mcpCpRestoreBtn.dataset.mcpCpDir || "");
+        haptic("light");
+        openOffloadConfirmDialog({
+          title: t("mcp.confirmCpRestoreTitle"),
+          desc: t("mcp.confirmCpRestoreDesc", { label: lbl, dir }),
+          okLabel: t("mcp.confirmCpRestoreOk"),
+          onConfirm: () => restoreGeminiMcpCheckpoint(cid),
+        });
+        return;
+      }
+
+      const mcpCpDelBtn = e.target.closest("[data-mcp-cp-delete]");
+      if (mcpCpDelBtn && !mcpCpDelBtn.disabled) {
+        const cid = String(mcpCpDelBtn.dataset.mcpCpDelete || "").trim();
+        const lbl = String(mcpCpDelBtn.dataset.mcpCpLabel || cid);
+        haptic("light");
+        openOffloadConfirmDialog({
+          title: t("mcp.confirmCpDeleteTitle"),
+          desc: t("mcp.confirmCpDeleteDesc", { label: lbl }),
+          okLabel: t("mcp.confirmCpDeleteOk"),
+          onConfirm: () => deleteGeminiMcpCheckpoint(cid),
+        });
+        return;
+      }
+
+      const mcpActBtn = e.target.closest("[data-mcp-action]");
+      if (mcpActBtn && !mcpActBtn.disabled) {
+        const act = String(mcpActBtn.dataset.mcpAction || "");
+        haptic("light");
+        if (act === "reload-all") {
+          await loadGeminiMcpData({ silent: false });
+        } else if (act === "toggle-enabled") {
+          const nextOn = !Boolean(geminiMcpState.status?.enabled);
+          await saveGeminiMcpConfig(
+            { enabled: nextOn },
+            { toastMsg: nextOn ? t("mcp.toastEnabledOn") : t("mcp.toastEnabledOff") }
+          );
+        } else if (act === "toggle-path-secret") {
+          const nextAllow = !(geminiMcpState.status?.allow_path_secret !== false);
+          await saveGeminiMcpConfig({ allow_path_secret: nextAllow });
+        } else if (act === "toggle-secret-vis") {
+          geminiMcpState.showSecretUrl = !geminiMcpState.showSecretUrl;
+          renderOffloadPanel({ preserveScroll: true, animateTabs: false });
+        } else if (act === "toggle-pwd-vis") {
+          geminiMcpState.showPassword = !geminiMcpState.showPassword;
+          renderOffloadPanel({ preserveScroll: true, animateTabs: false });
+        } else if (act === "save-app-name") {
+          const inpEl = $("mcp-app-name-input");
+          const nextName = String(inpEl ? inpEl.value : geminiMcpState.appNameDraft).trim();
+          if (!nextName) {
+            showToast(t("mcp.toastAppNameInvalid"));
+            return;
+          }
+          await saveGeminiMcpConfig(
+            { app_name: nextName },
+            { toastMsg: t("mcp.toastAppNameSaved", { name: nextName }) }
+          );
+        } else if (act === "save-extra-roots") {
+          const taEl = $("mcp-extra-roots-input");
+          const rawVal = String(taEl ? taEl.value : geminiMcpState.extraRootsDraft);
+          const rootsArr = rawVal.split(/[\r\n;]+/).map((s) => s.trim()).filter(Boolean);
+          const ok = await saveGeminiMcpConfig(
+            { extra_roots: rootsArr },
+            { toastMsg: t("mcp.toastExtraRootsSaved", { count: rootsArr.length }) }
+          );
+          if (ok) {
+            geminiMcpState.extraRootsDirty = false;
+            geminiMcpState.extraRootsDraft = rootsArr.join("\n");
+          }
+        } else if (act === "rotate-secret") {
+          openOffloadConfirmDialog({
+            title: t("mcp.confirmRotateTitle"),
+            desc: t("mcp.confirmRotateDesc"),
+            okLabel: t("mcp.confirmRotateOk"),
+            onConfirm: () => runGeminiMcpEndpointAction("rotate-secret", "/api/gemini-mcp/rotate-secret", {}, t("mcp.toastRotated")),
+          });
+        } else if (act === "reset-password") {
+          openOffloadConfirmDialog({
+            title: t("mcp.confirmResetPwdTitle"),
+            desc: t("mcp.confirmResetPwdDesc"),
+            okLabel: t("mcp.confirmResetPwdOk"),
+            onConfirm: () => runGeminiMcpEndpointAction("reset-password", "/api/gemini-mcp/reset-password", {}, t("mcp.toastPwdReset")),
+          });
+        } else if (act === "revoke-tokens") {
+          openOffloadConfirmDialog({
+            title: t("mcp.confirmRevokeTitle"),
+            desc: t("mcp.confirmRevokeDesc"),
+            okLabel: t("mcp.confirmRevokeOk"),
+            onConfirm: () => runGeminiMcpEndpointAction("revoke-tokens", "/api/gemini-mcp/revoke-tokens", {}, t("mcp.toastRevoked")),
+          });
+        } else if (act === "refresh-task-note") {
+          await loadGeminiMcpTaskNote({ silent: false });
+          if (isOffloadModalOpen() && offloadState.tab === "mcp") {
+            renderOffloadPanel({ preserveScroll: true, animateTabs: false });
+          }
+        } else if (act === "dispatch-task-note") {
+          await dispatchGeminiTaskNoteToLocalAgy();
+        } else if (act === "toggle-auto-cp") {
+          const nextAuto = !(geminiMcpState.status?.auto_checkpoint_before_cmd !== false);
+          await saveGeminiMcpConfig(
+            { auto_checkpoint_before_cmd: nextAuto },
+            { toastMsg: nextAuto ? t("mcp.toastAutoCpOn") : t("mcp.toastAutoCpOff") }
+          );
+        } else if (act === "create-checkpoint") {
+          await createGeminiMcpCheckpoint();
+        } else if (act === "refresh-checkpoints") {
+          await loadGeminiMcpCheckpoints({ silent: false });
+          if (isOffloadModalOpen() && offloadState.tab === "mcp") {
+            renderOffloadPanel({ preserveScroll: true, animateTabs: false });
+          }
+        } else if (act === "refresh-audit") {
+          await loadGeminiMcpAudit({ silent: false });
+          if (isOffloadModalOpen() && offloadState.tab === "mcp") {
+            renderOffloadPanel({ preserveScroll: true, animateTabs: false });
+          }
+        } else if (act === "rollback") {
+          const pid = String(geminiMcpState.status?.last_patch_id || "latest");
+          openOffloadConfirmDialog({
+            title: t("mcp.confirmRollbackTitle"),
+            desc: t("mcp.confirmRollbackDesc", { id: pid }),
+            okLabel: t("mcp.confirmRollbackOk"),
+            onConfirm: () => rollbackGeminiMcpLastPatch(),
+          });
+        }
+        return;
+      }
+
       const actBtn = e.target.closest("[data-offload-action]");
       if (!actBtn) return;
       const act = String(actBtn.dataset.offloadAction || "");
@@ -29037,7 +33645,18 @@
 
     offloadBodyEl?.addEventListener("input", (e) => {
       const id = e.target && e.target.id;
-      if (id === "offload-archive-search") {
+      if (id === "mcp-app-name-input") {
+        geminiMcpState.appNameDraft = String(e.target.value || "").slice(0, 48);
+        geminiMcpState.appNameDirty = true;
+      } else if (id === "mcp-extra-roots-input") {
+        geminiMcpState.extraRootsDraft = String(e.target.value || "").slice(0, 4000);
+        geminiMcpState.extraRootsDirty = true;
+      } else if (id === "mcp-cp-path-input") {
+        geminiMcpState.cpPathDraft = String(e.target.value || "").slice(0, 512);
+        geminiMcpState.cpPathDirty = true;
+      } else if (id === "mcp-cp-label-input") {
+        geminiMcpState.cpLabelDraft = String(e.target.value || "").slice(0, 120);
+      } else if (id === "offload-archive-search") {
         offloadState.archiveQuery = String(e.target.value || "").slice(0, 120);
         if (offloadState.archiveSearchTimer) {
           clearTimeout(offloadState.archiveSearchTimer);
@@ -29088,6 +33707,13 @@
         offloadBodyEl.querySelectorAll("[data-offload-cooldown-preset]").forEach((b) => {
           b.classList.toggle("active", Number.isInteger(parsed) && parseInt(b.dataset.offloadCooldownPreset, 10) === parsed);
         });
+      }
+    });
+
+    offloadBodyEl?.addEventListener("keydown", (e) => {
+      if (e.key === "Enter" && e.target && e.target.id === "mcp-app-name-input") {
+        e.preventDefault();
+        offloadBodyEl.querySelector('[data-mcp-action="save-app-name"]')?.click();
       }
     });
 
@@ -29415,6 +34041,7 @@
       const localName = data.hostname ? t("host.localSuffix", { name: data.hostname }) : t("host.localWorkbench");
       if (data.default_model && !state.hosts.length) {
         state.selectedModel = String(data.default_model);
+        state.newChatModel = state.selectedModel;
         updateModelPill();
       }
       upsertHost({ name: localName, url: localUrl, token: data.token }, true);
@@ -29454,6 +34081,7 @@
       state.themePref = "dark";
     }
     applyLanguage(state.langPref, { persist: false, notify: false, rerender: false });
+    resetLiveThinkingTranslate({ keepEnabled: isLiveThinkTranslatePreferred() });
     applyTheme(state.themePref, false);
     syncFilterUi();
     syncPermissionModeUi();
