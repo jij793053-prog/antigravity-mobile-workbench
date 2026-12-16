@@ -1,13 +1,13 @@
 {
-  "apk_name": "Antigravity-Mobile-Universal-v2.23.apk",
-  "version_code": 54,
-  "version_name": "1.9.25",
-  "size_bytes": 1281895,
-  "sha256": "9ae2bea21b17b0ade7d0c445774045365e83081e6baf8bbe507e6df016a28daf",
-  "built_at": "2026-12-16T07:17:46Z",
+  "apk_name": "Antigravity-Mobile-Universal-v2.24.apk",
+  "version_code": 55,
+  "version_name": "1.9.26",
+  "size_bytes": 1302375,
+  "sha256": "4b956f24c2d62e6a6b24b1b5c62134ec15bfc148643d9b35d6f548d86db5f9bd",
+  "built_at": "2026-12-16T07:58:53Z",
   "changelog": [
-    "修复弱网上传进度瞬跳 99% 与虚标网速问题：改为 64KB/128KB 真实服务端 ACK 分片进度与实时速率统计，小图与回退模式展示清晰上传中状态",
-    "修复移动端右下角回底悬浮按钮与 Toast 提示条遮挡上传附件条与 QQ 闪传条问题：动态追踪底部输入栈高度自动避让",
-    "后端分片上限提升至 1024 片以全面覆盖 64KB/128KB 分片直传至 50MB"
+    "应用内更新支持多源极速直连：优先通过 GitHub 国内加速镜像与 GitHub 直连下载，绕过慢速 Funnel 中转，异常或停滞自动无缝切换备用源并支持本机中转断点续传",
+    "彻底解决小窗/切后台导致更新中断问题：下载引擎升级为进程级系统 DownloadManager + HTTP Range 断点续传，返回前台自动恢复实时进度条或一键立即安装",
+    "全面加固直连/镜像更新安全：严格白名单校验、强制 64 位 SHA-256 与包名校验、永不向外部源发送鉴权 Token，并提供手动浏览器下载入口"
   ]
 }

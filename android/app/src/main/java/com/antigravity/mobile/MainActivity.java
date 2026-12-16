@@ -75,16 +75,12 @@ import org.json.JSONObject;
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.File;
-import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
 import java.net.HttpURLConnection;
 import java.net.URL;
 import java.nio.charset.StandardCharsets;
-import java.nio.file.Files;
-import java.nio.file.StandardCopyOption;
-import java.security.MessageDigest;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
@@ -101,7 +97,6 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
-import java.util.regex.Pattern;
 
 public class MainActivity extends Activity {
 
@@ -116,18 +111,13 @@ public class MainActivity extends Activity {
     private static final String MEDIA_THUMB_PATH = "/media-thumb";
     private static final String MEDIA_FULL_PATH = "/media-full";
     private static final String OFFICIAL_WEB_URL = "https://antigravity.google";
-    private static final String APP_VERSION_NAME = "1.9.25";
+    private static final String APP_VERSION_NAME = "1.9.26";
     private static final int FILE_CHOOSER_REQUEST_CODE = 1001;
     private static final int QR_SCAN_REQUEST_CODE = 1002;
     private static final int SAVE_FILE_REQUEST_CODE = 1003;
     private static final int CAMERA_PERMISSION_REQUEST_CODE = 2001;
     private static final int MEDIA_PERMISSION_REQUEST_CODE = 2002;
     private static final int REQ_UNKNOWN_APP_SOURCES = 4207;
-
-    private static final long MAX_APK_UPDATE_BYTES = 50L * 1024L * 1024L;
-    private static final int MAX_APK_UPDATE_REDIRECTS = 3;
-    private static final String DEFAULT_UPDATE_APK_NAME = "Antigravity-Mobile-Update.apk";
-    private static final Pattern SAFE_UPDATE_APK_NAME = Pattern.compile("^[A-Za-z0-9._-]+\\.apk$");
 
     private static final long NATIVE_UPLOAD_CHUNK_THRESHOLD_BYTES = 64L * 1024L;
     private static final long NATIVE_UPLOAD_SMALL_FILE_CUTOFF_BYTES = 2L * 1024L * 1024L;
@@ -152,17 +142,6 @@ public class MainActivity extends Activity {
 
     private volatile String pendingSaveUrl = null;
     private volatile String pendingSaveFilename = null;
-
-    private final ExecutorService updateExecutor = Executors.newSingleThreadExecutor(r -> {
-        Thread t = new Thread(r, "AgyApkUpdate");
-        t.setDaemon(true);
-        return t;
-    });
-    private final Object updateStateLock = new Object();
-    private volatile boolean updateCancelRequested = false;
-    private volatile boolean updateInFlight = false;
-    private volatile String pendingInstallApkName = null;
-    private volatile HttpURLConnection activeUpdateConn = null;
 
     private static final int COLOR_LIGHT_BG = 0xFFFFFFFF;
     private static final int COLOR_DARK_BG = 0xFF131314;
@@ -290,6 +269,7 @@ public class MainActivity extends Activity {
         setupWindowInsets();
 
         handlePairIntent(getIntent());
+        ApkUpdateManager.getInstance(this).attachActivity(this);
         localOriginActive = true;
         webView.loadUrl(LOCAL_ENTRY_URL);
     }
@@ -335,12 +315,14 @@ public class MainActivity extends Activity {
         if (rootLayout != null) {
             rootLayout.requestApplyInsets();
         }
+        ApkUpdateManager.getInstance(this).onActivityResumed(this);
         applyPreferredRefreshRate(getWindow(), getSavedPreferredRefreshHz());
     }
 
     @Override
     protected void onPause() {
         mainHandler.removeCallbacks(deferredResumeNotify);
+        ApkUpdateManager.getInstance(this).onActivityPaused(this);
         if (webView != null) {
             webView.onPause();
         }
@@ -396,10 +378,10 @@ public class MainActivity extends Activity {
             webView.resumeTimers();
             webViewTimersPaused = false;
         }
-        updateCancelRequested = true;
-        disconnectActiveUpdateConnAsync();
+        // Detach Activity listener WITHOUT cancelling process-scoped APK updates
+        // so floating-window / background transitions never kill active downloads.
+        ApkUpdateManager.getInstance(this).detachActivity(this);
         cancelAllNativeUploads();
-        updateExecutor.shutdownNow();
         uploadExecutor.shutdownNow();
         hapticExecutor.shutdownNow();
         mediaThumbCache.evictAll();
@@ -1448,16 +1430,7 @@ public class MainActivity extends Activity {
     @Override
     protected void onActivityResult(int requestCode, int resultCode, Intent data) {
         if (requestCode == REQ_UNKNOWN_APP_SOURCES) {
-            String apkName = pendingInstallApkName;
-            if (apkName != null && getPackageManager().canRequestPackageInstalls()) {
-                File apkFile = new File(ApkUpdateProvider.getUpdatesDir(this), apkName);
-                if (apkFile.isFile()) {
-                    launchApkInstaller(apkFile);
-                } else {
-                    pendingInstallApkName = null;
-                    emitUpdateStage("error", "更新包缓存已失效，请重新下载");
-                }
-            }
+            ApkUpdateManager.getInstance(this).onUnknownSourcesResult(this);
             return;
         }
         if (requestCode == QR_SCAN_REQUEST_CODE) {
@@ -3710,7 +3683,7 @@ public class MainActivity extends Activity {
         return getPairedHostOrigins().contains(targetOrigin);
     }
 
-    private void emitUpdateEvent(JSONObject payload) {
+    void emitUpdateEvent(JSONObject payload) {
         if (payload == null) {
             return;
         }
@@ -3737,22 +3710,6 @@ public class MainActivity extends Activity {
         }
     }
 
-    private void emitUpdateProgress(long bytes, long total) {
-        try {
-            JSONObject payload = new JSONObject();
-            payload.put("stage", "downloading");
-            payload.put("bytes", Math.max(0L, bytes));
-            long safeTotal = Math.max(0L, total);
-            payload.put("total", safeTotal);
-            int percent = safeTotal > 0L
-                    ? (int) Math.min(100L, Math.max(0L, (bytes * 100L) / safeTotal))
-                    : 0;
-            payload.put("percent", percent);
-            emitUpdateEvent(payload);
-        } catch (Throwable ignored) {
-        }
-    }
-
     @SuppressWarnings("deprecation")
     private PackageInfo getSelfPackageInfo() throws PackageManager.NameNotFoundException {
         PackageManager pm = getPackageManager();
@@ -3760,15 +3717,6 @@ public class MainActivity extends Activity {
             return pm.getPackageInfo(getPackageName(), PackageManager.PackageInfoFlags.of(0L));
         }
         return pm.getPackageInfo(getPackageName(), 0);
-    }
-
-    @SuppressWarnings("deprecation")
-    private PackageInfo parseApkArchiveInfo(String archivePath) {
-        PackageManager pm = getPackageManager();
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            return pm.getPackageArchiveInfo(archivePath, PackageManager.PackageInfoFlags.of(0L));
-        }
-        return pm.getPackageArchiveInfo(archivePath, 0);
     }
 
     @SuppressWarnings("deprecation")
@@ -3794,16 +3742,7 @@ public class MainActivity extends Activity {
                 canInstall = getPackageManager().canRequestPackageInstalls();
             } catch (Throwable ignored) {
             }
-            boolean hasPending = false;
-            String apkName = pendingInstallApkName;
-            if (apkName != null && !apkName.isEmpty()) {
-                File f = new File(ApkUpdateProvider.getUpdatesDir(this), apkName);
-                if (f.isFile()) {
-                    hasPending = true;
-                } else {
-                    pendingInstallApkName = null;
-                }
-            }
+            boolean hasPending = ApkUpdateManager.getInstance(this).hasReadyUpdateApk();
             out.put("versionCode", versionCode);
             out.put("versionName", versionName);
             out.put("packageName", getPackageName());
@@ -3814,390 +3753,27 @@ public class MainActivity extends Activity {
         return out.toString();
     }
 
-    private boolean isValidApkUpdateUrl(String downloadUrl) {
-        if (downloadUrl == null || downloadUrl.trim().isEmpty()) {
-            return false;
-        }
-        String trimmed = downloadUrl.trim();
-        if (!isPairedHostOrigin(trimmed)) {
-            return false;
-        }
-        try {
-            Uri uri = Uri.parse(trimmed);
-            if (uri == null || uri.getUserInfo() != null) {
-                return false;
-            }
-            String path = uri.getPath();
-            if (path == null || path.isEmpty()
-                    || path.contains("..")
-                    || path.indexOf('\\') >= 0
-                    || path.indexOf('\0') >= 0) {
-                return false;
-            }
-            return path.endsWith("/download/apk");
-        } catch (Exception ignored) {
-            return false;
-        }
-    }
-
-    private static String sanitizeUpdateApkFilename(String rawName) {
-        if (rawName == null || rawName.trim().isEmpty()) {
-            return DEFAULT_UPDATE_APK_NAME;
-        }
-        String name = rawName.trim().replaceAll("[^A-Za-z0-9._-]+", "_");
-        while (name.contains("..")) {
-            name = name.replace("..", "_");
-        }
-        while (name.startsWith(".")) {
-            name = name.substring(1);
-        }
-        if (name.isEmpty()) {
-            return DEFAULT_UPDATE_APK_NAME;
-        }
-        if (name.toLowerCase(Locale.US).endsWith(".apk")) {
-            name = name.substring(0, name.length() - 4) + ".apk";
-        } else {
-            name = name + ".apk";
-        }
-        if (name.length() <= 4) {
-            return DEFAULT_UPDATE_APK_NAME;
-        }
-        if (name.length() > 96) {
-            name = name.substring(0, 92) + ".apk";
-        }
-        if (!SAFE_UPDATE_APK_NAME.matcher(name).matches() || name.startsWith(".")) {
-            return DEFAULT_UPDATE_APK_NAME;
-        }
-        return name;
-    }
-
-    private static String toHexLower(byte[] bytes) {
-        if (bytes == null) {
-            return "";
-        }
-        char[] hexChars = "0123456789abcdef".toCharArray();
-        char[] out = new char[bytes.length * 2];
-        for (int i = 0; i < bytes.length; i++) {
-            int v = bytes[i] & 0xFF;
-            out[i * 2] = hexChars[v >>> 4];
-            out[i * 2 + 1] = hexChars[v & 0x0F];
-        }
-        return new String(out);
-    }
-
-    private static void safeDeleteFile(File f) {
-        if (f != null && f.exists()) {
-            try {
-                //noinspection ResultOfMethodCallIgnored
-                f.delete();
-            } catch (Throwable ignored) {
-            }
-        }
-    }
-
-    private static boolean moveFileAtomically(File src, File dst) {
-        safeDeleteFile(dst);
-        if (src.renameTo(dst)) {
-            return true;
-        }
-        try {
-            Files.move(src.toPath(), dst.toPath(), StandardCopyOption.REPLACE_EXISTING);
-            return dst.isFile();
-        } catch (Throwable ignored) {
-            return false;
-        }
-    }
-
-    private void disconnectActiveUpdateConnAsync() {
-        final HttpURLConnection conn = activeUpdateConn;
-        if (conn == null) {
-            return;
-        }
-        Thread t = new Thread(() -> {
-            try {
-                conn.disconnect();
-            } catch (Throwable ignored) {
-            }
-        }, "AgyApkCancel");
-        t.setDaemon(true);
-        t.start();
-    }
-
-    private void cancelApkUpdateDownloadInternal() {
-        updateCancelRequested = true;
-        disconnectActiveUpdateConnAsync();
-    }
-
-    private boolean startApkUpdateDownloadInternal(
-            String downloadUrl,
-            String bearerToken,
-            String expectedSha256,
-            String apkFileName) {
-        if (!isValidApkUpdateUrl(downloadUrl)) {
-            emitUpdateStage("error", "更新下载地址未通过配对主机或路径安全校验");
-            return false;
-        }
-        final String safeFileName = sanitizeUpdateApkFilename(apkFileName);
-        final String trimmedUrl = downloadUrl.trim();
-        final String cleanToken = bearerToken != null ? bearerToken.trim() : "";
-        final String cleanExpectedSha = expectedSha256 != null ? expectedSha256.trim().toLowerCase(Locale.US) : "";
-
-        synchronized (updateStateLock) {
-            if (updateInFlight || updateExecutor.isShutdown()) {
-                return false;
-            }
-            updateInFlight = true;
-            updateCancelRequested = false;
-        }
-
-        try {
-            updateExecutor.execute(() -> runApkUpdateDownload(
-                    trimmedUrl, cleanToken, cleanExpectedSha, safeFileName));
-            return true;
-        } catch (Throwable t) {
-            synchronized (updateStateLock) {
-                updateInFlight = false;
-            }
-            emitUpdateStage("error", "无法启动更新下载任务");
-            return false;
-        }
-    }
-
-    private void runApkUpdateDownload(
-            String initialUrl,
-            String bearerToken,
-            String expectedSha256,
-            String safeFileName) {
-        HttpURLConnection conn = null;
-        File partFile = null;
-        File verifyFile = null;
-        try {
-            File updatesDir = ApkUpdateProvider.getUpdatesDir(this);
-            if (!updatesDir.exists() && !updatesDir.mkdirs()) {
-                throw new IOException("无法创建更新缓存目录");
-            }
-            pendingInstallApkName = null;
-
-            File[] existing = updatesDir.listFiles();
-            if (existing != null) {
-                for (File f : existing) {
-                    if (f != null && f.isFile()) {
-                        String n = f.getName();
-                        if (n.endsWith(".apk") || n.endsWith(".part")) {
-                            safeDeleteFile(f);
-                        }
-                    }
-                }
-            }
-
-            String initialOrigin = extractOrigin(initialUrl);
-            if (initialOrigin == null) {
-                throw new SecurityException("无效的更新源地址");
-            }
-
-            String currentUrl = initialUrl;
-            int statusCode = -1;
-            for (int hop = 0; hop <= MAX_APK_UPDATE_REDIRECTS; hop++) {
-                if (updateCancelRequested || Thread.currentThread().isInterrupted()) {
-                    emitUpdateStage("cancelled", null);
-                    return;
-                }
-                HttpURLConnection nextConn = (HttpURLConnection) new URL(currentUrl).openConnection();
-                nextConn.setInstanceFollowRedirects(false);
-                nextConn.setRequestMethod("GET");
-                nextConn.setConnectTimeout(15000);
-                nextConn.setReadTimeout(30000);
-                nextConn.setUseCaches(false);
-                nextConn.setRequestProperty("Connection", "close");
-                nextConn.setRequestProperty("Accept", ApkUpdateProvider.APK_MIME_TYPE + ", application/octet-stream");
-                if (!bearerToken.isEmpty()) {
-                    nextConn.setRequestProperty("Authorization", "Bearer " + bearerToken);
-                }
-                conn = nextConn;
-                activeUpdateConn = nextConn;
-
-                statusCode = conn.getResponseCode();
-                if (statusCode == HttpURLConnection.HTTP_MOVED_PERM
-                        || statusCode == HttpURLConnection.HTTP_MOVED_TEMP
-                        || statusCode == HttpURLConnection.HTTP_SEE_OTHER
-                        || statusCode == 307
-                        || statusCode == 308) {
-                    String location = conn.getHeaderField("Location");
-                    conn.disconnect();
-                    activeUpdateConn = null;
-                    conn = null;
-                    if (location == null || location.trim().isEmpty() || hop == MAX_APK_UPDATE_REDIRECTS) {
-                        throw new IOException("更新下载重定向无效或次数过多");
-                    }
-                    String resolvedUrl = new URL(new URL(currentUrl), location.trim()).toString();
-                    String nextOrigin = extractOrigin(resolvedUrl);
-                    if (nextOrigin == null
-                            || !nextOrigin.equals(initialOrigin)
-                            || !isPairedHostOrigin(resolvedUrl)) {
-                        throw new SecurityException("已阻止跨源更新下载重定向");
-                    }
-                    currentUrl = resolvedUrl;
-                    continue;
-                }
-                break;
-            }
-
-            if (conn == null || statusCode != HttpURLConnection.HTTP_OK) {
-                throw new IOException("更新包下载失败 (HTTP " + statusCode + ")");
-            }
-
-            long contentLength = conn.getContentLengthLong();
-            if (contentLength > MAX_APK_UPDATE_BYTES) {
-                throw new IOException("更新包体积超过 50MB 安全限制");
-            }
-            String headerSha256 = conn.getHeaderField("X-APK-SHA256");
-            String cleanHeaderSha = headerSha256 != null ? headerSha256.trim().toLowerCase(Locale.US) : "";
-
-            partFile = new File(updatesDir, safeFileName + ".part");
-            // Hidden .apk staging path ensures Android 11+ ParsingPackageUtils.isApkFile() succeeds
-            // while remaining strictly inaccessible through ApkUpdateProvider (rejects leading '.').
-            verifyFile = new File(updatesDir, ".verify-" + safeFileName);
-            File finalFile = new File(updatesDir, safeFileName);
-            safeDeleteFile(partFile);
-            safeDeleteFile(verifyFile);
-
-            emitUpdateProgress(0L, Math.max(0L, contentLength));
-
-            MessageDigest sha256 = MessageDigest.getInstance("SHA-256");
-            long downloaded = 0L;
-            long lastEmitTime = SystemClock.elapsedRealtime();
-            long lastEmitBytes = 0L;
-
-            try (InputStream in = conn.getInputStream();
-                 FileOutputStream out = new FileOutputStream(partFile)) {
-                byte[] buf = new byte[16384];
-                int read;
-                while ((read = in.read(buf)) != -1) {
-                    if (updateCancelRequested || Thread.currentThread().isInterrupted()) {
-                        break;
-                    }
-                    downloaded += read;
-                    if (downloaded > MAX_APK_UPDATE_BYTES) {
-                        throw new IOException("更新包体积超过 50MB 安全限制");
-                    }
-                    out.write(buf, 0, read);
-                    sha256.update(buf, 0, read);
-
-                    long now = SystemClock.elapsedRealtime();
-                    if (now - lastEmitTime >= 120L || downloaded - lastEmitBytes >= 32768L) {
-                        emitUpdateProgress(downloaded, contentLength > 0L ? contentLength : 0L);
-                        lastEmitTime = now;
-                        lastEmitBytes = downloaded;
-                    }
-                }
-                out.flush();
-            }
-
-            if (updateCancelRequested || Thread.currentThread().isInterrupted()) {
-                safeDeleteFile(partFile);
-                emitUpdateStage("cancelled", null);
-                return;
-            }
-            if (downloaded <= 0L) {
-                safeDeleteFile(partFile);
-                emitUpdateStage("error", "下载的更新包为空");
-                return;
-            }
-            if (contentLength > 0L && downloaded != contentLength) {
-                safeDeleteFile(partFile);
-                emitUpdateStage("error", "更新包下载不完整，请重试");
-                return;
-            }
-
-            emitUpdateProgress(downloaded, downloaded);
-            emitUpdateStage("verifying", null);
-
-            String computedSha256 = toHexLower(sha256.digest());
-            if (!expectedSha256.isEmpty() && !computedSha256.equals(expectedSha256)) {
-                safeDeleteFile(partFile);
-                emitUpdateStage("error", "安装包校验失败（SHA-256 不匹配）");
-                return;
-            }
-            if (!cleanHeaderSha.isEmpty() && !computedSha256.equals(cleanHeaderSha)) {
-                safeDeleteFile(partFile);
-                emitUpdateStage("error", "安装包传输校验失败（响应头 SHA-256 不匹配）");
-                return;
-            }
-
-            if (!moveFileAtomically(partFile, verifyFile)) {
-                safeDeleteFile(partFile);
-                safeDeleteFile(verifyFile);
-                emitUpdateStage("error", "无法校验更新包文件");
-                return;
-            }
-
-            PackageInfo archiveInfo = parseApkArchiveInfo(verifyFile.getAbsolutePath());
-            if (archiveInfo == null
-                    || !"com.antigravity.mobile".equals(archiveInfo.packageName)
-                    || !getPackageName().equals(archiveInfo.packageName)) {
-                safeDeleteFile(verifyFile);
-                emitUpdateStage("error", "更新包解析失败或应用包名不匹配");
-                return;
-            }
-
-            if (updateCancelRequested || Thread.currentThread().isInterrupted()) {
-                safeDeleteFile(verifyFile);
-                emitUpdateStage("cancelled", null);
-                return;
-            }
-
-            if (!moveFileAtomically(verifyFile, finalFile)) {
-                safeDeleteFile(verifyFile);
-                emitUpdateStage("error", "无法保存更新包文件");
-                return;
-            }
-
-            pendingInstallApkName = safeFileName;
-            mainHandler.post(() -> launchApkInstaller(finalFile));
-        } catch (Throwable t) {
-            safeDeleteFile(partFile);
-            safeDeleteFile(verifyFile);
-            if (updateCancelRequested || Thread.currentThread().isInterrupted()) {
-                emitUpdateStage("cancelled", null);
-            } else {
-                String msg = t.getMessage();
-                if (msg == null || msg.trim().isEmpty()) {
-                    msg = t.getClass().getSimpleName();
-                }
-                emitUpdateStage("error", msg);
-            }
-        } finally {
-            activeUpdateConn = null;
-            if (conn != null) {
-                try {
-                    conn.disconnect();
-                } catch (Throwable ignored) {
-                }
-            }
-            synchronized (updateStateLock) {
-                updateInFlight = false;
-            }
-        }
-    }
-
-    private void launchApkInstaller(File apkFile) {
+    void launchApkInstallerFromManager(File apkFile) {
         if (isFinishing() || isDestroyed()) {
             return;
         }
+        ApkUpdateManager mgr = ApkUpdateManager.getInstance(this);
         if (apkFile == null || !apkFile.isFile()) {
-            pendingInstallApkName = null;
-            emitUpdateStage("error", "更新包文件不存在，请重新下载");
+            mgr.notifyInstallerState("error", "更新包文件不存在，请重新下载", true);
             return;
         }
         if (!getPackageManager().canRequestPackageInstalls()) {
-            emitUpdateStage("permission_required", "请在系统设置中允许安装未知应用，返回后将自动继续安装");
+            mgr.notifyInstallerState(
+                    "permission_required",
+                    "请在系统设置中允许安装未知应用，返回后将自动继续安装",
+                    false);
             try {
                 Intent permIntent = new Intent(
                         Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
                         Uri.parse("package:" + getPackageName()));
                 startActivityForResult(permIntent, REQ_UNKNOWN_APP_SOURCES);
             } catch (Exception e) {
-                emitUpdateStage("error", "无法打开安装未知应用权限设置：" + e.getMessage());
+                mgr.notifyInstallerState("error", "无法打开安装未知应用权限设置：" + e.getMessage(), false);
             }
             return;
         }
@@ -4207,28 +3783,33 @@ public class MainActivity extends Activity {
                     .authority(ApkUpdateProvider.AUTHORITY)
                     .appendPath(apkFile.getName())
                     .build();
-            emitUpdateStage("installing", null);
+            mgr.notifyInstallerState("installing", "", false);
             Intent installIntent = new Intent(Intent.ACTION_VIEW);
             installIntent.setDataAndType(contentUri, ApkUpdateProvider.APK_MIME_TYPE);
             installIntent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_ACTIVITY_NEW_TASK);
             startActivity(installIntent);
         } catch (Exception e) {
-            emitUpdateStage("error", "无法启动系统安装程序：" + e.getMessage());
+            mgr.notifyInstallerState("error", "无法启动系统安装程序：" + e.getMessage(), false);
         }
     }
 
-    private boolean triggerPendingApkInstallInternal() {
-        String apkName = pendingInstallApkName;
-        if (apkName == null || apkName.isEmpty()) {
+    private boolean openExternalUrlInternal(String url) {
+        if (!ApkUpdateManager.isValidExternalBrowserApkUrl(url)) {
             return false;
         }
-        File apkFile = new File(ApkUpdateProvider.getUpdatesDir(this), apkName);
-        if (!apkFile.isFile()) {
-            pendingInstallApkName = null;
-            emitUpdateStage("error", "更新包缓存已失效，请重新下载");
-            return false;
-        }
-        mainHandler.post(() -> launchApkInstaller(apkFile));
+        final String safeUrl = url.trim();
+        mainHandler.post(() -> {
+            if (isFinishing() || isDestroyed()) {
+                return;
+            }
+            try {
+                Intent intent = new Intent(Intent.ACTION_VIEW, Uri.parse(safeUrl));
+                intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                startActivity(intent);
+            } catch (Throwable t) {
+                Toast.makeText(this, "无法打开外部浏览器：" + t.getMessage(), Toast.LENGTH_SHORT).show();
+            }
+        });
         return true;
     }
 
@@ -4471,8 +4052,46 @@ public class MainActivity extends Activity {
                 activity.emitUpdateStage("error", "仅允许在本地应用内更新");
                 return false;
             }
-            return activity.startApkUpdateDownloadInternal(
-                    downloadUrl, bearerToken, expectedSha256, apkFileName);
+            return ApkUpdateManager.getInstance(activity).startDownloadSingle(
+                    downloadUrl,
+                    bearerToken,
+                    expectedSha256,
+                    apkFileName,
+                    activity.getPairedHostOrigins());
+        }
+
+        @JavascriptInterface
+        public boolean startApkUpdateDownloadEx(
+                String candidatesJson,
+                String bearerToken,
+                String expectedSha256,
+                String apkFileName) {
+            if (!activity.isBridgeCallAllowed()) {
+                activity.emitUpdateStage("error", "仅允许在本地应用内更新");
+                return false;
+            }
+            return ApkUpdateManager.getInstance(activity).startDownloadEx(
+                    candidatesJson,
+                    bearerToken,
+                    expectedSha256,
+                    apkFileName,
+                    activity.getPairedHostOrigins());
+        }
+
+        @JavascriptInterface
+        public String getUpdateDownloadState() {
+            if (!activity.isBridgeCallAllowed()) {
+                return "{}";
+            }
+            return ApkUpdateManager.getInstance(activity).getUpdateDownloadStateJson();
+        }
+
+        @JavascriptInterface
+        public boolean installReadyUpdateApk() {
+            if (!activity.isBridgeCallAllowed()) {
+                return false;
+            }
+            return ApkUpdateManager.getInstance(activity).installReadyUpdateApk(activity);
         }
 
         @JavascriptInterface
@@ -4480,7 +4099,7 @@ public class MainActivity extends Activity {
             if (!activity.isBridgeCallAllowed()) {
                 return false;
             }
-            return activity.triggerPendingApkInstallInternal();
+            return ApkUpdateManager.getInstance(activity).installReadyUpdateApk(activity);
         }
 
         @JavascriptInterface
@@ -4488,7 +4107,15 @@ public class MainActivity extends Activity {
             if (!activity.isBridgeCallAllowed()) {
                 return;
             }
-            activity.cancelApkUpdateDownloadInternal();
+            ApkUpdateManager.getInstance(activity).cancelDownload();
+        }
+
+        @JavascriptInterface
+        public boolean openExternalUrl(String url) {
+            if (!activity.isBridgeCallAllowed()) {
+                return false;
+            }
+            return activity.openExternalUrlInternal(url);
         }
 
         @JavascriptInterface

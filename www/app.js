@@ -334,10 +334,14 @@
     appUpdateDialogMode: "update", // "update" | "server" | "info"
     appUpdateAutoPromptedKey: "",
     appUpdateAutoTimer: null,
-    appUpdateStage: "idle", // "idle" | "downloading" | "verifying" | "installing" | "permission_required" | "cancelled" | "error"
+    appUpdateStage: "idle", // "idle" | "connecting" | "downloading" | "fallback" | "verifying" | "ready" | "installing" | "permission_required" | "cancelled" | "error"
     appUpdateBytes: 0,
     appUpdateTotal: 0,
     appUpdatePercent: 0,
+    appUpdateSpeedBps: 0,
+    appUpdateSource: "",
+    appUpdateSourceLabel: "",
+    appUpdateReadyToInstall: false,
     appUpdateMessage: "",
   };
 
@@ -607,6 +611,7 @@
   // Exposed native Android Activity.onResume() hook for silent foreground sync
   window.__onAndroidResume = () => {
     syncOnForegroundResume();
+    syncNativeUpdateState();
     if (state.appUpdateDialogOpen && state.appUpdateStage === "permission_required") {
       renderAppUpdateDialog();
     }
@@ -30874,6 +30879,21 @@
           changelog: normalizeChangelogList(raw.github_latest.changelog || raw.github_latest.body),
         }
       : null;
+    const rawCandidates = Array.isArray(raw.download_candidates) ? raw.download_candidates : [];
+    const downloadCandidates = [];
+    for (const item of rawCandidates) {
+      if (!item || typeof item !== "object") continue;
+      const u = String(item.url || "").trim();
+      if (!u) continue;
+      downloadCandidates.push({
+        url: u,
+        source: String(item.source || "local_host").trim().toLowerCase(),
+        label: String(item.label || "").trim(),
+        requires_auth: Boolean(item.requires_auth),
+      });
+    }
+    const rawBrowserUrl = String(raw.browser_download_url || "").trim();
+    const browserDownloadUrl = isSafeHttpUrl(rawBrowserUrl) ? rawBrowserUrl : "";
     return {
       available: Boolean(raw.available),
       source: String(raw.source || "local").trim().toLowerCase() === "github" ? "github" : "local",
@@ -30885,6 +30905,8 @@
       built_at: String(raw.built_at || "").trim(),
       changelog: normalizeChangelogList(raw.changelog),
       download_path: safePath,
+      download_candidates: downloadCandidates,
+      browser_download_url: browserDownloadUrl,
       release_url: String(raw.release_url || (ghLatest && ghLatest.release_url) || "").trim(),
       github_repo: String(raw.github_repo || "").trim(),
       github_latest: ghLatest,
@@ -30925,15 +30947,97 @@
     return Boolean(tok && saved === tok);
   }
 
-  function buildAbsoluteApkDownloadUrl(updateInfo) {
-    const rawPath = String(updateInfo?.download_path || "/download/apk").trim() || "/download/apk";
-    const safePath = rawPath.startsWith("/") ? rawPath : `/${rawPath}`;
+  function getActiveHostOriginBase() {
     const host = getActiveHost();
-    const base = host && host.url && host.url !== "same-origin"
+    return host && host.url && host.url !== "same-origin"
       ? String(host.url).replace(/\/+$/, "")
       : (location.origin && location.origin !== "null" ? location.origin.replace(/\/+$/, "") : "");
+  }
+
+  function buildAbsoluteApkDownloadUrl(updateInfo) {
+    const rawPath = String(updateInfo?.download_path || "/download/apk").trim() || "/download/apk";
+    if (isSafeHttpUrl(rawPath)) return rawPath;
+    const safePath = rawPath.startsWith("/") ? rawPath : `/${rawPath}`;
+    const base = getActiveHostOriginBase();
     if (!base) return "";
     return `${base}${safePath}`;
+  }
+
+  function formatUpdateSourceLabel(source, rawLabel) {
+    const cleanLabel = String(rawLabel || "").trim();
+    if (cleanLabel) return cleanLabel;
+    const src = String(source || "").trim().toLowerCase();
+    if (src === "github_mirror") return t("update.sourceMirror");
+    if (src === "github_direct" || src === "github") return t("update.sourceDirect");
+    if (src === "local_host" || src === "local") return t("update.sourceLocalHost");
+    return "";
+  }
+
+  function getUpdateSourcePillClass(source) {
+    const src = String(source || "").trim().toLowerCase();
+    if (src === "github_mirror") return "src-mirror";
+    if (src === "github_direct" || src === "github") return "src-direct";
+    return "src-local";
+  }
+
+  function resolveUpdateDownloadCandidates(updateInfo) {
+    const base = getActiveHostOriginBase();
+    const out = [];
+    const seen = new Set();
+    const rawList = Array.isArray(updateInfo?.download_candidates) ? updateInfo.download_candidates : [];
+    for (const c of rawList) {
+      if (!c || typeof c !== "object") continue;
+      let u = String(c.url || "").trim();
+      if (!u) continue;
+      if (u.startsWith("/")) {
+        if (!base) continue;
+        u = `${base}${u}`;
+      }
+      if (!isSafeHttpUrl(u) || seen.has(u)) continue;
+      seen.add(u);
+      const src = String(c.source || "local_host").trim().toLowerCase();
+      out.push({
+        url: u,
+        source: src,
+        label: formatUpdateSourceLabel(src, c.label),
+        requires_auth: Boolean(c.requires_auth),
+      });
+    }
+    if (!out.length) {
+      const fallbackUrl = buildAbsoluteApkDownloadUrl(updateInfo);
+      if (fallbackUrl) {
+        out.push({
+          url: fallbackUrl,
+          source: "local_host",
+          label: t("update.sourceLocalHost"),
+          requires_auth: true,
+        });
+      }
+    }
+    return out;
+  }
+
+  function getUpdateBrowserDownloadUrl(updateInfo) {
+    if (!updateInfo) return "";
+    const direct = String(updateInfo.browser_download_url || "").trim();
+    if (isSafeHttpUrl(direct) && /^https:\/\//i.test(direct)) return direct;
+    const cands = resolveUpdateDownloadCandidates(updateInfo);
+    const pubHttps = cands.find((c) => !c.requires_auth && /^https:\/\//i.test(c.url));
+    if (pubHttps) return pubHttps.url;
+    const anyHttps = cands.find((c) => /^https:\/\//i.test(c.url));
+    return anyHttps ? anyHttps.url : "";
+  }
+
+  function isActiveUpdateStage(stage) {
+    return (
+      stage === "connecting" ||
+      stage === "downloading" ||
+      stage === "fallback" ||
+      stage === "verifying" ||
+      stage === "ready" ||
+      stage === "installing" ||
+      stage === "permission_required"
+    );
   }
 
   function computeIsNewerApk(latest, installed) {
@@ -31018,10 +31122,20 @@
       }
     }
 
+    const stage = state.appUpdateStage || "idle";
+    const isUpdatingNow = stage === "connecting" || stage === "downloading" || stage === "fallback" || stage === "verifying";
+    const isReadyNow = stage === "ready" || Boolean(state.appUpdateReadyToInstall);
     const badgeEl = $("settings-update-badge");
     const chevEl = $("settings-update-chev");
     if (badgeEl) {
-      if (hasApkUpdate) {
+      if (isReadyNow) {
+        badgeEl.textContent = t("update.rowReadyBadge");
+        badgeEl.classList.remove("hidden");
+      } else if (isUpdatingNow) {
+        const pct = Math.max(0, Math.min(100, Math.round(Number(state.appUpdatePercent) || 0)));
+        badgeEl.textContent = t("update.rowDownloadingBadge", { percent: pct });
+        badgeEl.classList.remove("hidden");
+      } else if (hasApkUpdate) {
         const vTag = formatVersionTag(latest?.version_name || "");
         badgeEl.textContent = t("update.rowNewBadge", { version: vTag || `#${latest?.version_code || ""}` });
         badgeEl.classList.remove("hidden");
@@ -31035,7 +31149,41 @@
       }
     }
     if (chevEl) {
-      chevEl.classList.toggle("hidden", showBadge);
+      chevEl.classList.toggle("hidden", showBadge || isUpdatingNow || isReadyNow);
+    }
+
+    const liveBanner = $("app-update-live-banner");
+    const liveText = $("app-update-live-banner-text");
+    const liveSrc = $("app-update-live-banner-source");
+    if (liveBanner) {
+      const showLive = (isUpdatingNow || isReadyNow) && !state.appUpdateDialogOpen;
+      liveBanner.classList.toggle("hidden", !showLive);
+      liveBanner.classList.toggle("is-ready", isReadyNow);
+      liveBanner.classList.toggle("is-fallback", stage === "fallback");
+      if (showLive && liveText) {
+        const pct = Math.max(0, Math.min(100, Math.round(Number(state.appUpdatePercent) || 0)));
+        if (isReadyNow) {
+          liveText.textContent = t("update.liveBannerReady");
+        } else if (stage === "connecting") {
+          liveText.textContent = t("update.liveBannerConnecting");
+        } else if (stage === "fallback") {
+          liveText.textContent = t("update.liveBannerFallback");
+        } else if (stage === "verifying") {
+          liveText.textContent = t("update.liveBannerVerifying");
+        } else {
+          liveText.textContent = t("update.liveBannerDownloading", { percent: pct });
+        }
+      }
+      if (showLive && liveSrc) {
+        const srcLbl = formatUpdateSourceLabel(state.appUpdateSource, state.appUpdateSourceLabel);
+        if (!isReadyNow && srcLbl) {
+          liveSrc.textContent = srcLbl;
+          liveSrc.classList.remove("hidden");
+        } else {
+          liveSrc.textContent = "";
+          liveSrc.classList.add("hidden");
+        }
+      }
     }
   }
 
@@ -31128,25 +31276,33 @@
   }
 
   function openAppUpdateDialog(opts = {}) {
+    syncNativeUpdateState({ skipRender: true });
     const installed = getInstalledAppVersion();
-    const defaultMode = installed
-      ? (state.appUpdateAvailable ? "update" : "info")
-      : (state.appServerUpdateAvailable ? "server" : "info");
+    const hasActiveOrReady = Boolean(state.appUpdateReadyToInstall || isActiveUpdateStage(state.appUpdateStage));
+    const defaultMode = hasActiveOrReady
+      ? "update"
+      : (installed
+          ? (state.appUpdateAvailable ? "update" : "info")
+          : (state.appServerUpdateAvailable ? "server" : "info"));
     state.appUpdateDialogMode = (opts && opts.mode) || defaultMode;
     if (state.appUpdateStage === "cancelled" || state.appUpdateStage === "error") {
       state.appUpdateStage = "idle";
       state.appUpdateMessage = "";
       state.appUpdateBytes = 0;
       state.appUpdatePercent = 0;
+      state.appUpdateSpeedBps = 0;
+      state.appUpdateReadyToInstall = false;
     }
     state.appUpdateDialogOpen = true;
     renderAppUpdateDialog();
+    updateAppUpdateIndicators();
     $("app-update-dialog")?.classList.remove("hidden");
   }
 
   function closeAppUpdateDialog() {
     state.appUpdateDialogOpen = false;
     $("app-update-dialog")?.classList.add("hidden");
+    updateAppUpdateIndicators();
   }
 
   function renderAppUpdateDialog() {
@@ -31315,30 +31471,91 @@
 
     // Progress area
     const progWrap = $("app-update-progress-wrap");
+    const activeSrcRow = $("app-update-active-source-row");
+    const activeSrcPill = $("app-update-active-source");
     const stageText = $("app-update-stage-text");
     const progStats = $("app-update-progress-stats");
     const progTrack = $("app-update-progress-track");
     const progBar = $("app-update-progress-bar");
-    const showProgress = mode === "update" && (stage === "downloading" || stage === "verifying" || stage === "installing");
+    const showProgress = mode === "update" && (
+      stage === "connecting" ||
+      stage === "downloading" ||
+      stage === "fallback" ||
+      stage === "verifying" ||
+      stage === "ready" ||
+      stage === "installing"
+    );
     if (progWrap) {
       progWrap.classList.toggle("hidden", !showProgress);
     }
     if (showProgress && stageText && progStats && progBar) {
       const pct = Math.max(0, Math.min(100, Math.round(Number(state.appUpdatePercent) || 0)));
-      if (stage === "downloading") {
+      const srcLbl = formatUpdateSourceLabel(state.appUpdateSource, state.appUpdateSourceLabel);
+      if (activeSrcRow && activeSrcPill) {
+        if (srcLbl) {
+          activeSrcPill.textContent = srcLbl;
+          activeSrcPill.className = `app-update-active-source-pill ${getUpdateSourcePillClass(state.appUpdateSource)}`;
+          activeSrcRow.classList.remove("hidden");
+        } else {
+          activeSrcPill.textContent = "";
+          activeSrcRow.classList.add("hidden");
+        }
+      }
+      stageText.classList.toggle("is-fallback", stage === "fallback");
+      stageText.classList.toggle("is-ready", stage === "ready");
+      progBar.classList.toggle("is-fallback", stage === "fallback");
+      progBar.classList.toggle("is-ready", stage === "ready");
+
+      if (stage === "connecting") {
+        stageText.textContent = t("update.stageConnecting");
+        progStats.textContent = "";
+        progBar.classList.add("indeterminate");
+        progBar.style.width = "45%";
+        progTrack?.removeAttribute("aria-valuenow");
+      } else if (stage === "downloading") {
         stageText.textContent = t("update.stageDownloading");
         const tot = Math.max(0, Number(state.appUpdateTotal) || Number(latest?.size_bytes) || 0);
         const loaded = Math.max(0, Number(state.appUpdateBytes) || 0);
-        progStats.textContent = tot > 0
-          ? t("update.progressWithBytes", { percent: pct, loaded: formatSize(loaded), total: formatSize(tot) })
-          : t("update.progressPercentOnly", { percent: pct });
+        const speedStr = formatSpeedBps(state.appUpdateSpeedBps);
+        if (tot > 0 && speedStr) {
+          progStats.textContent = t("update.progressWithBytesSpeed", {
+            percent: pct,
+            loaded: formatSize(loaded),
+            total: formatSize(tot),
+            speed: speedStr,
+          });
+        } else if (tot > 0) {
+          progStats.textContent = t("update.progressWithBytes", {
+            percent: pct,
+            loaded: formatSize(loaded),
+            total: formatSize(tot),
+          });
+        } else if (speedStr) {
+          progStats.textContent = t("update.progressWithSpeed", { percent: pct, speed: speedStr });
+        } else {
+          progStats.textContent = t("update.progressPercentOnly", { percent: pct });
+        }
         progBar.classList.remove("indeterminate");
         progBar.style.width = `${pct}%`;
         progTrack?.setAttribute("aria-valuenow", String(pct));
+      } else if (stage === "fallback") {
+        stageText.textContent = srcLbl
+          ? t("update.stageFallback", { source: srcLbl })
+          : t("update.stageFallbackGeneric");
+        progStats.textContent = pct > 0 ? `${pct}%` : "";
+        progBar.classList.add("indeterminate");
+        progBar.style.width = "45%";
+        progTrack?.removeAttribute("aria-valuenow");
       } else if (stage === "verifying") {
         stageText.textContent = t("update.stageVerifying");
         progStats.textContent = "100%";
         progBar.classList.add("indeterminate");
+        progBar.style.width = "100%";
+        progTrack?.setAttribute("aria-valuenow", "100");
+      } else if (stage === "ready") {
+        stageText.textContent = t("update.stageReady");
+        progStats.textContent = "100%";
+        progBar.classList.remove("indeterminate");
         progBar.style.width = "100%";
         progTrack?.setAttribute("aria-valuenow", "100");
       } else if (stage === "installing") {
@@ -31349,6 +31566,13 @@
         progTrack?.setAttribute("aria-valuenow", "100");
       }
     }
+
+    // Ready banner
+    const readyBanner = $("app-update-ready-banner");
+    const readyText = $("app-update-ready-text");
+    const showReady = mode === "update" && stage === "ready";
+    if (readyBanner) readyBanner.classList.toggle("hidden", !showReady);
+    if (readyText && showReady) readyText.textContent = t("update.readyGuide");
 
     // Permission banner
     const permBanner = $("app-update-perm-banner");
@@ -31366,26 +31590,39 @@
 
     // Action buttons
     const btnIgnore = $("btn-app-update-ignore");
+    const btnBrowser = $("btn-app-update-browser");
     const btnLater = $("btn-app-update-later");
     const btnCancel = $("btn-app-update-cancel");
     const btnContinue = $("btn-app-update-continue-install");
+    const btnInstallReady = $("btn-app-update-install-ready");
     const btnNow = $("btn-app-update-now");
     const btnGithub = $("btn-app-update-github");
     const btnWebApk = $("btn-app-update-web-apk");
+    const browserUrl = getUpdateBrowserDownloadUrl(latest);
 
     if (mode === "update") {
       const isIdleLike = stage === "idle" || stage === "cancelled" || stage === "error";
-      const isDownloading = stage === "downloading";
+      const isInFlight = stage === "connecting" || stage === "downloading" || stage === "fallback";
       const isBusyFinal = stage === "verifying" || stage === "installing";
+      const isReady = stage === "ready";
+      const canInstallReady = isReady || (stage === "installing" && Boolean(state.appUpdateReadyToInstall));
       const isPerm = stage === "permission_required";
 
       btnIgnore?.classList.toggle("hidden", !isIdleLike);
-      if (btnLater) {
-        btnLater.classList.toggle("hidden", isDownloading);
-        btnLater.textContent = isBusyFinal ? t("update.btnClose") : t("update.btnLater");
+      if (btnBrowser) {
+        btnBrowser.classList.toggle("hidden", !browserUrl || (stage === "installing" && !state.appUpdateReadyToInstall));
+        btnBrowser.textContent = t("update.btnBrowserDownload");
       }
-      btnCancel?.classList.toggle("hidden", !isDownloading);
+      if (btnLater) {
+        btnLater.classList.toggle("hidden", isInFlight);
+        btnLater.textContent = (isBusyFinal || isReady) ? t("update.btnClose") : t("update.btnLater");
+      }
+      btnCancel?.classList.toggle("hidden", !isInFlight);
       btnContinue?.classList.toggle("hidden", !isPerm);
+      if (btnInstallReady) {
+        btnInstallReady.classList.toggle("hidden", !canInstallReady);
+        btnInstallReady.textContent = t("update.btnInstallNow");
+      }
       if (btnNow) {
         btnNow.classList.toggle("hidden", !isIdleLike);
         btnNow.textContent = stage === "error" ? t("update.btnRetry") : t("update.btnUpdateNow");
@@ -31394,8 +31631,10 @@
       btnWebApk?.classList.add("hidden");
     } else {
       btnIgnore?.classList.add("hidden");
+      btnBrowser?.classList.add("hidden");
       btnCancel?.classList.add("hidden");
       btnContinue?.classList.add("hidden");
+      btnInstallReady?.classList.add("hidden");
       btnNow?.classList.add("hidden");
       if (btnLater) {
         btnLater.classList.remove("hidden");
@@ -31411,11 +31650,11 @@
           btnGithub.classList.add("hidden");
         }
       }
-      const absApkUrl = latest && latest.available ? buildAbsoluteApkDownloadUrl(latest) : "";
+      const absApkUrl = browserUrl || (latest && latest.available ? buildAbsoluteApkDownloadUrl(latest) : "");
       if (btnWebApk) {
         if (absApkUrl) {
           btnWebApk.href = absApkUrl;
-          btnWebApk.setAttribute("download", latest.apk_name || "Antigravity-Mobile.apk");
+          btnWebApk.setAttribute("download", latest?.apk_name || "Antigravity-Mobile.apk");
           btnWebApk.textContent = t("update.btnDownloadApk");
           btnWebApk.classList.remove("hidden");
         } else {
@@ -31426,108 +31665,290 @@
     }
   }
 
-  function handleNativeUpdateEvent(evt) {
-    const stage = String(evt.stage || "").trim().toLowerCase();
-    if (!stage) return;
-    if (stage === "downloading") {
+  function applyNativeUpdateSnapshot(evt, opts = {}) {
+    if (!evt || typeof evt !== "object") return false;
+    const { silent = false, skipRender = false } = opts || {};
+    let stage = String(evt.stage || "").trim().toLowerCase();
+    const readyFlag = Boolean(evt.readyToInstall);
+    if (readyFlag && (!stage || stage === "idle" || stage === "verifying" || stage === "downloading" || (silent && stage === "installing"))) {
+      stage = "ready";
+    }
+    if (!stage) return false;
+
+    if (evt.source !== undefined && String(evt.source || "").trim()) {
+      state.appUpdateSource = String(evt.source).trim().toLowerCase();
+    }
+    if (evt.sourceLabel !== undefined && String(evt.sourceLabel || "").trim()) {
+      state.appUpdateSourceLabel = String(evt.sourceLabel).trim();
+    }
+
+    if (stage === "connecting") {
+      state.appUpdateStage = "connecting";
+      state.appUpdateBytes = Math.max(0, Number(evt.bytes) || 0);
+      state.appUpdateTotal = Math.max(0, Number(evt.total) || Number(state.appUpdateLatest?.size_bytes) || 0);
+      state.appUpdatePercent = 0;
+      state.appUpdateSpeedBps = 0;
+      state.appUpdateReadyToInstall = false;
+      state.appUpdateMessage = String(evt.message || "").trim();
+    } else if (stage === "downloading") {
       state.appUpdateStage = "downloading";
       state.appUpdateBytes = Math.max(0, Number(evt.bytes) || 0);
       state.appUpdateTotal = Math.max(0, Number(evt.total) || Number(state.appUpdateLatest?.size_bytes) || 0);
       let pct = Number(evt.percent);
-      if (!Number.isFinite(pct)) {
+      if (!Number.isFinite(pct) || pct < 0) {
         pct = state.appUpdateTotal > 0 ? Math.round((state.appUpdateBytes / state.appUpdateTotal) * 100) : 0;
       }
       state.appUpdatePercent = Math.max(0, Math.min(100, Math.round(pct)));
+      state.appUpdateSpeedBps = Math.max(0, Number(evt.speedBps) || 0);
+      state.appUpdateReadyToInstall = false;
       state.appUpdateMessage = "";
+    } else if (stage === "fallback") {
+      state.appUpdateStage = "fallback";
+      if (Number.isFinite(Number(evt.bytes))) state.appUpdateBytes = Math.max(0, Number(evt.bytes));
+      if (Number.isFinite(Number(evt.total)) && Number(evt.total) > 0) state.appUpdateTotal = Number(evt.total);
+      if (Number.isFinite(Number(evt.percent))) state.appUpdatePercent = Math.max(0, Math.min(100, Math.round(Number(evt.percent))));
+      state.appUpdateSpeedBps = 0;
+      state.appUpdateReadyToInstall = false;
+      state.appUpdateMessage = String(evt.message || "").trim();
     } else if (stage === "verifying") {
       state.appUpdateStage = "verifying";
       state.appUpdatePercent = 100;
+      state.appUpdateSpeedBps = 0;
+      state.appUpdateReadyToInstall = false;
+      state.appUpdateMessage = String(evt.message || "").trim();
+    } else if (stage === "ready") {
+      state.appUpdateStage = "ready";
+      state.appUpdatePercent = 100;
+      state.appUpdateSpeedBps = 0;
+      state.appUpdateReadyToInstall = true;
       state.appUpdateMessage = String(evt.message || "").trim();
     } else if (stage === "installing") {
       state.appUpdateStage = "installing";
       state.appUpdatePercent = 100;
+      state.appUpdateSpeedBps = 0;
+      state.appUpdateReadyToInstall = Boolean(evt.readyToInstall);
       state.appUpdateMessage = String(evt.message || "").trim();
     } else if (stage === "permission_required") {
       state.appUpdateStage = "permission_required";
+      state.appUpdateSpeedBps = 0;
       state.appUpdateMessage = String(evt.message || "").trim();
-      state.appUpdateDialogMode = "update";
-      state.appUpdateDialogOpen = true;
-      $("app-update-dialog")?.classList.remove("hidden");
+      if (!silent) {
+        state.appUpdateDialogMode = "update";
+        state.appUpdateDialogOpen = true;
+        $("app-update-dialog")?.classList.remove("hidden");
+      }
     } else if (stage === "cancelled") {
       state.appUpdateStage = "cancelled";
       state.appUpdateBytes = 0;
       state.appUpdatePercent = 0;
+      state.appUpdateSpeedBps = 0;
+      state.appUpdateReadyToInstall = false;
       state.appUpdateMessage = "";
-      showToast(t("update.toastCancelled"));
+      if (!silent) showToast(t("update.toastCancelled"));
     } else if (stage === "error") {
       state.appUpdateStage = "error";
+      state.appUpdateSpeedBps = 0;
+      state.appUpdateReadyToInstall = false;
       state.appUpdateMessage = String(evt.message || "").trim() || t("update.errGeneric");
-      if (!state.appUpdateDialogOpen) {
+      if (!silent && !state.appUpdateDialogOpen) {
         showToast(state.appUpdateMessage);
       }
+    } else if (stage === "idle") {
+      if (isActiveUpdateStage(state.appUpdateStage) || state.appUpdateReadyToInstall) {
+        state.appUpdateStage = "idle";
+        state.appUpdateBytes = 0;
+        state.appUpdatePercent = 0;
+        state.appUpdateSpeedBps = 0;
+        state.appUpdateReadyToInstall = false;
+        state.appUpdateMessage = "";
+      } else {
+        return false;
+      }
     } else {
-      return;
+      return false;
     }
 
-    if (state.appUpdateDialogOpen || !$("app-update-dialog")?.classList.contains("hidden")) {
-      renderAppUpdateDialog();
+    if (!skipRender) {
+      if (state.appUpdateDialogOpen || !$("app-update-dialog")?.classList.contains("hidden")) {
+        renderAppUpdateDialog();
+      }
+      updateAppUpdateIndicators();
     }
+    return true;
+  }
+
+  function handleNativeUpdateEvent(evt) {
+    applyNativeUpdateSnapshot(evt, { silent: false });
+  }
+
+  function syncNativeUpdateState(opts = {}) {
+    if (typeof window.AndroidBridge?.getUpdateDownloadState !== "function") return false;
+    let raw = null;
+    try {
+      raw = window.AndroidBridge.getUpdateDownloadState();
+    } catch (_) {
+      return false;
+    }
+    if (!raw) return false;
+    let snap = raw;
+    if (typeof raw === "string") {
+      try {
+        snap = JSON.parse(raw);
+      } catch (_) {
+        return false;
+      }
+    }
+    if (!snap || typeof snap !== "object") return false;
+
+    const st = String(snap.stage || "").trim().toLowerCase();
+    const isActive = Boolean(snap.active) || Boolean(snap.readyToInstall) || isActiveUpdateStage(st);
+    if (isActive) {
+      if (!state.appUpdateLatest && (snap.apkFileName || snap.expectedSha256 || Number(snap.total) > 0)) {
+        state.appUpdateLatest = normalizeAppUpdatePayload({
+          available: true,
+          source: String(snap.source || "").startsWith("github") ? "github" : "local",
+          apk_name: String(snap.apkFileName || ""),
+          sha256: String(snap.expectedSha256 || ""),
+          size_bytes: Math.max(0, Number(snap.total) || 0),
+        });
+        state.appUpdateAvailable = true;
+      }
+      return applyNativeUpdateSnapshot(snap, { silent: true, skipRender: Boolean(opts && opts.skipRender) });
+    }
+    if (st === "idle" && (isActiveUpdateStage(state.appUpdateStage) || state.appUpdateReadyToInstall)) {
+      return applyNativeUpdateSnapshot({ stage: "idle" }, { silent: true, skipRender: Boolean(opts && opts.skipRender) });
+    }
+    return false;
   }
 
   function startInAppApkUpdate() {
     const latest = state.appUpdateLatest;
     const host = getActiveHost();
+    const candidates = latest ? resolveUpdateDownloadCandidates(latest) : [];
     const absUrl = latest ? buildAbsoluteApkDownloadUrl(latest) : "";
-    if (!latest || !absUrl || typeof window.AndroidBridge?.startApkUpdateDownload !== "function") {
+    const hasEx = typeof window.AndroidBridge?.startApkUpdateDownloadEx === "function";
+    const hasLegacy = typeof window.AndroidBridge?.startApkUpdateDownload === "function";
+    if (!latest || (!hasEx && !hasLegacy) || (hasEx ? !candidates.length : !absUrl)) {
       state.appUpdateStage = "error";
       state.appUpdateMessage = t("update.errStartFailed");
       renderAppUpdateDialog();
       return;
     }
-    state.appUpdateStage = "downloading";
+    const firstCand = candidates[0] || null;
+    state.appUpdateStage = "connecting";
     state.appUpdateBytes = 0;
     state.appUpdateTotal = Math.max(0, Number(latest.size_bytes) || 0);
     state.appUpdatePercent = 0;
+    state.appUpdateSpeedBps = 0;
+    state.appUpdateReadyToInstall = false;
+    state.appUpdateSource = firstCand ? firstCand.source : "local_host";
+    state.appUpdateSourceLabel = firstCand ? firstCand.label : t("update.sourceLocalHost");
     state.appUpdateMessage = "";
     renderAppUpdateDialog();
+    updateAppUpdateIndicators();
 
     let started = false;
     try {
-      started = Boolean(
-        window.AndroidBridge.startApkUpdateDownload(
-          absUrl,
-          String(host?.token || ""),
-          String(latest.sha256 || ""),
-          String(latest.apk_name || "")
-        )
-      );
+      if (hasEx) {
+        started = Boolean(
+          window.AndroidBridge.startApkUpdateDownloadEx(
+            JSON.stringify(candidates),
+            String(host?.token || ""),
+            String(latest.sha256 || ""),
+            String(latest.apk_name || "")
+          )
+        );
+      } else {
+        started = Boolean(
+          window.AndroidBridge.startApkUpdateDownload(
+            absUrl,
+            String(host?.token || ""),
+            String(latest.sha256 || ""),
+            String(latest.apk_name || "")
+          )
+        );
+      }
     } catch (err) {
       state.appUpdateStage = "error";
       state.appUpdateMessage = (err && err.message) ? String(err.message) : t("update.errStartFailed");
       renderAppUpdateDialog();
+      updateAppUpdateIndicators();
       return;
     }
-    if (!started && state.appUpdateStage === "downloading") {
+    if (!started && (state.appUpdateStage === "connecting" || state.appUpdateStage === "downloading")) {
       state.appUpdateStage = "error";
       state.appUpdateMessage = t("update.errStartFailed");
       renderAppUpdateDialog();
+      updateAppUpdateIndicators();
     }
+  }
+
+  function installReadyApkUpdate() {
+    try {
+      let ok = false;
+      if (typeof window.AndroidBridge?.installReadyUpdateApk === "function") {
+        ok = Boolean(window.AndroidBridge.installReadyUpdateApk());
+      } else if (typeof window.AndroidBridge?.triggerPendingApkInstall === "function") {
+        ok = Boolean(window.AndroidBridge.triggerPendingApkInstall());
+      }
+      if (ok) {
+        state.appUpdateStage = "installing";
+        renderAppUpdateDialog();
+        updateAppUpdateIndicators();
+        showToast(t("update.toastInstallLaunched"));
+      } else {
+        state.appUpdateStage = "error";
+        state.appUpdateReadyToInstall = false;
+        state.appUpdateMessage = t("update.errNoPendingInstall");
+        renderAppUpdateDialog();
+        updateAppUpdateIndicators();
+      }
+    } catch (err) {
+      state.appUpdateStage = "error";
+      state.appUpdateReadyToInstall = false;
+      state.appUpdateMessage = (err && err.message) ? String(err.message) : t("update.errGeneric");
+      renderAppUpdateDialog();
+      updateAppUpdateIndicators();
+    }
+  }
+
+  function openUpdateBrowserDownload() {
+    const url = getUpdateBrowserDownloadUrl(state.appUpdateLatest);
+    if (!url) return;
+    try {
+      if (typeof window.AndroidBridge?.openExternalUrl === "function") {
+        const ok = window.AndroidBridge.openExternalUrl(url);
+        if (ok !== false) {
+          showToast(t("update.toastBrowserOpened"));
+          return;
+        }
+      }
+    } catch (_) {}
+    try {
+      window.open(url, "_blank", "noopener,noreferrer");
+    } catch (_) {}
   }
 
   function continuePendingApkInstall() {
     try {
-      const ok = Boolean(window.AndroidBridge?.triggerPendingApkInstall?.());
+      const ok = Boolean(
+        typeof window.AndroidBridge?.triggerPendingApkInstall === "function"
+          ? window.AndroidBridge.triggerPendingApkInstall()
+          : window.AndroidBridge?.installReadyUpdateApk?.()
+      );
       if (ok) {
         showToast(t("update.toastInstallLaunched"));
       } else if (state.appUpdateStage === "permission_required") {
         state.appUpdateStage = "error";
         state.appUpdateMessage = t("update.errNoPendingInstall");
         renderAppUpdateDialog();
+        updateAppUpdateIndicators();
       }
     } catch (err) {
       state.appUpdateStage = "error";
       state.appUpdateMessage = (err && err.message) ? String(err.message) : t("update.errGeneric");
       renderAppUpdateDialog();
+      updateAppUpdateIndicators();
     }
   }
 
@@ -31535,12 +31956,19 @@
     try {
       window.AndroidBridge?.cancelApkUpdateDownload?.();
     } catch (_) {}
-    if (state.appUpdateStage === "downloading") {
+    if (
+      state.appUpdateStage === "connecting" ||
+      state.appUpdateStage === "downloading" ||
+      state.appUpdateStage === "fallback"
+    ) {
       state.appUpdateStage = "cancelled";
       state.appUpdateBytes = 0;
       state.appUpdatePercent = 0;
+      state.appUpdateSpeedBps = 0;
+      state.appUpdateReadyToInstall = false;
       state.appUpdateMessage = "";
       renderAppUpdateDialog();
+      updateAppUpdateIndicators();
     }
   }
 
@@ -32597,6 +33025,7 @@
       if (!isPageHidden()) {
         // Coalesced, staggered foreground resume (Stage 0/1/2) + deferred cache flush
         syncOnForegroundResume();
+        syncNativeUpdateState();
         if (_convCacheDirtyKeys.size) {
           _scheduleConvCacheIdbFlush();
         }
@@ -32636,6 +33065,10 @@
           pauseSidecarTransportForHidden();
         }
       }
+    });
+
+    window.addEventListener("focus", () => {
+      syncNativeUpdateState();
     });
 
     window.addEventListener("pagehide", () => {
@@ -37697,6 +38130,18 @@
       haptic("light");
       continuePendingApkInstall();
     });
+    $("btn-app-update-install-ready")?.addEventListener("click", () => {
+      haptic("light");
+      installReadyApkUpdate();
+    });
+    $("btn-app-update-browser")?.addEventListener("click", () => {
+      haptic("light");
+      openUpdateBrowserDownload();
+    });
+    $("app-update-live-banner")?.addEventListener("click", () => {
+      haptic("light");
+      openAppUpdateDialog({ mode: "update" });
+    });
     $("app-update-dialog")?.addEventListener("click", (e) => {
       if (e.target === $("app-update-dialog")) {
         closeAppUpdateDialog();
@@ -38082,6 +38527,7 @@
     applyConvListCollapsed(loadSavedConvListCollapsed(), { persist: false });
     bindEvents();
     initComposerStackObserver();
+    syncNativeUpdateState();
     initSelectionIsolation();
     updateSidecarHeaderActions();
     hydrateConvLocalCache().catch(() => {});

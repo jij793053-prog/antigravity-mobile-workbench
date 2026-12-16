@@ -353,9 +353,10 @@ class TestChunkedUpload(_BaseIsolatedServerTest):
             headers=self.auth_headers,
         )
         self.assertEqual(r_tc.status, 400)
-        self.assertEqual(srv.APP_VERSION, "1.9.25")
-        self.assertEqual(srv.APK_FILENAME, "Antigravity-Mobile-Universal-v2.23.apk")
-        self.assertEqual(srv._DEFAULT_APK_VERSION_CODE, 54)
+        self.assertEqual(srv.APP_VERSION, "1.9.26")
+        self.assertEqual(srv.APK_FILENAME, "Antigravity-Mobile-Universal-v2.24.apk")
+        self.assertEqual(srv._DEFAULT_APK_VERSION_CODE, 55)
+        self.assertIn("Antigravity-Mobile-Universal-v2.23.apk", srv._APK_FALLBACK_FILENAMES)
 
         # Oversized single chunk (>4MB, patched to 10KB for fast test)
         with mock.patch.object(srv, "_UPLOAD_CHUNK_MAX_BYTES", 1024):
@@ -1146,6 +1147,187 @@ class TestConversationSearch(_BaseIsolatedServerTest):
         self.assertEqual(d_after["results"][0]["id"], cid_ds)
         self.assertEqual(d_after["results"][0]["source"], "deepseek")
         self.assertEqual(d_after["results"][0]["snippets"][0]["turn"], 2)
+
+
+class TestAppUpdateAndRangeDownload(_BaseIsolatedServerTest):
+    async def asyncSetUp(self) -> None:
+        await super().asyncSetUp()
+        self.dist_dir = self.tmpdir / "dist"
+        self.dist_dir.mkdir(parents=True, exist_ok=True)
+        self._dist_patch = mock.patch.object(srv, "DIST_DIR", self.dist_dir)
+        self._dist_patch.start()
+        with srv._APK_UPDATE_CACHE_LOCK:
+            srv._APK_UPDATE_CACHE_KEY = None
+            srv._APK_UPDATE_CACHE_VAL = None
+        with srv._GITHUB_RELEASE_CACHE_LOCK:
+            srv._GITHUB_RELEASE_CACHE["repo"] = ""
+            srv._GITHUB_RELEASE_CACHE["checked_at"] = 0.0
+            srv._GITHUB_RELEASE_CACHE["ok"] = False
+            srv._GITHUB_RELEASE_CACHE["data"] = None
+        with srv._GITHUB_RAW_META_CACHE_LOCK:
+            srv._GITHUB_RAW_META_CACHE["repo"] = ""
+            srv._GITHUB_RAW_META_CACHE["checked_at"] = 0.0
+            srv._GITHUB_RAW_META_CACHE["ok"] = False
+            srv._GITHUB_RAW_META_CACHE["data"] = None
+
+    async def asyncTearDown(self) -> None:
+        self._dist_patch.stop()
+        with srv._APK_UPDATE_CACHE_LOCK:
+            srv._APK_UPDATE_CACHE_KEY = None
+            srv._APK_UPDATE_CACHE_VAL = None
+        await super().asyncTearDown()
+
+    def _write_local_apk(self, apk_name: str, payload: bytes, version_code: int, version_name: str) -> str:
+        apk_p = self.dist_dir / apk_name
+        apk_p.write_bytes(payload)
+        sha = hashlib.sha256(payload).hexdigest()
+        (self.dist_dir / "latest_apk_meta.json").write_text(
+            json.dumps(
+                {
+                    "apk_name": apk_name,
+                    "version_code": version_code,
+                    "version_name": version_name,
+                    "size_bytes": len(payload),
+                    "sha256": sha,
+                    "built_at": "2026-12-16T07:30:00Z",
+                    "changelog": ["Test build"],
+                }
+            ),
+            encoding="utf-8",
+        )
+        return sha
+
+    async def test_app_update_download_candidates_and_raw_meta_discovery(self) -> None:
+        repo = "jij793053-prog/antigravity-mobile-workbench"
+        local_name = "Antigravity-Mobile-Universal-v2.24.apk"
+        local_bytes = b"PK\x03\x04" + bytes(range(256)) * 16
+        local_sha = self._write_local_apk(local_name, local_bytes, 55, "1.9.26")
+
+        # 1. Local APK only (no remote GitHub release/raw meta): synthesizes raw.githubusercontent.com candidates
+        with mock.patch.object(srv, "_get_github_latest_release", return_value=None), \
+             mock.patch.object(srv, "_get_github_raw_apk_meta", return_value=None):
+            resp = await self.client.get("/api/app-update?refresh=1", headers=self.auth_headers)
+            self.assertEqual(resp.status, 200)
+            body = await resp.json()
+            self.assertTrue(body["ok"])
+            self.assertTrue(body["available"])
+            self.assertEqual(body["source"], "local")
+            self.assertEqual(body["download_path"], "/download/apk")
+            self.assertEqual(body["download_url"], "/download/apk")
+            expected_raw_url = f"https://raw.githubusercontent.com/{repo}/main/dist/{local_name}"
+            self.assertEqual(body["browser_download_url"], expected_raw_url)
+            cands = body["download_candidates"]
+            self.assertEqual(len(cands), 4)
+            self.assertEqual(cands[0], {"url": f"https://ghfast.top/{expected_raw_url}", "source": "github_mirror", "label": "GitHub 国内加速", "requires_auth": False})
+            self.assertEqual(cands[1], {"url": f"https://gh-proxy.com/{expected_raw_url}", "source": "github_mirror", "label": "GitHub 备用镜像", "requires_auth": False})
+            self.assertEqual(cands[2], {"url": expected_raw_url, "source": "github_direct", "label": "GitHub 直连", "requires_auth": False})
+            self.assertEqual(cands[3], {"url": "/download/apk", "source": "local_host", "label": "本机中转", "requires_auth": True})
+            self.assertEqual(body["sha256"], local_sha)
+
+        # 2. Strict validation in _parse_github_raw_apk_meta rejects malformed names / bad sha / bad size
+        good_sha = "a" * 64
+        self.assertIsNone(srv._parse_github_raw_apk_meta(repo, {"apk_name": "Evil.apk", "version_code": 60, "version_name": "1.9.30", "sha256": good_sha, "size_bytes": 1024}))
+        self.assertIsNone(srv._parse_github_raw_apk_meta(repo, {"apk_name": "Antigravity-Mobile-Universal-v2.25.apk", "version_code": 60, "version_name": "1.9.30", "sha256": "not-hex", "size_bytes": 1024}))
+        self.assertIsNone(srv._parse_github_raw_apk_meta(repo, {"apk_name": "Antigravity-Mobile-Universal-v2.25.apk", "version_code": 60, "version_name": "1.9.30", "sha256": good_sha, "size_bytes": 0}))
+
+        # 3. Live loopback raw latest_apk_meta.json discovery (newer v2.25 on main beats local v2.24 even without GitHub Release)
+        remote_name = "Antigravity-Mobile-Universal-v2.25.apk"
+        remote_sha = "b" * 64
+        raw_app = web.Application()
+
+        async def _serve_raw_meta(_req: web.Request) -> web.Response:
+            return web.json_response(
+                {
+                    "apk_name": remote_name,
+                    "version_code": 56,
+                    "version_name": "1.9.27",
+                    "size_bytes": 1350000,
+                    "sha256": remote_sha,
+                    "built_at": "2026-12-16T08:00:00Z",
+                    "changelog": ["Raw main dist update"],
+                }
+            )
+
+        raw_app.router.add_get(f"/{repo}/main/dist/latest_apk_meta.json", _serve_raw_meta)
+        raw_srv = TestServer(raw_app)
+        await raw_srv.start_server()
+        try:
+            with mock.patch.object(srv, "_GITHUB_RAW_BASE_URL", f"http://127.0.0.1:{raw_srv.port}"), \
+                 mock.patch.object(srv, "_get_github_latest_release", return_value=None):
+                r2 = await self.client.get("/api/app-update?refresh=1", headers=self.auth_headers)
+                self.assertEqual(r2.status, 200)
+                b2 = await r2.json()
+                self.assertEqual(b2["source"], "github")
+                self.assertEqual(b2["apk_name"], remote_name)
+                self.assertEqual(b2["version_code"], 56)
+                self.assertEqual(b2["version_name"], "1.9.27")
+                self.assertTrue(b2["server_update_available"])
+                self.assertEqual(b2["download_path"], "/download/apk?source=github")
+                self.assertEqual(b2["download_url"], "/download/apk?source=github")
+                exp_remote_url = f"https://raw.githubusercontent.com/{repo}/main/dist/{remote_name}"
+                self.assertEqual(b2["browser_download_url"], exp_remote_url)
+                c2 = b2["download_candidates"]
+                self.assertEqual([c["source"] for c in c2], ["github_mirror", "github_mirror", "github_direct", "local_host"])
+                self.assertEqual([c["requires_auth"] for c in c2], [False, False, False, True])
+                self.assertEqual(c2[0]["url"], f"https://ghfast.top/{exp_remote_url}")
+                self.assertEqual(c2[3]["url"], "/download/apk?source=github")
+        finally:
+            await raw_srv.close()
+
+    async def test_download_apk_http_range_206_416_and_head(self) -> None:
+        apk_name = "Antigravity-Mobile-Universal-v2.24.apk"
+        payload = bytes((i * 31) % 256 for i in range(4096))
+        sha = self._write_local_apk(apk_name, payload, 55, "1.9.26")
+
+        # 1. HEAD /download/apk
+        r_head = await self.client.head("/download/apk")
+        self.assertEqual(r_head.status, 200)
+        self.assertEqual(r_head.headers.get("Accept-Ranges"), "bytes")
+        self.assertEqual(r_head.headers.get("Content-Length"), str(len(payload)))
+        self.assertEqual(r_head.headers.get("X-APK-SHA256"), sha)
+        self.assertEqual(await r_head.read(), b"")
+
+        # 2. Full GET /download/apk
+        r_full = await self.client.get("/download/apk")
+        self.assertEqual(r_full.status, 200)
+        self.assertEqual(r_full.headers.get("Accept-Ranges"), "bytes")
+        self.assertEqual(r_full.headers.get("Content-Length"), str(len(payload)))
+        self.assertEqual(await r_full.read(), payload)
+
+        # 3. 206 Partial Content: explicit start-end
+        r_p1 = await self.client.get("/download/apk", headers={"Range": "bytes=100-299"})
+        self.assertEqual(r_p1.status, 206)
+        self.assertEqual(r_p1.headers.get("Accept-Ranges"), "bytes")
+        self.assertEqual(r_p1.headers.get("Content-Range"), f"bytes 100-299/{len(payload)}")
+        self.assertEqual(r_p1.headers.get("Content-Length"), "200")
+        self.assertEqual(await r_p1.read(), payload[100:300])
+
+        # 4. 206 Partial Content: open-ended start-
+        r_p2 = await self.client.get("/download/apk", headers={"Range": "bytes=3500-"})
+        self.assertEqual(r_p2.status, 206)
+        self.assertEqual(r_p2.headers.get("Content-Range"), f"bytes 3500-4095/{len(payload)}")
+        self.assertEqual(r_p2.headers.get("Content-Length"), str(len(payload) - 3500))
+        self.assertEqual(await r_p2.read(), payload[3500:])
+
+        # 5. 206 Partial Content: suffix -128
+        r_p3 = await self.client.get("/download/apk", headers={"Range": "bytes=-128"})
+        self.assertEqual(r_p3.status, 206)
+        self.assertEqual(r_p3.headers.get("Content-Range"), f"bytes 3968-4095/{len(payload)}")
+        self.assertEqual(r_p3.headers.get("Content-Length"), "128")
+        self.assertEqual(await r_p3.read(), payload[-128:])
+
+        # 6. 206 Partial Content: end past EOF clamps to total-1
+        r_p4 = await self.client.get("/download/apk", headers={"Range": "bytes=4000-99999"})
+        self.assertEqual(r_p4.status, 206)
+        self.assertEqual(r_p4.headers.get("Content-Range"), f"bytes 4000-4095/{len(payload)}")
+        self.assertEqual(await r_p4.read(), payload[4000:])
+
+        # 7. 416 Range Not Satisfiable on invalid / out-of-bounds ranges
+        for bad_rng in ("bytes=4096-", "bytes=99999-100000", "bytes=500-100", "bytes=-0", "bytes=0-10, 20-30", "items=0-10"):
+            r_416 = await self.client.get("/download/apk", headers={"Range": bad_rng})
+            self.assertEqual(r_416.status, 416, f"expected 416 for Range={bad_rng!r}, got {r_416.status}")
+            self.assertEqual(r_416.headers.get("Content-Range"), f"bytes */{len(payload)}")
+            self.assertEqual(r_416.headers.get("Accept-Ranges"), "bytes")
 
 
 if __name__ == "__main__":

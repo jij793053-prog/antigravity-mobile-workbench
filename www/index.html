@@ -73,10 +73,10 @@
       }
     })();
   </script>
-  <link rel="stylesheet" href="./app.css?v=1.9.25" />
-  <link rel="stylesheet" href="./themes/style-editorial.css?v=1.9.25" />
-  <link rel="stylesheet" href="./themes/style-glass.css?v=1.9.25" />
-  <link rel="stylesheet" href="./themes/stylelab.css?v=1.9.25" />
+  <link rel="stylesheet" href="./app.css?v=1.9.26" />
+  <link rel="stylesheet" href="./themes/style-editorial.css?v=1.9.26" />
+  <link rel="stylesheet" href="./themes/style-glass.css?v=1.9.26" />
+  <link rel="stylesheet" href="./themes/stylelab.css?v=1.9.26" />
 </head>
 <body>
   <!-- =========================================================
@@ -353,6 +353,13 @@
       <span class="conv-sync-dot" aria-hidden="true"></span>
       <span id="conv-sync-pill-text" class="conv-sync-pill-text" data-i18n="cache.syncLoading">正在加载更新对话…</span>
     </div>
+
+    <!-- Floating Live APK Update Banner (Visible when update downloads/completes in background or floating window) -->
+    <button id="app-update-live-banner" class="app-update-live-banner hidden" type="button" data-i18n-aria="update.liveBannerAria" aria-label="查看应用更新下载进度">
+      <span class="aulb-dot" aria-hidden="true"></span>
+      <span id="app-update-live-banner-text" class="aulb-text"></span>
+      <span id="app-update-live-banner-source" class="aulb-source hidden"></span>
+    </button>
 
     <!-- Main Chat Scroll Area -->
     <main id="chat-scroll" class="chat-scroll">
@@ -2241,6 +2248,9 @@
       </div>
 
       <div id="app-update-progress-wrap" class="app-update-progress-wrap hidden" aria-live="polite">
+        <div id="app-update-active-source-row" class="app-update-active-source-row hidden">
+          <span id="app-update-active-source" class="app-update-active-source-pill"></span>
+        </div>
         <div class="app-update-progress-head">
           <span id="app-update-stage-text" class="app-update-stage-text"></span>
           <span id="app-update-progress-stats" class="app-update-progress-stats mono"></span>
@@ -2248,6 +2258,10 @@
         <div class="app-update-progress-track" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" id="app-update-progress-track">
           <div id="app-update-progress-bar" class="app-update-progress-bar" style="width:0%"></div>
         </div>
+      </div>
+
+      <div id="app-update-ready-banner" class="app-update-banner success hidden" role="status">
+        <span id="app-update-ready-text" data-i18n="update.readyGuide">下载并校验完成，点击下方「立即安装」即可升级。</span>
       </div>
 
       <div id="app-update-perm-banner" class="app-update-banner warn hidden" role="status">
@@ -2259,13 +2273,17 @@
       </div>
 
       <div id="app-update-actions" class="app-update-actions">
-        <button id="btn-app-update-ignore" class="m3-btn text sm hidden" type="button" data-i18n="update.btnIgnore">忽略此版本</button>
+        <div class="app-update-actions-left">
+          <button id="btn-app-update-ignore" class="m3-btn text sm hidden" type="button" data-i18n="update.btnIgnore">忽略此版本</button>
+          <button id="btn-app-update-browser" class="m3-btn text sm hidden" type="button" data-i18n="update.btnBrowserDownload">浏览器下载</button>
+        </div>
         <div class="app-update-actions-right">
           <button id="btn-app-update-later" class="m3-btn outlined sm" type="button" data-i18n="update.btnLater">稍后再说</button>
           <button id="btn-app-update-cancel" class="m3-btn danger-tonal sm hidden" type="button" data-i18n="update.btnCancelDownload">取消下载</button>
           <a id="btn-app-update-web-apk" class="m3-btn tonal sm hidden" href="#" target="_blank" rel="noopener" data-i18n="update.btnDownloadApk">下载 Android APK</a>
           <a id="btn-app-update-github" class="m3-btn filled sm hidden" href="#" target="_blank" rel="noopener noreferrer" data-i18n="update.btnDownloadGithub">前往 GitHub 下载</a>
           <button id="btn-app-update-continue-install" class="m3-btn filled sm hidden" type="button" data-i18n="update.btnContinueInstall">继续安装</button>
+          <button id="btn-app-update-install-ready" class="m3-btn filled sm hidden" type="button" data-i18n="update.btnInstallNow">立即安装</button>
           <button id="btn-app-update-now" class="m3-btn filled sm hidden" type="button" data-i18n="update.btnUpdateNow">立即更新</button>
         </div>
       </div>
@@ -2275,8 +2293,8 @@
   <!-- M3 Snackbar Toast -->
   <div id="toast" class="m3-snackbar hidden" role="status" aria-live="polite"></div>
 
-  <script src="./i18n.js?v=1.9.25"></script>
-  <script src="./app.js?v=1.9.25"></script>
-  <script defer src="./themes/stylelab.js?v=1.9.25"></script>
+  <script src="./i18n.js?v=1.9.26"></script>
+  <script src="./app.js?v=1.9.26"></script>
+  <script defer src="./themes/stylelab.js?v=1.9.26"></script>
 </body>
 </html>

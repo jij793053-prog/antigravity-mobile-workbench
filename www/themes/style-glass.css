@@ -3207,6 +3207,15 @@ html[data-style="glass"] .app-update-banner.warn {
   border: none;
   color: var(--tr-warn-text);
 }
+html[data-style="glass"] .app-update-live-banner {
+  background: var(--tr-sheet-bg);
+  border: 1px solid rgb(var(--tr-accent-rgb) / 0.34);
+  box-shadow: var(--tr-shadow-float);
+}
+html[data-style="glass"] .app-update-live-banner.is-ready {
+  background: color-mix(in srgb, #10b981 18%, var(--tr-sheet-bg));
+  border-color: rgba(16, 185, 129, 0.45);
+}
 
 html[data-style="glass"] .drop-overlay {
   background: rgb(var(--tr-accent-rgb) / 0.14);

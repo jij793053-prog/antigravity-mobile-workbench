@@ -2995,8 +2995,12 @@ html[data-style="editorial"] .app-update-app-badge {
   border-radius: 8px;
 }
 html[data-style="editorial"] .app-update-source-pill,
+html[data-style="editorial"] .app-update-active-source-pill,
 html[data-style="editorial"] .app-update-ver-pill {
   border-radius: 6px;
+}
+html[data-style="editorial"] .app-update-live-banner {
+  border-radius: 10px;
 }
 html[data-style="editorial"] .app-update-banner {
   border-radius: 8px;

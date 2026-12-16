@@ -13006,28 +13006,101 @@ a.m3-btn {
 .app-update-progress-wrap {
   display: flex;
   flex-direction: column;
-  gap: 7px;
+  gap: 8px;
   padding: 11px 12px;
   border-radius: 14px;
   background: var(--md-surface);
   border: 1px solid var(--md-outline-variant);
+}
+.app-update-active-source-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+.app-update-active-source-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 22px;
+  padding: 0 9px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 1;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  background: color-mix(in srgb, var(--md-primary-container) 82%, transparent);
+  color: var(--md-on-primary-container);
+  border: 1px solid color-mix(in srgb, var(--md-primary) 26%, transparent);
+}
+.app-update-active-source-pill::before {
+  content: "";
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: currentColor;
+  flex-shrink: 0;
+  opacity: 0.9;
+}
+.app-update-active-source-pill.src-mirror {
+  background: rgba(16, 185, 129, 0.14);
+  color: #047857;
+  border-color: rgba(16, 185, 129, 0.34);
+}
+[data-theme="dark"] .app-update-active-source-pill.src-mirror {
+  background: rgba(52, 211, 153, 0.16);
+  color: #6ee7b7;
+  border-color: rgba(52, 211, 153, 0.34);
+}
+.app-update-active-source-pill.src-direct {
+  background: color-mix(in srgb, var(--md-secondary-container) 88%, transparent);
+  color: var(--md-on-secondary-container);
+  border-color: color-mix(in srgb, var(--md-primary) 24%, transparent);
+}
+.app-update-active-source-pill.src-local {
+  background: var(--md-surface-high);
+  color: var(--md-text-secondary);
+  border-color: var(--md-outline-variant);
 }
 .app-update-progress-head {
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 8px;
+  flex-wrap: wrap;
   font-size: 12px;
 }
 .app-update-stage-text {
   color: var(--md-text);
   font-weight: 500;
+  min-width: 0;
+  word-break: break-word;
+}
+.app-update-stage-text.is-fallback {
+  color: #b45309;
+}
+[data-theme="dark"] .app-update-stage-text.is-fallback {
+  color: #fbbf24;
+}
+.app-update-stage-text.is-ready {
+  color: #047857;
+  font-weight: 600;
+}
+[data-theme="dark"] .app-update-stage-text.is-ready {
+  color: #34d399;
 }
 .app-update-progress-stats {
   color: var(--md-text-secondary);
   font-size: 11.5px;
   font-family: "Roboto Mono", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-variant-numeric: tabular-nums;
   white-space: nowrap;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 .app-update-progress-track {
   position: relative;
@@ -13041,7 +13114,13 @@ a.m3-btn {
   height: 100%;
   border-radius: 999px;
   background: var(--md-primary);
-  transition: width 160ms var(--md-motion);
+  transition: width 160ms var(--md-motion), background-color 180ms var(--md-motion);
+}
+.app-update-progress-bar.is-fallback {
+  background: #f59e0b;
+}
+.app-update-progress-bar.is-ready {
+  background: #10b981;
 }
 .app-update-progress-bar.indeterminate {
   width: 45% !important;
@@ -13057,6 +13136,16 @@ a.m3-btn {
   border-radius: 12px;
   font-size: 12.5px;
   line-height: 1.48;
+}
+.app-update-banner.success {
+  background: rgba(16, 185, 129, 0.13);
+  border: 1px solid rgba(16, 185, 129, 0.34);
+  color: #065f46;
+}
+[data-theme="dark"] .app-update-banner.success {
+  background: rgba(52, 211, 153, 0.14);
+  border-color: rgba(52, 211, 153, 0.34);
+  color: #6ee7b7;
 }
 .app-update-banner.warn {
   background: rgba(245, 158, 11, 0.13);
@@ -13080,6 +13169,12 @@ a.m3-btn {
   flex-wrap: wrap;
   margin-top: 2px;
 }
+.app-update-actions-left {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex-wrap: wrap;
+}
 .app-update-actions-right {
   display: flex;
   align-items: center;
@@ -13087,6 +13182,77 @@ a.m3-btn {
   gap: 8px;
   flex-wrap: wrap;
   margin-left: auto;
+}
+
+/* Top Floating Live APK Update Pill (restored across floating window / background) */
+.app-update-live-banner {
+  position: absolute;
+  top: calc(var(--safe-top) + 60px);
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 25;
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  max-width: calc(100% - 28px);
+  min-height: 32px;
+  padding: 5px 12px;
+  border-radius: 999px;
+  border: 1px solid color-mix(in srgb, var(--md-primary) 34%, var(--md-outline-variant));
+  background: color-mix(in srgb, var(--md-surface-low) 94%, var(--md-primary-container));
+  color: var(--md-text);
+  box-shadow: var(--md-shadow-md);
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+  white-space: nowrap;
+  overflow: hidden;
+  transition: transform 140ms var(--md-motion), opacity 160ms var(--md-motion), background-color 160ms var(--md-motion);
+}
+.app-update-live-banner:active {
+  transform: translateX(-50%) scale(0.97);
+}
+.app-update-live-banner .aulb-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--md-primary);
+  flex-shrink: 0;
+  animation: aulbPulse 1.4s ease-in-out infinite;
+}
+.app-update-live-banner.is-fallback .aulb-dot {
+  background: #f59e0b;
+}
+.app-update-live-banner.is-ready {
+  background: color-mix(in srgb, #10b981 18%, var(--md-surface-low));
+  border-color: rgba(16, 185, 129, 0.48);
+  color: #065f46;
+}
+[data-theme="dark"] .app-update-live-banner.is-ready {
+  background: color-mix(in srgb, #10b981 24%, var(--md-surface-low));
+  color: #6ee7b7;
+}
+.app-update-live-banner.is-ready .aulb-dot {
+  background: #10b981;
+  animation: none;
+}
+.app-update-live-banner .aulb-text {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  font-variant-numeric: tabular-nums;
+}
+.app-update-live-banner .aulb-source {
+  font-size: 10.5px;
+  font-weight: 600;
+  padding: 1px 7px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--md-primary) 14%, transparent);
+  color: var(--md-primary);
+  flex-shrink: 0;
+}
+@keyframes aulbPulse {
+  0%, 100% { opacity: 1; transform: scale(1); }
+  50% { opacity: 0.45; transform: scale(0.84); }
 }
 
 /* ==========================================================================

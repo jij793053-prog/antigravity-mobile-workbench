@@ -55,11 +55,12 @@ from typing import Any
 from aiohttp import WSMsgType, web
 
 APP_NAME = "Antigravity Link Server"
-APP_VERSION = "1.9.25"
-APK_FILENAME = "Antigravity-Mobile-Universal-v2.23.apk"
-_DEFAULT_APK_VERSION_CODE = 54
+APP_VERSION = "1.9.26"
+APK_FILENAME = "Antigravity-Mobile-Universal-v2.24.apk"
+_DEFAULT_APK_VERSION_CODE = 55
 DEFAULT_GITHUB_REPO = "jij793053-prog/antigravity-mobile-workbench"
 _APK_FALLBACK_FILENAMES: tuple[str, ...] = (
+    "Antigravity-Mobile-Universal-v2.23.apk",
     "Antigravity-Mobile-Universal-v2.22.apk",
     "Antigravity-Mobile-Universal-v2.21.apk",
     "Antigravity-Mobile-Universal-v2.20.apk",
@@ -17613,11 +17614,21 @@ async def handle_local_auth(request: web.Request) -> web.Response:
 _LATEST_APK_META_FILENAME = "latest_apk_meta.json"
 _APK_SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 _SAFE_APK_NAME_RE = re.compile(r"^[A-Za-z0-9._-]+\.apk$", re.IGNORECASE)
+_STRICT_AGY_APK_NAME_RE = re.compile(r"^Antigravity-Mobile-[A-Za-z0-9._-]+\.apk$")
 _GITHUB_REPO_RE = re.compile(r"^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$")
 _GITHUB_API_BASE_URL = "https://api.github.com"
+_GITHUB_RAW_BASE_URL = "https://raw.githubusercontent.com"
+_GITHUB_MIRROR_PREFIXES: tuple[tuple[str, str], ...] = (
+    ("https://ghfast.top/", "GitHub 国内加速"),
+    ("https://gh-proxy.com/", "GitHub 备用镜像"),
+)
 _GITHUB_RELEASE_CACHE_TTL_SEC = 600.0
 _GITHUB_RELEASE_FAIL_TTL_SEC = 120.0
 _GITHUB_RELEASE_TIMEOUT_SEC = 4.0
+_GITHUB_RAW_META_CACHE_TTL_SEC = 300.0
+_GITHUB_RAW_META_FAIL_TTL_SEC = 90.0
+_GITHUB_RAW_META_TIMEOUT_SEC = 3.0
+_GITHUB_RAW_META_MIRROR_TIMEOUT_SEC = 2.5
 _GITHUB_APK_DOWNLOAD_TIMEOUT_SEC = 20.0
 _MAX_GITHUB_APK_BYTES = 100 * 1024 * 1024
 
@@ -17628,6 +17639,15 @@ _APK_UPDATE_CACHE_VAL: dict[str, Any] | None = None
 _GITHUB_RELEASE_CACHE_LOCK = threading.Lock()
 _GITHUB_RELEASE_FETCH_LOCK = threading.Lock()
 _GITHUB_RELEASE_CACHE: dict[str, Any] = {
+    "repo": "",
+    "checked_at": 0.0,
+    "ok": False,
+    "data": None,
+}
+
+_GITHUB_RAW_META_CACHE_LOCK = threading.Lock()
+_GITHUB_RAW_META_FETCH_LOCK = threading.Lock()
+_GITHUB_RAW_META_CACHE: dict[str, Any] = {
     "repo": "",
     "checked_at": 0.0,
     "ok": False,
@@ -18199,6 +18219,213 @@ def _get_github_latest_release(repo: str, force: bool = False) -> dict[str, Any]
         return copy.deepcopy(parsed_release)
 
 
+def _parse_github_raw_apk_meta(repo: str, raw: dict[str, Any]) -> dict[str, Any] | None:
+    """Strictly validate `dist/latest_apk_meta.json` fetched from GitHub raw main branch."""
+    if not isinstance(raw, dict) or not repo or not _GITHUB_REPO_RE.match(repo):
+        return None
+    apk_name = str(raw.get("apk_name") or "").strip()
+    if not apk_name or not _STRICT_AGY_APK_NAME_RE.match(apk_name):
+        return None
+    raw_vc = raw.get("version_code")
+    version_code = 0
+    if isinstance(raw_vc, int) and not isinstance(raw_vc, bool) and raw_vc > 0:
+        version_code = int(raw_vc)
+    elif isinstance(raw_vc, str) and raw_vc.strip().isdigit() and int(raw_vc.strip()) > 0:
+        version_code = int(raw_vc.strip())
+    if version_code <= 0:
+        return None
+    version_name = str(raw.get("version_name") or raw.get("version") or "").strip()
+    version_name = re.sub(r"^[vV](?=\d)", "", version_name).strip()
+    if not version_name or not _parse_semver_tuple(version_name):
+        return None
+    sha256 = str(raw.get("sha256") or "").strip().lower()
+    if not _APK_SHA256_RE.match(sha256):
+        return None
+    raw_sz = raw.get("size_bytes") if raw.get("size_bytes") is not None else raw.get("size")
+    size_bytes = 0
+    if isinstance(raw_sz, int) and not isinstance(raw_sz, bool) and 0 < raw_sz <= _MAX_GITHUB_APK_BYTES:
+        size_bytes = int(raw_sz)
+    elif isinstance(raw_sz, str) and raw_sz.strip().isdigit():
+        sz_v = int(raw_sz.strip())
+        if 0 < sz_v <= _MAX_GITHUB_APK_BYTES:
+            size_bytes = sz_v
+    if size_bytes <= 0:
+        return None
+    built_at = str(raw.get("built_at") or "").strip()
+    raw_cl = raw.get("changelog")
+    changelog = [str(item).strip()[:240] for item in raw_cl if str(item).strip()][:20] if isinstance(raw_cl, list) else []
+    raw_apk_url = f"https://raw.githubusercontent.com/{repo}/main/dist/{apk_name}"
+    return {
+        "repo": repo,
+        "tag_name": f"v{version_name}",
+        "version_code": version_code,
+        "version_name": version_name,
+        "apk_name": apk_name,
+        "size_bytes": size_bytes,
+        "sha256": sha256,
+        "built_at": built_at,
+        "published_at": built_at,
+        "changelog": changelog,
+        "release_url": f"https://github.com/{repo}/releases/tag/v{version_name}",
+        "has_apk": True,
+        "_browser_download_url": raw_apk_url,
+        "_from_raw_meta": True,
+    }
+
+
+def _get_github_raw_apk_meta(repo: str, force: bool = False) -> dict[str, Any] | None:
+    """Fetch & cache `dist/latest_apk_meta.json` from `raw.githubusercontent.com/<repo>/main` (5-min TTL, <=6s total timeout, ghfast fallback)."""
+    if not repo or not _GITHUB_REPO_RE.match(repo):
+        return None
+    now = time.monotonic()
+    if not force:
+        with _GITHUB_RAW_META_CACHE_LOCK:
+            if _GITHUB_RAW_META_CACHE["repo"] == repo and _GITHUB_RAW_META_CACHE["checked_at"] > 0:
+                ttl = _GITHUB_RAW_META_CACHE_TTL_SEC if _GITHUB_RAW_META_CACHE["ok"] else _GITHUB_RAW_META_FAIL_TTL_SEC
+                if (now - float(_GITHUB_RAW_META_CACHE["checked_at"])) < ttl:
+                    return copy.deepcopy(_GITHUB_RAW_META_CACHE["data"])
+
+    with _GITHUB_RAW_META_FETCH_LOCK:
+        now2 = time.monotonic()
+        if not force:
+            with _GITHUB_RAW_META_CACHE_LOCK:
+                if _GITHUB_RAW_META_CACHE["repo"] == repo and _GITHUB_RAW_META_CACHE["checked_at"] > 0:
+                    ttl = _GITHUB_RAW_META_CACHE_TTL_SEC if _GITHUB_RAW_META_CACHE["ok"] else _GITHUB_RAW_META_FAIL_TTL_SEC
+                    if (now2 - float(_GITHUB_RAW_META_CACHE["checked_at"])) < ttl:
+                        return copy.deepcopy(_GITHUB_RAW_META_CACHE["data"])
+
+        direct_url = f"{_GITHUB_RAW_BASE_URL.rstrip('/')}/{repo}/main/dist/{_LATEST_APK_META_FILENAME}"
+        candidate_urls: list[tuple[str, float]] = [(direct_url, _GITHUB_RAW_META_TIMEOUT_SEC)]
+        if _GITHUB_RAW_BASE_URL.rstrip("/") == "https://raw.githubusercontent.com":
+            candidate_urls.append((f"https://ghfast.top/{direct_url}", _GITHUB_RAW_META_MIRROR_TIMEOUT_SEC))
+
+        headers = {
+            "Accept": "application/json",
+            "User-Agent": f"Antigravity-Link-Server/{APP_VERSION}",
+        }
+        parsed_meta: dict[str, Any] | None = None
+        ok = False
+        for fetch_url, fetch_timeout in candidate_urls:
+            try:
+                with _open_github_url(
+                    fetch_url,
+                    headers=headers,
+                    timeout=fetch_timeout,
+                    enforce_download_allowlist=False,
+                ) as resp:
+                    raw_bytes = resp.read(256 * 1024 + 1)
+                    if len(raw_bytes) <= 256 * 1024:
+                        payload = json.loads(raw_bytes.decode("utf-8", errors="replace"))
+                        if isinstance(payload, dict):
+                            parsed_meta = _parse_github_raw_apk_meta(repo, payload)
+                            if parsed_meta is not None:
+                                ok = True
+                                break
+            except Exception:
+                continue
+
+        with _GITHUB_RAW_META_CACHE_LOCK:
+            _GITHUB_RAW_META_CACHE["repo"] = repo
+            _GITHUB_RAW_META_CACHE["checked_at"] = time.monotonic()
+            _GITHUB_RAW_META_CACHE["ok"] = ok
+            _GITHUB_RAW_META_CACHE["data"] = copy.deepcopy(parsed_meta)
+        return copy.deepcopy(parsed_meta)
+
+
+def _compare_apk_records(a: dict[str, Any], b: dict[str, Any]) -> int:
+    """Compare two APK metadata dicts by version_code (when both >0) or semver; returns >0 if `a` is newer."""
+    avc = int(a.get("version_code") or 0)
+    bvc = int(b.get("version_code") or 0)
+    if avc > 0 and bvc > 0:
+        if avc > bvc:
+            return 1
+        if avc < bvc:
+            return -1
+        return 0
+    return _compare_semver(str(a.get("version_name") or ""), str(b.get("version_name") or ""))
+
+
+def _get_best_github_apk_release(repo: str, force: bool = False) -> dict[str, Any] | None:
+    """Compare GitHub Releases API against raw `main/dist/latest_apk_meta.json` and return the newest valid entry."""
+    if not repo:
+        return None
+    gh_rel = _get_github_latest_release(repo, force=force)
+    gh_raw = _get_github_raw_apk_meta(repo, force=force)
+
+    rel_has_apk = bool(gh_rel and gh_rel.get("has_apk") and gh_rel.get("apk_name") and gh_rel.get("_browser_download_url"))
+    raw_has_apk = bool(gh_raw and gh_raw.get("has_apk") and gh_raw.get("apk_name") and gh_raw.get("_browser_download_url"))
+
+    if rel_has_apk and raw_has_apk and gh_rel is not None and gh_raw is not None:
+        cmp_v = _compare_apk_records(gh_raw, gh_rel)
+        if cmp_v > 0:
+            return gh_raw
+        if cmp_v == 0:
+            # Prefer Release asset if it has a valid SHA-256; otherwise enrich from raw meta or use raw meta
+            rel_sha = str(gh_rel.get("sha256") or "").strip().lower()
+            raw_sha = str(gh_raw.get("sha256") or "").strip().lower()
+            if not _APK_SHA256_RE.match(rel_sha) and _APK_SHA256_RE.match(raw_sha):
+                if str(gh_rel.get("apk_name") or "") == str(gh_raw.get("apk_name") or ""):
+                    merged = dict(gh_rel)
+                    merged["sha256"] = raw_sha
+                    if int(merged.get("version_code") or 0) <= 0:
+                        merged["version_code"] = int(gh_raw.get("version_code") or 0)
+                    return merged
+                return gh_raw
+        return gh_rel
+    if raw_has_apk and gh_raw is not None:
+        return gh_raw
+    return gh_rel
+
+
+def _build_apk_download_candidates(
+    *,
+    available: bool,
+    github_repo: str,
+    apk_name: str,
+    sha256: str,
+    local_download_path: str,
+    explicit_github_url: str = "",
+) -> tuple[list[dict[str, Any]], str]:
+    """Build ordered APK download candidates (GitHub mirrors -> GitHub direct -> paired local host) + `browser_download_url`."""
+    if not available:
+        return [], ""
+
+    clean_sha = str(sha256 or "").strip().lower()
+    has_valid_sha = bool(_APK_SHA256_RE.match(clean_sha))
+    clean_name = str(apk_name or "").strip()
+
+    github_apk_url = ""
+    cand_gh = str(explicit_github_url or "").strip()
+    if cand_gh and _is_allowed_github_download_url(cand_gh):
+        github_apk_url = cand_gh
+    elif github_repo and _GITHUB_REPO_RE.match(github_repo) and _STRICT_AGY_APK_NAME_RE.match(clean_name) and has_valid_sha:
+        github_apk_url = f"https://raw.githubusercontent.com/{github_repo}/main/dist/{clean_name}"
+
+    candidates: list[dict[str, Any]] = []
+    if github_apk_url and has_valid_sha:
+        for mirror_pfx, mirror_lbl in _GITHUB_MIRROR_PREFIXES:
+            candidates.append({
+                "url": f"{mirror_pfx}{github_apk_url}",
+                "source": "github_mirror",
+                "label": mirror_lbl,
+                "requires_auth": False,
+            })
+        candidates.append({
+            "url": github_apk_url,
+            "source": "github_direct",
+            "label": "GitHub 直连",
+            "requires_auth": False,
+        })
+
+    candidates.append({
+        "url": local_download_path,
+        "source": "local_host",
+        "label": "本机中转",
+        "requires_auth": True,
+    })
+    return candidates, github_apk_url
+
+
 def _project_public_github_release(gh: dict[str, Any] | None, fallback_repo: str) -> dict[str, Any] | None:
     if not isinstance(gh, dict):
         return None
@@ -18219,10 +18446,10 @@ def _project_public_github_release(gh: dict[str, Any] | None, fallback_repo: str
 
 
 def _get_latest_apk_update_info(force: bool = False) -> dict[str, Any]:
-    """Unified dual-source APK & server update metadata comparing local `dist/` APK against GitHub Releases."""
+    """Unified multi-source APK & server update metadata comparing local `dist/` APK against GitHub Releases + raw `main/dist/latest_apk_meta.json`."""
     local = _get_local_apk_update_info(force=force)
     github_repo = _resolve_github_update_repo()
-    gh = _get_github_latest_release(github_repo, force=force) if github_repo else None
+    gh = _get_best_github_apk_release(github_repo, force=force) if github_repo else None
 
     server_update_available = bool(
         gh
@@ -18237,27 +18464,36 @@ def _get_latest_apk_update_info(force: bool = False) -> dict[str, Any]:
         if not local_avail:
             use_github = True
         else:
-            local_vc = int(local.get("version_code") or 0)
-            gh_vc = int(gh.get("version_code") or 0)
-            if gh_vc > 0 and local_vc > 0:
-                use_github = gh_vc > local_vc
-            else:
-                use_github = _compare_semver(str(gh.get("version_name") or ""), str(local.get("version_name") or "")) > 0
+            use_github = _compare_apk_records(gh, local) > 0
 
     gh_public = _project_public_github_release(gh, github_repo)
 
     if use_github and gh is not None:
+        sel_apk_name = str(gh.get("apk_name") or "")
+        sel_sha256 = str(gh.get("sha256") or "").strip().lower()
+        sel_dl_path = "/download/apk?source=github"
+        candidates, browser_dl_url = _build_apk_download_candidates(
+            available=True,
+            github_repo=github_repo,
+            apk_name=sel_apk_name,
+            sha256=sel_sha256,
+            local_download_path=sel_dl_path,
+            explicit_github_url=str(gh.get("_browser_download_url") or ""),
+        )
         return {
             "available": True,
             "source": "github",
-            "apk_name": str(gh.get("apk_name") or ""),
+            "apk_name": sel_apk_name,
             "version_code": int(gh.get("version_code") or 0),
             "version_name": str(gh.get("version_name") or ""),
             "size_bytes": int(gh.get("size_bytes") or 0),
-            "sha256": str(gh.get("sha256") or ""),
+            "sha256": sel_sha256,
             "built_at": str(gh.get("built_at") or ""),
             "changelog": list(gh.get("changelog") or []),
-            "download_path": "/download/apk?source=github",
+            "download_path": sel_dl_path,
+            "download_url": sel_dl_path,
+            "download_candidates": candidates,
+            "browser_download_url": browser_dl_url,
             "release_url": str(gh.get("release_url") or ""),
             "github_repo": github_repo,
             "github_latest": gh_public,
@@ -18265,23 +18501,46 @@ def _get_latest_apk_update_info(force: bool = False) -> dict[str, Any]:
         }
 
     rel_url = ""
-    if gh and gh.get("release_url"):
-        if server_update_available or (
-            local_avail and _compare_semver(str(gh.get("version_name") or ""), str(local.get("version_name") or "")) == 0
+    matched_gh_url = ""
+    if gh:
+        if gh.get("release_url"):
+            if server_update_available or (
+                local_avail and _compare_semver(str(gh.get("version_name") or ""), str(local.get("version_name") or "")) == 0
+            ):
+                rel_url = str(gh.get("release_url") or "")
+        if (
+            local_avail
+            and gh_has_apk
+            and str(gh.get("apk_name") or "") == str(local.get("apk_name") or "")
+            and _compare_apk_records(gh, local) == 0
         ):
-            rel_url = str(gh.get("release_url") or "")
+            matched_gh_url = str(gh.get("_browser_download_url") or "")
 
+    sel_apk_name = str(local.get("apk_name") or "")
+    sel_sha256 = str(local.get("sha256") or "").strip().lower()
+    sel_dl_path = "/download/apk"
+    candidates, browser_dl_url = _build_apk_download_candidates(
+        available=local_avail,
+        github_repo=github_repo,
+        apk_name=sel_apk_name,
+        sha256=sel_sha256,
+        local_download_path=sel_dl_path,
+        explicit_github_url=matched_gh_url,
+    )
     return {
         "available": local_avail,
         "source": "local",
-        "apk_name": str(local.get("apk_name") or ""),
+        "apk_name": sel_apk_name,
         "version_code": int(local.get("version_code") or 0),
         "version_name": str(local.get("version_name") or ""),
         "size_bytes": int(local.get("size_bytes") or 0),
-        "sha256": str(local.get("sha256") or ""),
+        "sha256": sel_sha256,
         "built_at": str(local.get("built_at") or ""),
         "changelog": list(local.get("changelog") or []),
-        "download_path": "/download/apk",
+        "download_path": sel_dl_path,
+        "download_url": sel_dl_path,
+        "download_candidates": candidates,
+        "browser_download_url": browser_dl_url,
         "release_url": rel_url,
         "github_repo": github_repo,
         "github_latest": gh_public,
@@ -29076,7 +29335,7 @@ async def _stream_github_apk_download(request: web.Request) -> web.StreamRespons
             text="GitHub release update source is disabled",
             headers={"Cache-Control": "no-store"},
         )
-    gh = await asyncio.to_thread(_get_github_latest_release, repo, False)
+    gh = await asyncio.to_thread(_get_best_github_apk_release, repo, False)
     if not gh or not gh.get("has_apk"):
         return web.Response(
             status=404,
@@ -29181,6 +29440,40 @@ async def _stream_github_apk_download(request: web.Request) -> web.StreamRespons
             pass
 
 
+_HTTP_BYTE_RANGE_RE = re.compile(r"^bytes=(\d*)-(\d*)$", re.IGNORECASE)
+
+
+def _parse_http_byte_range(range_header: str, total_size: int) -> tuple[int, int] | None:
+    """Parse a single RFC 9110 `Range: bytes=...` header into inclusive `(start, end)`; returns None if invalid/unsatisfiable."""
+    if total_size <= 0:
+        return None
+    raw = str(range_header or "").strip()
+    m = _HTTP_BYTE_RANGE_RE.match(raw)
+    if not m:
+        return None
+    s_start, s_end = m.group(1), m.group(2)
+    if not s_start and not s_end:
+        return None
+    if not s_start:
+        # Suffix range: bytes=-<suffix>
+        suffix = int(s_end)
+        if suffix <= 0:
+            return None
+        start = max(0, total_size - suffix)
+        end = total_size - 1
+        return start, end
+    start = int(s_start)
+    if start >= total_size:
+        return None
+    if not s_end:
+        # Open-ended range: bytes=<start>-
+        return start, total_size - 1
+    end = int(s_end)
+    if end < start:
+        return None
+    return start, min(end, total_size - 1)
+
+
 async def handle_download_apk(request: web.Request) -> web.StreamResponse:
     source = str(request.query.get("source") or "").strip().lower()
     if source == "github":
@@ -29200,14 +29493,76 @@ async def handle_download_apk(request: web.Request) -> web.StreamResponse:
             text=f"{apk_name} not built yet",
             headers={"Cache-Control": "no-store"},
         )
-    resp = web.FileResponse(apk_p)
-    resp.headers["Content-Type"] = "application/vnd.android.package-archive"
-    resp.headers["Content-Disposition"] = f'attachment; filename="{apk_name}"'
-    resp.headers["Cache-Control"] = "no-store"
-    resp.headers["X-APK-Source"] = "local"
-    resp.headers["X-APK-SHA256"] = str(info.get("sha256") or "")
-    resp.headers["X-APK-Version-Code"] = str(int(info.get("version_code") or 0))
-    resp.headers["X-APK-Version-Name"] = str(info.get("version_name") or "")
+    try:
+        total_size = int(apk_p.stat().st_size)
+    except OSError:
+        return web.Response(
+            status=404,
+            text=f"{apk_name} not built yet",
+            headers={"Cache-Control": "no-store"},
+        )
+
+    base_headers: dict[str, str] = {
+        "Content-Type": "application/vnd.android.package-archive",
+        "Content-Disposition": f'attachment; filename="{apk_name}"',
+        "Accept-Ranges": "bytes",
+        "Cache-Control": "no-store",
+        "X-APK-Source": "local",
+        "X-APK-SHA256": str(info.get("sha256") or ""),
+        "X-APK-Version-Code": str(int(info.get("version_code") or 0)),
+        "X-APK-Version-Name": str(info.get("version_name") or ""),
+    }
+
+    range_hdr = str(request.headers.get("Range") or "").strip()
+    start_pos = 0
+    end_pos = max(0, total_size - 1)
+    status_code = 200
+    if range_hdr:
+        parsed_range = _parse_http_byte_range(range_hdr, total_size)
+        if parsed_range is None:
+            return web.Response(
+                status=416,
+                text="Requested Range Not Satisfiable",
+                headers={
+                    "Accept-Ranges": "bytes",
+                    "Content-Range": f"bytes */{total_size}",
+                    "Cache-Control": "no-store",
+                },
+            )
+        start_pos, end_pos = parsed_range
+        status_code = 206
+        base_headers["Content-Range"] = f"bytes {start_pos}-{end_pos}/{total_size}"
+
+    send_len = (end_pos - start_pos + 1) if total_size > 0 else 0
+    base_headers["Content-Length"] = str(send_len)
+
+    resp = web.StreamResponse(status=status_code, headers=base_headers)
+    await resp.prepare(request)
+    if request.method != "HEAD" and send_len > 0:
+        fh = await asyncio.to_thread(apk_p.open, "rb")
+        try:
+            if start_pos > 0:
+                await asyncio.to_thread(fh.seek, start_pos)
+            remaining = send_len
+            while remaining > 0:
+                to_read = min(65536, remaining)
+                chunk = await asyncio.to_thread(fh.read, to_read)
+                if not chunk:
+                    break
+                remaining -= len(chunk)
+                try:
+                    await resp.write(chunk)
+                except (ConnectionResetError, BrokenPipeError, asyncio.CancelledError):
+                    break
+        finally:
+            try:
+                await asyncio.to_thread(fh.close)
+            except Exception:
+                pass
+    try:
+        await resp.write_eof()
+    except Exception:
+        pass
     return resp
 
 
