@@ -1,11 +1,14 @@
 {
-  "apk_name": "Antigravity-Mobile-Universal-v2.19.apk",
-  "version_code": 50,
-  "version_name": "1.9.21",
-  "size_bytes": 1228647,
-  "sha256": "6bc5e52aca534ec213f2af493e43a426fa82c90518cbbced73da1c1c19f5a609",
-  "built_at": "2026-12-13T08:55:11Z",
+  "apk_name": "Antigravity-Mobile-Universal-v2.22.apk",
+  "version_code": 53,
+  "version_name": "1.9.24",
+  "size_bytes": 1281895,
+  "sha256": "ecee0ce7bdfa527e9feca9aa40289715cd6a8a260b087698c775ddc2f4fbeb92",
+  "built_at": "2026-12-16T05:24:24Z",
   "changelog": [
-    "新增「时光机备份与一键整目录回滚」：F盘去重快照、执行命令前自动保护、还原前自动再存档、手机端一键打快照/一键还原；兼容完全 Agent 档与游戏/Mod 额外挂载目录。"
+    "侧边栏会话全文检索：同时搜索会话标题与历史正文内容，支持关键词高亮片段与点击直达对应轮次定位",
+    "用量统计大盘升级：对话卡片展示账号与档位标签，点击原地展开最近 3 轮消耗明细并支持分页加载更多",
+    "QQ 双向闪传箱：支持零流量直附 QQ 图片与文件、底部快捷提示条及工作区文件一键发回 QQ",
+    "原生图片上传提速：新增智能压缩（含 EXIF 方向校正）、256KB 分片续传与连接复用、实时进度/网速与随时取消"
   ]
 }

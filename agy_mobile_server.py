@@ -55,11 +55,14 @@ from typing import Any
 from aiohttp import WSMsgType, web
 
 APP_NAME = "Antigravity Link Server"
-APP_VERSION = "1.9.21"
-APK_FILENAME = "Antigravity-Mobile-Universal-v2.19.apk"
-_DEFAULT_APK_VERSION_CODE = 50
+APP_VERSION = "1.9.24"
+APK_FILENAME = "Antigravity-Mobile-Universal-v2.22.apk"
+_DEFAULT_APK_VERSION_CODE = 53
 DEFAULT_GITHUB_REPO = "jij793053-prog/antigravity-mobile-workbench"
 _APK_FALLBACK_FILENAMES: tuple[str, ...] = (
+    "Antigravity-Mobile-Universal-v2.21.apk",
+    "Antigravity-Mobile-Universal-v2.20.apk",
+    "Antigravity-Mobile-Universal-v2.19.apk",
     "Antigravity-Mobile-Universal-v2.18.apk",
     "Antigravity-Mobile-Universal-v2.17.apk",
     "Antigravity-Mobile-Universal-v2.16.apk",
@@ -3383,9 +3386,49 @@ def _has_unsafe_raw_path(raw: str, *, allow_absolute: bool = False) -> bool:
     return False
 
 
+def _resolve_qq_bridge_dir() -> pathlib.Path:
+    env_dir = str(os.environ.get("AGY_QQ_BRIDGE_DIR") or "").strip()
+    if env_dir:
+        return pathlib.Path(env_dir).expanduser()
+    candidates = (
+        PROJECT_DIR.parent / "hermes-agy-bridge",
+        WORKSPACE_ROOT / "projects" / "hermes-agy-bridge",
+    )
+    for cand in candidates:
+        try:
+            if cand.is_dir():
+                return cand
+        except OSError:
+            continue
+    return candidates[0]
+
+
+def _resolve_qq_bot_config_path() -> pathlib.Path:
+    env_path = str(os.environ.get("AGY_QQ_BOT_CONFIG_FILE") or "").strip()
+    if env_path:
+        return pathlib.Path(env_path).expanduser()
+    return _resolve_qq_bridge_dir() / "qq_bot_config.json"
+
+
+def _resolve_qq_drop_inbox_path() -> pathlib.Path:
+    env_path = str(os.environ.get("AGY_QQ_DROP_INBOX_FILE") or "").strip()
+    if env_path:
+        return pathlib.Path(env_path).expanduser()
+    return WORKSPACE_ROOT / "scratch" / "qq_drop_inbox.json"
+
+
+def _resolve_qq_drop_dirs() -> tuple[pathlib.Path, pathlib.Path]:
+    env_img = str(os.environ.get("AGY_QQ_IMAGES_DIR") or "").strip()
+    env_files = str(os.environ.get("AGY_QQ_DROP_FILES_DIR") or "").strip()
+    img_dir = pathlib.Path(env_img).expanduser() if env_img else (WORKSPACE_ROOT / "scratch" / "qq_images")
+    files_dir = pathlib.Path(env_files).expanduser() if env_files else (WORKSPACE_ROOT / "scratch" / "qq_drop_files")
+    return img_dir, files_dir
+
+
 def _get_allowed_file_roots() -> tuple[pathlib.Path, ...]:
     global _ALLOWED_ROOTS_CACHE
-    raw_key = (WORKSPACE_ROOT, UPLOAD_DIR, DESKTOP_BRAIN, CLI_BRAIN, DEEPSEEK_BRAIN, GEMINI_WEB_BRAIN)
+    qq_img_dir, qq_drop_dir = _resolve_qq_drop_dirs()
+    raw_key = (WORKSPACE_ROOT, UPLOAD_DIR, DESKTOP_BRAIN, CLI_BRAIN, DEEPSEEK_BRAIN, GEMINI_WEB_BRAIN, qq_img_dir, qq_drop_dir)
     now_m = time.monotonic()
     with _ALLOWED_ROOTS_CACHE_LOCK:
         cached = _ALLOWED_ROOTS_CACHE
@@ -3393,7 +3436,7 @@ def _get_allowed_file_roots() -> tuple[pathlib.Path, ...]:
             return cached[2]
 
     roots: list[pathlib.Path] = []
-    candidates: list[pathlib.Path] = [WORKSPACE_ROOT, UPLOAD_DIR, DESKTOP_BRAIN, CLI_BRAIN]
+    candidates: list[pathlib.Path] = [WORKSPACE_ROOT, UPLOAD_DIR, DESKTOP_BRAIN, CLI_BRAIN, qq_img_dir, qq_drop_dir]
     if DEEPSEEK_BRAIN is not None and DEEPSEEK_BRAIN.is_dir():
         candidates.append(DEEPSEEK_BRAIN)
     if GEMINI_WEB_BRAIN is not None and GEMINI_WEB_BRAIN.is_dir():
@@ -8738,6 +8781,457 @@ def list_all_conversations(
     return sliced
 
 
+# ---------------------------------------------------------------------------
+# Fast Full-Text Conversation Search (Incremental mtime+size Index)
+# ---------------------------------------------------------------------------
+
+_CONV_SEARCH_CACHE_LOCK = threading.Lock()
+_CONV_SEARCH_TEXT_CACHE: collections.OrderedDict[
+    str,
+    tuple[int, int, list[tuple[str, int, str, float, str, str, tuple[str, str, str]]], str],
+] = collections.OrderedDict()
+_CONV_SEARCH_CACHE_MAX = 2500
+
+_SEARCH_SYS_MSG_RE = re.compile(r"<SYSTEM_MESSAGE>[\s\S]*?</SYSTEM_MESSAGE>", re.IGNORECASE)
+_SEARCH_USER_REQ_TAG_RE = re.compile(r"</?USER_REQUEST>", re.IGNORECASE)
+_SEARCH_BRACKET_UPLOAD_RE = re.compile(
+    r"\[用户从手机上传的[^\]]*\](?:\r?\n(?:-\s*[^\r\n]+(?:\r?\n|$))+)?",
+)
+_SEARCH_DATA_URI_RE = re.compile(
+    r"data:[A-Za-z0-9.+-]+/[A-Za-z0-9.+-]+;base64,[A-Za-z0-9+/=\s]{32,}",
+    re.IGNORECASE,
+)
+_SEARCH_RAW_B64_RE = re.compile(r"(?<![A-Za-z0-9_])[A-Za-z0-9+/]{160,}={0,2}")
+
+
+def _clean_search_message_text(raw: str, *, role: str) -> tuple[str, str]:
+    """Return `(sig_base_text, collapsed_search_text)` stripping system/upload wrappers and base64 blobs."""
+    if role == "user":
+        sig_base = _clean_user_text(raw, strip_att_note=True)
+    else:
+        sig_base = _clean_assistant_text(raw)
+    if not sig_base:
+        return "", ""
+    txt = _SEARCH_SYS_MSG_RE.sub(" ", sig_base)
+    txt = _SEARCH_USER_REQ_TAG_RE.sub(" ", txt)
+    if role == "user":
+        txt = _SEARCH_BRACKET_UPLOAD_RE.sub(" ", txt)
+    txt = _SEARCH_DATA_URI_RE.sub(" ", txt)
+    txt = _SEARCH_RAW_B64_RE.sub(" ", txt)
+    collapsed = re.sub(r"\s+", " ", txt).strip()
+    return sig_base, collapsed
+
+
+def _get_conv_search_file_index(
+    tf: pathlib.Path,
+) -> tuple[list[tuple[str, int, str, float, str, str, tuple[str, str, str]]], str]:
+    """Thread-safe `(mtime_ns, size)` incremental text index for a single `transcript.jsonl`."""
+    try:
+        st = tf.stat()
+    except OSError:
+        return [], ""
+    if st.st_size <= 0:
+        return [], ""
+    mtime_ns = int(st.st_mtime_ns)
+    size = int(st.st_size)
+    key = tf.as_posix()
+
+    with _CONV_SEARCH_CACHE_LOCK:
+        cached = _CONV_SEARCH_TEXT_CACHE.get(key)
+        if cached is not None and cached[0] == mtime_ns and cached[1] == size:
+            _CONV_SEARCH_TEXT_CACHE.move_to_end(key)
+            return cached[2], cached[3]
+
+    entries: list[tuple[str, int, str, float, str, str, tuple[str, str, str]]] = []
+    lower_parts: list[str] = []
+    cur_turn = 0
+    last_time = ""
+    try:
+        with tf.open("r", encoding="utf-8", errors="replace") as fh:
+            for ln in fh:
+                is_user_cand = '"USER_EXPLICIT"' in ln and '"USER_INPUT"' in ln
+                is_asst_cand = (
+                    not is_user_cand
+                    and '"PLANNER_RESPONSE"' in ln
+                    and '"content"' in ln
+                    and '"content":""' not in ln
+                    and '"content": ""' not in ln
+                )
+                if not is_user_cand and not is_asst_cand:
+                    continue
+                try:
+                    obj = json.loads(ln)
+                except Exception:
+                    continue
+                if not isinstance(obj, dict):
+                    continue
+                st_t = str(obj.get("type") or "")
+                step_time = str(obj.get("created_at") or "").strip()
+                if step_time:
+                    last_time = step_time
+                msg_time = step_time or last_time
+                if st_t == "USER_INPUT" and obj.get("source") == "USER_EXPLICIT":
+                    cur_turn += 1
+                    raw_c = str(obj.get("content") or "")
+                    sig_base, collapsed = _clean_search_message_text(raw_c, role="user")
+                    if not collapsed:
+                        continue
+                    low = collapsed.lower()
+                    sig = ("user", msg_time, _msg_text_sha16(sig_base))
+                    entries.append(("user", cur_turn, msg_time, _parse_iso_ts(msg_time), collapsed, low, sig))
+                    lower_parts.append(low)
+                elif st_t == "PLANNER_RESPONSE":
+                    raw_c = str(obj.get("content") or "")
+                    if not raw_c or not raw_c.strip():
+                        continue
+                    sig_base, collapsed = _clean_search_message_text(raw_c, role="assistant")
+                    if not collapsed:
+                        continue
+                    low = collapsed.lower()
+                    turn_no = cur_turn if cur_turn > 0 else 1
+                    sig = ("assistant", msg_time, _msg_text_sha16(sig_base))
+                    entries.append(("assistant", turn_no, msg_time, _parse_iso_ts(msg_time), collapsed, low, sig))
+                    lower_parts.append(low)
+    except OSError:
+        return [], ""
+
+    blob_low = "\n".join(lower_parts)
+    with _CONV_SEARCH_CACHE_LOCK:
+        _CONV_SEARCH_TEXT_CACHE[key] = (mtime_ns, size, entries, blob_low)
+        _CONV_SEARCH_TEXT_CACHE.move_to_end(key)
+        while len(_CONV_SEARCH_TEXT_CACHE) > _CONV_SEARCH_CACHE_MAX:
+            _CONV_SEARCH_TEXT_CACHE.popitem(last=False)
+    return entries, blob_low
+
+
+def _map_conv_search_source(conv: dict[str, Any]) -> str:
+    raw_src = str(conv.get("source") or "").strip().lower()
+    if raw_src == "external":
+        return "external"
+    if raw_src == "desktop":
+        return "synced" if conv.get("hasMobile") else "desktop"
+    sub_src = str(conv.get("subSource") or "").strip().lower()
+    if sub_src == "qq_dm":
+        return "qq_dm"
+    prov = str(conv.get("provider") or "").strip().lower()
+    if prov == "deepseek":
+        return "deepseek"
+    if prov == "gemini_web":
+        return "gemini_web"
+    return "mobile"
+
+
+def _build_search_snippet(text: str, m_start: int, m_end: int, window: int = 70) -> tuple[str, int, int]:
+    """Build a compact ~70-char snippet centered on `[m_start, m_end]` with exact relative indices."""
+    tlen = len(text)
+    if tlen == 0:
+        return "", 0, 0
+    m_start = max(0, min(m_start, tlen))
+    m_end = max(m_start, min(m_end, tlen))
+    mlen = m_end - m_start
+    eff_win = max(int(window), mlen + 20)
+    if tlen <= eff_win:
+        return text, m_start, m_end
+    half_before = max(12, (eff_win - mlen) // 2)
+    start = max(0, m_start - half_before)
+    end = min(tlen, start + eff_win)
+    if end == tlen:
+        start = max(0, tlen - eff_win)
+    prefix = "…" if start > 0 else ""
+    suffix = "…" if end < tlen else ""
+    snip = prefix + text[start:end] + suffix
+    rel_start = (m_start - start) + len(prefix)
+    rel_end = (m_end - start) + len(prefix)
+    return snip, rel_start, rel_end
+
+
+def _filter_reverted_search_entries(
+    entries: list[tuple[str, int, str, float, str, str, tuple[str, str, str]]],
+    rev_info: dict[str, Any] | None,
+) -> list[tuple[str, int, str, float, str, str, tuple[str, str, str]]]:
+    if not entries or not isinstance(rev_info, dict):
+        return entries
+    raw_sigs = rev_info.get("desktop_reverted_sigs") or []
+    sig_counts: dict[tuple[str, str, str], int] = {}
+    for item in raw_sigs:
+        if isinstance(item, (list, tuple)) and len(item) >= 3:
+            k = (str(item[0] or ""), str(item[1] or ""), str(item[2] or ""))
+            sig_counts[k] = sig_counts.get(k, 0) + 1
+    if not sig_counts:
+        return entries
+    out: list[tuple[str, int, str, float, str, str, tuple[str, str, str]]] = []
+    for ent in entries:
+        sig = ent[6]
+        cnt = sig_counts.get(sig, 0)
+        if cnt > 0:
+            sig_counts[sig] = cnt - 1
+            continue
+        out.append(ent)
+    return out
+
+
+def search_conversations(
+    query: str,
+    *,
+    limit: int = 40,
+    include_external: bool = False,
+    source: str = "all",
+) -> dict[str, Any]:
+    """Full-text conversation search across Desktop, CLI, DeepSeek, and Gemini Web transcripts."""
+    q_clean = str(query or "").strip()[:120].strip()
+    eff_limit = max(1, min(80, int(limit or 40)))
+    eff_source = str(source or "all").strip().lower()
+    if eff_source not in ("all", "mobile", "desktop", "external"):
+        eff_source = "all"
+    if not q_clean:
+        return {"ok": True, "query": "", "total": 0, "truncated": False, "results": []}
+
+    raw_terms = [t.lower() for t in re.split(r"\s+", q_clean) if t]
+    terms: list[str] = []
+    for t in raw_terms:
+        if t not in terms:
+            terms.append(t)
+    if not terms:
+        return {"ok": True, "query": q_clean, "total": 0, "truncated": False, "results": []}
+
+    phrase_low = " ".join(raw_terms)
+    phrase_re = (
+        re.compile(r"\s+".join(re.escape(t) for t in raw_terms), re.IGNORECASE)
+        if len(raw_terms) > 1
+        else None
+    )
+    term_res = [(t, re.compile(re.escape(t), re.IGNORECASE)) for t in terms]
+
+    if eff_source == "external" and not include_external:
+        return {"ok": True, "query": q_clean, "total": 0, "truncated": False, "results": []}
+
+    cfg = load_or_create_config()
+    aliases = cfg.get("desktop_to_cli_alias") if isinstance(cfg.get("desktop_to_cli_alias"), dict) else {}
+    conv_reverts = cfg.get("conv_reverts") if isinstance(cfg.get("conv_reverts"), dict) else {}
+
+    listed = list_all_conversations(
+        limit=2000,
+        source_filter=eff_source,
+        include_external_cli=include_external,
+        q="",
+        return_meta=True,
+    )
+    convs = listed.get("conversations") or []
+
+    def _list_root_cids(root_dir: pathlib.Path | None) -> set[str]:
+        if root_dir is None or not root_dir.is_dir():
+            return set()
+        out_set: set[str] = set()
+        try:
+            with os.scandir(root_dir) as it:
+                for e in it:
+                    if e.is_dir(follow_symlinks=False):
+                        out_set.add(e.name)
+        except OSError:
+            pass
+        return out_set
+
+    desk_cids = _list_root_cids(DESKTOP_BRAIN)
+    cli_cids = _list_root_cids(CLI_BRAIN)
+    ds_cids = _list_root_cids(DEEPSEEK_BRAIN)
+    gw_cids = _list_root_cids(GEMINI_WEB_BRAIN)
+
+    scored_results: list[tuple[tuple[Any, ...], dict[str, Any]]] = []
+    for conv in convs:
+        canon_cid = str(conv.get("id") or "").strip()
+        if not canon_cid:
+            continue
+        title_str = str(conv.get("title") or "").strip()
+        title_low = title_str.lower()
+        aliased_cli = str(aliases.get(canon_cid) or "").strip()
+        rev_info = conv_reverts.get(canon_cid)
+        if not isinstance(rev_info, dict):
+            rev_info = None
+
+        # Collect existing transcript files for this canonical conversation (avoiding non-existent stat syscalls)
+        file_specs: list[tuple[pathlib.Path, str]] = []
+        seen_tf_paths: set[str] = set()
+
+        def _add_tf(root_dir: pathlib.Path | None, root_cids: set[str], cid_val: str, stag: str) -> None:
+            if root_dir is None or not cid_val or cid_val not in root_cids:
+                return
+            tf_p = root_dir / cid_val / ".system_generated" / "logs" / "transcript.jsonl"
+            ps = tf_p.as_posix()
+            if ps in seen_tf_paths:
+                return
+            seen_tf_paths.add(ps)
+            file_specs.append((tf_p, stag))
+
+        _add_tf(DESKTOP_BRAIN, desk_cids, canon_cid, "desktop")
+        if aliased_cli and aliased_cli != canon_cid:
+            _add_tf(CLI_BRAIN, cli_cids, aliased_cli, "mobile")
+        _add_tf(CLI_BRAIN, cli_cids, canon_cid, "mobile")
+        _add_tf(DEEPSEEK_BRAIN, ds_cids, canon_cid, "deepseek")
+        _add_tf(GEMINI_WEB_BRAIN, gw_cids, canon_cid, "gemini_web")
+
+        indexed_files: list[tuple[str, list[tuple[str, int, str, float, str, str, tuple[str, str, str]]], str]] = []
+        for tf_p, stag in file_specs:
+            f_entries, f_blob = _get_conv_search_file_index(tf_p)
+            if f_entries:
+                indexed_files.append((stag, f_entries, f_blob))
+
+        # Ultra-fast C-level substring pre-filter before any per-message scanning
+        all_terms_possible = True
+        for t in terms:
+            if t in title_low:
+                continue
+            if not any(t in fb for _, _, fb in indexed_files):
+                all_terms_possible = False
+                break
+        if not all_terms_possible:
+            continue
+
+        # Merge visible messages (applying desktop revert filtering + chronological turn alignment if multi-file)
+        visible_msgs: list[tuple[str, int, str, str, str]] = []
+        if len(indexed_files) == 1 and rev_info is None:
+            for role, turn_no, time_iso, _ts_f, clean_txt, txt_low, _sig in indexed_files[0][1]:
+                visible_msgs.append((role, turn_no, time_iso, clean_txt, txt_low))
+        elif indexed_files:
+            tagged: list[tuple[float, int, int, str, str, str, str]] = []
+            for f_ord, (stag, f_entries, _fb) in enumerate(indexed_files):
+                eff_entries = (
+                    _filter_reverted_search_entries(f_entries, rev_info)
+                    if (stag == "desktop" and rev_info is not None)
+                    else f_entries
+                )
+                prev_ts = 0.0
+                for m_ord, (role, _turn_no, time_iso, ts_f, clean_txt, txt_low, _sig) in enumerate(eff_entries):
+                    eff_ts = ts_f if ts_f > 0.0 else prev_ts
+                    if ts_f > 0.0:
+                        prev_ts = ts_f
+                    tagged.append((eff_ts, f_ord, m_ord, role, time_iso, clean_txt, txt_low))
+            if len(indexed_files) > 1:
+                tagged.sort(key=lambda x: (x[0], x[1], x[2]))
+            seq_turn = 0
+            for _ts_v, _fo, _mo, role, time_iso, clean_txt, txt_low in tagged:
+                if role == "user":
+                    seq_turn += 1
+                visible_msgs.append((role, seq_turn if seq_turn > 0 else 1, time_iso, clean_txt, txt_low))
+
+        # Evaluate exact content matches & candidate snippets
+        content_matched_terms: set[str] = set()
+        content_hits = 0
+        single_msg_all_terms = False
+        snippet_cands: list[tuple[tuple[int, int, int, int, int], dict[str, Any]]] = []
+
+        for m_idx, (role, turn_no, time_iso, clean_txt, txt_low) in enumerate(visible_msgs):
+            matched_in_msg = [t for t in terms if t in txt_low]
+            if not matched_in_msg:
+                continue
+            content_matched_terms.update(matched_in_msg)
+            msg_hit_cnt = sum(txt_low.count(t) for t in matched_in_msg)
+            content_hits += msg_hit_cnt
+            has_all_here = len(matched_in_msg) == len(terms)
+            if has_all_here:
+                single_msg_all_terms = True
+
+            # Find exact match span on `clean_txt` (never relying on `.lower()` index length assumptions)
+            m_obj = phrase_re.search(clean_txt) if phrase_re is not None else None
+            has_phrase_here = m_obj is not None
+            if m_obj is None:
+                for t_val, t_re in term_res:
+                    if t_val in matched_in_msg:
+                        m_obj = t_re.search(clean_txt)
+                        if m_obj is not None:
+                            break
+            if m_obj is None:
+                continue
+            snip_txt, rel_s, rel_e = _build_search_snippet(clean_txt, m_obj.start(), m_obj.end(), window=70)
+            rank_key = (
+                1 if has_all_here else 0,
+                1 if has_phrase_here else 0,
+                len(matched_in_msg),
+                turn_no,
+                m_idx,
+            )
+            snippet_cands.append((
+                rank_key,
+                {
+                    "role": role,
+                    "turn": turn_no,
+                    "time": time_iso,
+                    "text": snip_txt,
+                    "match_start": rel_s,
+                    "match_end": rel_e,
+                },
+            ))
+
+        # Verify ALL AND terms are still satisfied after revert filtering
+        if not all((t in title_low or t in content_matched_terms) for t in terms):
+            continue
+
+        title_matched_terms = [t for t in terms if t in title_low]
+        match_in_title = bool(title_matched_terms)
+        title_has_all = len(title_matched_terms) == len(terms)
+        exact_title_eq = title_low == phrase_low
+        exact_title_phrase = phrase_low in title_low
+        match_in_content = bool(content_matched_terms)
+        title_hits = sum(title_low.count(t) for t in title_matched_terms) if match_in_title else 0
+        match_count = max(1, content_hits + title_hits)
+
+        # Pick up to 2 best snippets (preferring distinct turns, newest/most-relevant first)
+        snippet_cands.sort(key=lambda x: x[0], reverse=True)
+        picked_snippets: list[dict[str, Any]] = []
+        used_turns: set[int] = set()
+        for _rk, sn in snippet_cands:
+            if len(picked_snippets) >= 2:
+                break
+            if sn["turn"] not in used_turns:
+                picked_snippets.append(sn)
+                used_turns.add(sn["turn"])
+        if len(picked_snippets) < 2 and len(snippet_cands) > len(picked_snippets):
+            for _rk, sn in snippet_cands:
+                if len(picked_snippets) >= 2:
+                    break
+                if sn not in picked_snippets:
+                    picked_snippets.append(sn)
+
+        updated_ts = float(conv.get("updatedAt") or 0.0)
+        updated_at = (
+            datetime.fromtimestamp(updated_ts, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+            if updated_ts > 0.0
+            else ""
+        )
+        title_tier = 3 if exact_title_eq else (2 if exact_title_phrase else (1 if title_has_all else 0))
+        score_key = (
+            title_tier,
+            1 if match_in_title else 0,
+            1 if single_msg_all_terms else 0,
+            min(match_count, 50),
+            updated_ts,
+        )
+        scored_results.append((
+            score_key,
+            {
+                "id": canon_cid,
+                "title": title_str,
+                "source": _map_conv_search_source(conv),
+                "updated_at": updated_at,
+                "updated_ts": updated_ts,
+                "match_in_title": match_in_title,
+                "match_in_content": match_in_content,
+                "match_count": match_count,
+                "snippets": picked_snippets,
+            },
+        ))
+
+    scored_results.sort(key=lambda x: x[0], reverse=True)
+    total = len(scored_results)
+    sliced_res = [item for _, item in scored_results[:eff_limit]]
+    return {
+        "ok": True,
+        "query": q_clean,
+        "total": total,
+        "truncated": total > eff_limit,
+        "results": sliced_res,
+    }
+
+
 _DELIVERABLE_TOOL_NAMES = frozenset({
     "write_file",
     "edit_file",
@@ -9564,11 +10058,14 @@ def load_conversation_detail(
     live_pending_ix = get_pending_interactions_for_cid(cid, aliased_cli)
     active_run_snap = None
     active_run_meta: dict[str, Any] | None = None
+    live_pending_approval: dict[str, Any] | None = None
     with _ACTIVE_RUNS_LOCK:
         ar = _ACTIVE_RUNS.get(cid) or (aliased_cli and _ACTIVE_RUNS.get(aliased_cli)) or None
         if ar and ar.get("running"):
             ar_atts = [dict(a) for a in (ar.get("attachments") or []) if isinstance(a, dict)]
             ar_imgs = [dict(a) for a in (ar.get("images") or [x for x in ar_atts if x.get("is_image")]) if isinstance(a, dict)]
+            ar_pa_raw = ar.get("pending_approval")
+            live_pending_approval = copy.deepcopy(ar_pa_raw) if isinstance(ar_pa_raw, dict) else None
             active_run_meta = {
                 "prompt": str(ar.get("prompt") or ""),
                 "display_text": str(ar.get("display_text") or ar.get("prompt") or ""),
@@ -9601,6 +10098,7 @@ def load_conversation_detail(
                 "elapsedMs": ar_elapsed_ms,
                 "timestamp": str(ar.get("started_at_iso") or ""),
                 "pendingInteractions": live_pending_ix,
+                "pending_approval": copy.deepcopy(live_pending_approval) if live_pending_approval is not None else None,
                 "userAlreadyInMessages": False,
             }
             if ar.get("provider"):
@@ -9839,6 +10337,7 @@ def load_conversation_detail(
         "per_turn_deliverables": True,
         "activeRun": active_run_snap,
         "pendingInteractions": live_pending_ix,
+        "pending_approval": live_pending_approval,
     }
     if gw_meta:
         detail_out["remote_conv_url"] = str(gw_meta.get("remote_conv_url") or "")
@@ -10952,11 +11451,14 @@ def _is_allowed_brain_user_upload(ap: pathlib.Path, brain_roots: tuple[pathlib.P
 
 def _validate_chat_attachments(attachments: list[Any] | None) -> tuple[list[pathlib.Path] | None, str]:
     att_roots_list: list[pathlib.Path] = []
-    for r in (UPLOAD_DIR, WORKSPACE_ROOT):
+    qq_img_dir, qq_drop_dir = _resolve_qq_drop_dirs()
+    for r in (UPLOAD_DIR, WORKSPACE_ROOT, qq_img_dir, qq_drop_dir):
         try:
-            att_roots_list.append(r.resolve())
+            rp = r.resolve()
         except Exception:
-            att_roots_list.append(r)
+            rp = r
+        if rp not in att_roots_list:
+            att_roots_list.append(rp)
     att_roots: tuple[pathlib.Path, ...] = tuple(att_roots_list)
 
     brain_roots_list: list[pathlib.Path] = []
@@ -13327,11 +13829,12 @@ def _start_deepseek_chat_run(
 # ---------------------------------------------------------------------------
 
 _GEMINI_WEB_TRANSCRIPT_WRITE_LOCK = threading.Lock()
-_GEMINI_WEB_POLL_INTERVAL_SEC = 0.8
+_GEMINI_WEB_POLL_INTERVAL_SEC = 0.35
 _GEMINI_WEB_POLL_MAX_SEC = 3660.0
 _GEMINI_WEB_DEFAULT_MODEL = "gemini-web:task:4-neon"
 _GEMINI_WEB_VALID_MODES: tuple[str, ...] = ("task", "chat")
 _GEMINI_WEB_VALID_THINKING: tuple[str, ...] = ("low", "medium", "high")
+_GEMINI_WEB_VALID_APPROVAL_DECISIONS: frozenset[str] = frozenset({"allow", "always_allow", "deny"})
 _GEMINI_WEB_CONV_URL_RE = re.compile(
     r"^https://gemini\.google\.com/(?:u/\d+/)?app/[A-Za-z0-9_-]{6,128}(?:[/?#].*)?$"
 )
@@ -13357,6 +13860,7 @@ _GEMINI_WEB_STAGE_LABELS: dict[str, str] = {
     "sending": "正在发送提示词…",
     "running": "Gemini 网页端正在思考与生成…",
     "generating": "Gemini 网页端正在生成回复…",
+    "awaiting_approval": "等待确认官方 MCP 工具权限…",
     "tool_running": "Gemini 网页端正在调用官方 MCP 工具…",
     "extracting": "正在提取完整回复与产物…",
     "downloading": "正在下载导出产物…",
@@ -13869,6 +14373,63 @@ async def _run_gemini_web_chat(
     sent_partial = ""
     last_stage = ""
     last_progress_broadcast_ts = 0.0
+    current_approval_id = ""
+
+    def _sync_pending_approval(raw_pa: Any) -> None:
+        nonlocal current_approval_id
+        pa_obj: dict[str, Any] | None = None
+        new_id = ""
+        if isinstance(raw_pa, dict):
+            cand_id = str(raw_pa.get("approval_id") or "").strip()
+            if cand_id:
+                pa_obj = copy.deepcopy(raw_pa)
+                pa_obj["approval_id"] = cand_id
+                if offload_task_id and not str(pa_obj.get("task_id") or "").strip():
+                    pa_obj["task_id"] = offload_task_id
+                new_id = cand_id
+
+        if new_id:
+            if current_approval_id and current_approval_id != new_id:
+                prev_id = current_approval_id
+                with _ACTIVE_RUNS_LOCK:
+                    run_rec["pending_approval"] = None
+                current_approval_id = ""
+                _broadcast_ws({
+                    "type": "run_approval_resolved",
+                    "conversation_id": disp_cid,
+                    "run_id": run_id,
+                    "approval_id": prev_id,
+                    "offload_task_id": offload_task_id,
+                    "provider": "gemini_web",
+                })
+            with _ACTIVE_RUNS_LOCK:
+                run_rec["pending_approval"] = copy.deepcopy(pa_obj)
+            if new_id != current_approval_id:
+                current_approval_id = new_id
+                _broadcast_ws({
+                    "type": "run_approval_required",
+                    "conversation_id": disp_cid,
+                    "run_id": run_id,
+                    "offload_task_id": offload_task_id,
+                    "provider": "gemini_web",
+                    "approval": pa_obj,
+                })
+        else:
+            prev_id = current_approval_id
+            with _ACTIVE_RUNS_LOCK:
+                if not prev_id and isinstance(run_rec.get("pending_approval"), dict):
+                    prev_id = str(run_rec["pending_approval"].get("approval_id") or "").strip()
+                run_rec["pending_approval"] = None
+            current_approval_id = ""
+            if prev_id:
+                _broadcast_ws({
+                    "type": "run_approval_resolved",
+                    "conversation_id": disp_cid,
+                    "run_id": run_id,
+                    "approval_id": prev_id,
+                    "offload_task_id": offload_task_id,
+                    "provider": "gemini_web",
+                })
 
     def _emit_progress(stage_raw: str, elapsed_s: float, partial_text: str = "", output_len: int = 0) -> None:
         nonlocal last_stage, last_progress_broadcast_ts
@@ -13973,6 +14534,7 @@ async def _run_gemini_web_chat(
             "preferred_model": str(gw_spec["model_name"]),
             "wait": False,
             "keep_conversation": True,
+            "interactive_approval": True,
             "source": "mobile_web_chat",
             "task_summary": first_line[:64] or "手机网页版对话",
         }
@@ -14098,6 +14660,33 @@ async def _run_gemini_web_chat(
                     final_conv_url = t_conv_url
                     run_rec["remote_conv_url"] = t_conv_url
                     turn_got_valid_conv_url = True
+                t_pending_approval = (
+                    p_data.get("pending_approval")
+                    if "pending_approval" in p_data
+                    else t_info.get("pending_approval")
+                )
+
+                is_terminal_status = t_status in (
+                    "ok",
+                    "done",
+                    "completed",
+                    "success",
+                    "cancelled",
+                    "canceled",
+                    "error",
+                    "failed",
+                    "circuit_open",
+                    "paused",
+                    "approval_required",
+                    "login_required",
+                    "challenge_required",
+                    "model_locked",
+                    "upstream_refusal",
+                )
+                if is_terminal_status:
+                    _sync_pending_approval(None)
+                else:
+                    _sync_pending_approval(t_pending_approval)
 
                 if t_partial:
                     _emit_partial(t_partial, t_stage, t_elapsed)
@@ -14141,11 +14730,9 @@ async def _run_gemini_web_chat(
 
                 _emit_progress(t_stage, t_elapsed, t_partial, t_out_len)
 
-            poll_iv = float(_GEMINI_WEB_POLL_INTERVAL_SEC)
-            if (time.time() - started_ts) > 12.0 and poll_iv >= 0.5:
-                poll_iv = min(1.5, poll_iv * 1.4)
+            poll_iv = max(0.01, float(_GEMINI_WEB_POLL_INTERVAL_SEC))
             try:
-                await asyncio.wait_for(async_cancel_evt.wait(), timeout=max(0.01, poll_iv))
+                await asyncio.wait_for(async_cancel_evt.wait(), timeout=poll_iv)
             except asyncio.TimeoutError:
                 pass
     except asyncio.CancelledError:
@@ -14157,6 +14744,7 @@ async def _run_gemini_web_chat(
             err_code = "GEMINI_WEB_ERROR"
             err_msg = str(exc)
     finally:
+        _sync_pending_approval(None)
         run_rec["running"] = False
         if not final_resp:
             final_resp = _clean_assistant_text("".join(run_rec.get("chunks") or []))
@@ -14428,6 +15016,7 @@ def _start_gemini_web_chat_run(
             "remote_conv_url": prev_conv_url,
             "stage": "starting",
             "stage_label": _GEMINI_WEB_STAGE_LABELS["starting"],
+            "pending_approval": None,
             "swarm_mode": False,
             "tools": [],
             "chunks": [],
@@ -17489,9 +18078,10 @@ async def handle_health(request: web.Request) -> web.Response:
 
 async def handle_server_info(request: web.Request) -> web.Response:
     cfg = load_or_create_config()
-    lans, qqbot_ok, offload_ok, offload_installed, hub, ds_status, app_update = await asyncio.gather(
+    lans, qqbot_ok, qq_drop_st, offload_ok, offload_installed, hub, ds_status, app_update = await asyncio.gather(
         asyncio.to_thread(detect_connect_endpoints),
         asyncio.to_thread(check_qqbot_available, True, wait_if_cold=True, timeout_sec=1.8),
+        asyncio.to_thread(_detect_qq_drop_status),
         asyncio.to_thread(check_offload_available, True, wait_if_cold=True, timeout_sec=1.2),
         asyncio.to_thread(_detect_offload_installed),
         asyncio.to_thread(discover_desktop_hub_status, 1.5, False),
@@ -17520,6 +18110,10 @@ async def handle_server_info(request: web.Request) -> web.Response:
         "deepseek_available": bool(ds_avail),
         "deepseek_engine": ds_engine,
         "qqbot_available": bool(qqbot_ok),
+        "qq_drop_available": bool(qq_drop_st.get("available")),
+        "qq_drop_online": bool(qq_drop_st.get("online")),
+        "qq_drop_mode": str(qq_drop_st.get("qq_drop_mode") or "auto_media"),
+        "chunked_upload": True,
         "offload_available": bool(offload_ok),
         "offload_installed": bool(offload_ok or offload_installed),
         "desktop_hub": _build_public_desktop_hub_summary(hub, include_email=True),
@@ -18015,6 +18609,37 @@ async def handle_conversations(request: web.Request) -> web.Response:
 
     out_status, body_bytes, out_headers = await asyncio.to_thread(_work)
     return _build_prepared_json_response(out_status, body_bytes, out_headers)
+
+
+async def handle_conversations_search(request: web.Request) -> web.Response:
+    raw_q = str(request.query.get("q") or "").strip()
+    if not raw_q:
+        return web.json_response({"ok": False, "error": "missing q"}, status=400)
+    if len(raw_q) > 120:
+        raw_q = raw_q[:120].strip()
+    try:
+        limit = int(str(request.query.get("limit") or "40").strip())
+    except (TypeError, ValueError):
+        limit = 40
+    limit = max(1, min(80, limit))
+    inc_ext_raw = str(
+        request.query.get("include_external")
+        if "include_external" in request.query
+        else request.query.get("include_external_cli") or ""
+    ).strip().lower()
+    include_external = inc_ext_raw in ("1", "true", "yes", "on")
+    source_filter = str(request.query.get("source") or "all").strip().lower()
+    if source_filter not in ("all", "mobile", "desktop", "external"):
+        source_filter = "all"
+
+    payload = await asyncio.to_thread(
+        search_conversations,
+        raw_q,
+        limit=limit,
+        include_external=include_external,
+        source=source_filter,
+    )
+    return web.json_response(payload, headers={"Cache-Control": "no-store"})
 
 
 def _build_detail_etag_payload(detail: dict[str, Any]) -> dict[str, Any] | None:
@@ -19130,6 +19755,123 @@ async def handle_chat_cancel(request: web.Request) -> web.Response:
     return web.json_response({"ok": True, "conversation_id": target_cid, "canceled": False, "note": "无正在运行的手机端任务", "queue": q_snap})
 
 
+async def handle_chat_approval(request: web.Request) -> web.Response:
+    """Forward an explicit human MCP tool approval decision (`allow` | `always_allow` | `deny`) to 18796."""
+    try:
+        body = await request.json()
+    except Exception:
+        return web.json_response({"ok": False, "error": "invalid json", "error_code": "INVALID_JSON"}, status=400)
+    if not isinstance(body, dict):
+        return web.json_response({"ok": False, "error": "invalid payload", "error_code": "INVALID_PAYLOAD"}, status=400)
+
+    cid = str(body.get("conversation_id") or body.get("cid") or "").strip()
+    if not _is_valid_cid(cid):
+        return web.json_response({"ok": False, "error": "invalid conversation_id", "error_code": "INVALID_CID"}, status=400)
+
+    decision = str(body.get("decision") or "").strip().lower()
+    if decision not in _GEMINI_WEB_VALID_APPROVAL_DECISIONS:
+        return web.json_response(
+            {
+                "ok": False,
+                "error": "invalid decision (expected allow, always_allow, or deny)",
+                "error_code": "INVALID_DECISION",
+            },
+            status=400,
+        )
+
+    approval_id = str(body.get("approval_id") or body.get("approvalId") or "").strip()
+
+    ar = _find_active_run(cid)
+    if ar is None:
+        return web.json_response(
+            {"ok": False, "error": "当前会话没有正在运行的任务", "error_code": "NO_ACTIVE_RUN"},
+            status=404,
+        )
+
+    with _ACTIVE_RUNS_LOCK:
+        if not ar.get("running"):
+            return web.json_response(
+                {"ok": False, "error": "当前会话没有正在运行的任务", "error_code": "NO_ACTIVE_RUN"},
+                status=404,
+            )
+        provider = str(ar.get("provider") or "").strip()
+        disp_cid = str(ar.get("display_cid") or ar.get("cid") or cid).strip() or cid
+        run_id = str(ar.get("run_id") or "").strip()
+        task_id = str(ar.get("offload_task_id") or "").strip()
+        cur_pa = ar.get("pending_approval") if isinstance(ar.get("pending_approval"), dict) else None
+        cur_pa_id = str((cur_pa or {}).get("approval_id") or "").strip()
+
+    if provider != "gemini_web":
+        return web.json_response(
+            {"ok": False, "error": "当前活动任务不是 Gemini 网页版会话", "error_code": "NOT_GEMINI_WEB_RUN"},
+            status=400,
+        )
+    if not task_id:
+        return web.json_response(
+            {"ok": False, "error": "Gemini 网页版任务尚未就绪，请稍后重试", "error_code": "TASK_NOT_READY"},
+            status=404,
+        )
+
+    eff_approval_id = approval_id or cur_pa_id
+    forward_payload: dict[str, Any] = {"decision": decision}
+    if eff_approval_id:
+        forward_payload["approval_id"] = eff_approval_id
+
+    quoted_tid = urllib.parse.quote(task_id, safe="")
+    st_code, up_data = await asyncio.to_thread(
+        _offload_request_json,
+        "POST",
+        f"/api/tasks/{quoted_tid}/approval",
+        forward_payload,
+        timeout=10.0,
+    )
+
+    if st_code == 503 or not isinstance(up_data, dict):
+        return web.json_response(
+            {
+                "ok": False,
+                "error": "无法连接本机 Gemini 网页版守护进程 (18796)",
+                "error_code": "DAEMON_OFFLINE",
+                "conversation_id": disp_cid,
+                "run_id": run_id,
+                "offload_task_id": task_id,
+                "upstream_status": st_code,
+            },
+            status=502,
+        )
+
+    if 200 <= st_code < 300 and up_data.get("ok") is not False:
+        resolved_aid = str(up_data.get("approval_id") or eff_approval_id or "").strip()
+        resolved_dec = str(up_data.get("decision") or decision).strip().lower()
+        return web.json_response(
+            {
+                "ok": True,
+                "conversation_id": disp_cid,
+                "run_id": run_id,
+                "offload_task_id": task_id,
+                "task_id": task_id,
+                "approval_id": resolved_aid,
+                "decision": resolved_dec,
+            }
+        )
+
+    up_err_code = str(up_data.get("error_code") or "").strip().upper()
+    up_err_msg = _sanitize_error_text(str(up_data.get("error") or up_data.get("error_message") or f"HTTP {st_code}").strip())
+    out_status = st_code if st_code in (400, 404, 409) else 502
+    return web.json_response(
+        {
+            "ok": False,
+            "error": up_err_msg or "提交工具审批失败",
+            "error_code": up_err_code or ("UPSTREAM_ERROR" if out_status == 502 else "APPROVAL_REJECTED"),
+            "conversation_id": disp_cid,
+            "run_id": run_id,
+            "offload_task_id": task_id,
+            "upstream_status": st_code,
+        },
+        status=out_status,
+    )
+
+
 async def handle_upload(request: web.Request) -> web.Response:
     try:
         reader = await request.multipart()
@@ -19158,6 +19900,256 @@ async def handle_upload(request: web.Request) -> web.Response:
     meta = _build_attachment_meta(dest.resolve(), orig_name=orig_name)
     meta["size"] = size
     return web.json_response({"ok": True, **meta})
+
+
+_UPLOAD_ID_RE = re.compile(r"^[A-Za-z0-9_-]{8,64}$")
+_UPLOAD_CHUNK_MAX_BYTES = 4 * 1024 * 1024
+_UPLOAD_TOTAL_MAX_BYTES = 50 * 1024 * 1024
+_UPLOAD_CHUNKS_MAX_COUNT = 512
+_UPLOAD_CHUNKS_STALE_SEC = 2 * 3600.0
+_UPLOAD_CHUNKS_CLEANUP_LOCK = threading.Lock()
+_UPLOAD_CHUNKS_LAST_CLEANUP_MONO = 0.0
+
+
+def _cleanup_stale_upload_chunks(max_age_sec: float = _UPLOAD_CHUNKS_STALE_SEC, *, force: bool = False) -> int:
+    """Remove abandoned `.chunks/<upload_id>` directories older than `max_age_sec` (default 2 hours)."""
+    global _UPLOAD_CHUNKS_LAST_CLEANUP_MONO
+    now_m = time.monotonic()
+    if not force:
+        with _UPLOAD_CHUNKS_CLEANUP_LOCK:
+            if (now_m - _UPLOAD_CHUNKS_LAST_CLEANUP_MONO) < 300.0:
+                return 0
+            _UPLOAD_CHUNKS_LAST_CLEANUP_MONO = now_m
+    else:
+        with _UPLOAD_CHUNKS_CLEANUP_LOCK:
+            _UPLOAD_CHUNKS_LAST_CLEANUP_MONO = now_m
+
+    chunks_root = UPLOAD_DIR / ".chunks"
+    if not chunks_root.is_dir():
+        return 0
+    cutoff = time.time() - max(1.0, float(max_age_sec))
+    removed = 0
+    try:
+        with os.scandir(chunks_root) as it:
+            for e in it:
+                if not e.is_dir(follow_symlinks=False):
+                    continue
+                try:
+                    latest_mt = float(e.stat().st_mtime)
+                    with os.scandir(e.path) as sub_it:
+                        for se in sub_it:
+                            try:
+                                smt = float(se.stat().st_mtime)
+                                if smt > latest_mt:
+                                    latest_mt = smt
+                            except OSError:
+                                continue
+                    if latest_mt < cutoff:
+                        shutil.rmtree(e.path, ignore_errors=True)
+                        removed += 1
+                except OSError:
+                    continue
+    except OSError:
+        pass
+    return removed
+
+
+def _resolve_upload_chunk_session_dir(upload_id: str) -> pathlib.Path | None:
+    if not _UPLOAD_ID_RE.match(upload_id):
+        return None
+    chunks_root = (UPLOAD_DIR / ".chunks").resolve()
+    cand = (chunks_root / upload_id).resolve()
+    if cand.parent != chunks_root:
+        return None
+    return cand
+
+
+def _sum_upload_chunk_dir_bytes(session_dir: pathlib.Path, *, exclude_name: str = "") -> int:
+    total = 0
+    try:
+        with os.scandir(session_dir) as it:
+            for e in it:
+                if not e.is_file(follow_symlinks=False):
+                    continue
+                if exclude_name and e.name == exclude_name:
+                    continue
+                if not e.name.endswith(".part"):
+                    continue
+                try:
+                    total += int(e.stat().st_size)
+                except OSError:
+                    continue
+    except OSError:
+        return 0
+    return total
+
+
+async def handle_upload_chunk(request: web.Request) -> web.Response:
+    upload_id = str(request.query.get("upload_id") or "").strip()
+    if not _UPLOAD_ID_RE.match(upload_id):
+        return web.json_response({"ok": False, "error": "invalid upload_id"}, status=400)
+    try:
+        chunk_index = int(str(request.query.get("chunk_index") or "").strip())
+        total_chunks = int(str(request.query.get("total_chunks") or "").strip())
+    except (TypeError, ValueError):
+        return web.json_response({"ok": False, "error": "invalid chunk_index or total_chunks"}, status=400)
+    if total_chunks < 1 or total_chunks > _UPLOAD_CHUNKS_MAX_COUNT:
+        return web.json_response({"ok": False, "error": "total_chunks out of range (1..512)"}, status=400)
+    if chunk_index < 0 or chunk_index >= total_chunks or chunk_index > (_UPLOAD_CHUNKS_MAX_COUNT - 1):
+        return web.json_response({"ok": False, "error": "chunk_index out of range"}, status=400)
+
+    await asyncio.to_thread(_cleanup_stale_upload_chunks)
+
+    session_dir = _resolve_upload_chunk_session_dir(upload_id)
+    if session_dir is None:
+        return web.json_response({"ok": False, "error": "invalid upload_id"}, status=400)
+    try:
+        session_dir.mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        return web.json_response({"ok": False, "error": f"无法创建分片目录: {exc}"}, status=500)
+
+    part_name = f"{chunk_index:05d}.part"
+    part_path = session_dir / part_name
+    existing_other = await asyncio.to_thread(_sum_upload_chunk_dir_bytes, session_dir, exclude_name=part_name)
+    if existing_other > _UPLOAD_TOTAL_MAX_BYTES:
+        return web.json_response({"ok": False, "error": "文件总大小超过 50MB 限制"}, status=413)
+
+    tmp_path = session_dir / f".{chunk_index:05d}.{secrets.token_hex(4)}.tmp"
+    received = 0
+    try:
+        with tmp_path.open("wb") as fh:
+            async for piece in request.content.iter_chunked(65536):
+                if not piece:
+                    continue
+                received += len(piece)
+                if received > _UPLOAD_CHUNK_MAX_BYTES:
+                    fh.close()
+                    tmp_path.unlink(missing_ok=True)
+                    return web.json_response({"ok": False, "error": "单个分片超过 4MB 限制"}, status=413)
+                if (existing_other + received) > _UPLOAD_TOTAL_MAX_BYTES:
+                    fh.close()
+                    tmp_path.unlink(missing_ok=True)
+                    return web.json_response({"ok": False, "error": "文件总大小超过 50MB 限制"}, status=413)
+                fh.write(piece)
+        os.replace(tmp_path, part_path)
+    except web.HTTPException:
+        tmp_path.unlink(missing_ok=True)
+        raise
+    except Exception as exc:
+        tmp_path.unlink(missing_ok=True)
+        return web.json_response({"ok": False, "error": f"分片写入失败: {exc}"}, status=500)
+
+    return web.json_response({
+        "ok": True,
+        "upload_id": upload_id,
+        "chunk_index": chunk_index,
+        "received_bytes": received,
+    })
+
+
+async def handle_upload_finish(request: web.Request) -> web.Response:
+    try:
+        body = await request.json()
+    except Exception:
+        return web.json_response({"ok": False, "error": "invalid json"}, status=400)
+    if not isinstance(body, dict):
+        return web.json_response({"ok": False, "error": "invalid payload"}, status=400)
+
+    upload_id = str(body.get("upload_id") or "").strip()
+    if not _UPLOAD_ID_RE.match(upload_id):
+        return web.json_response({"ok": False, "error": "invalid upload_id"}, status=400)
+
+    raw_tc = body.get("total_chunks")
+    if isinstance(raw_tc, bool) or raw_tc is None:
+        return web.json_response({"ok": False, "error": "invalid total_chunks"}, status=400)
+    try:
+        total_chunks = int(raw_tc)
+    except (TypeError, ValueError):
+        return web.json_response({"ok": False, "error": "invalid total_chunks"}, status=400)
+    if total_chunks < 1 or total_chunks > _UPLOAD_CHUNKS_MAX_COUNT:
+        return web.json_response({"ok": False, "error": "total_chunks out of range (1..512)"}, status=400)
+
+    expected_total_size: int | None = None
+    raw_ts = body.get("total_size")
+    if raw_ts is not None and not isinstance(raw_ts, bool):
+        try:
+            ts_int = int(raw_ts)
+            if ts_int > 0:
+                expected_total_size = ts_int
+        except (TypeError, ValueError):
+            return web.json_response({"ok": False, "error": "invalid total_size"}, status=400)
+
+    raw_fname = str(body.get("filename") or "upload.bin").strip() or "upload.bin"
+    orig_name = pathlib.Path(raw_fname).name or "upload.bin"
+    safe_name = re.sub(r'[<>:"/\\|?*\x00-\x1f]+', "_", orig_name).strip(" ._") or "upload.bin"
+
+    session_dir = _resolve_upload_chunk_session_dir(upload_id)
+    if session_dir is None or not session_dir.is_dir():
+        return web.json_response({"ok": False, "error": "分片会话不存在或已过期"}, status=404)
+
+    def _assemble() -> tuple[int, dict[str, Any]]:
+        missing: list[int] = []
+        part_paths: list[pathlib.Path] = []
+        est_total = 0
+        for idx in range(total_chunks):
+            pp = session_dir / f"{idx:05d}.part"
+            if not pp.is_file():
+                missing.append(idx)
+            else:
+                try:
+                    est_total += int(pp.stat().st_size)
+                except OSError:
+                    missing.append(idx)
+                else:
+                    part_paths.append(pp)
+        if missing:
+            return 400, {
+                "ok": False,
+                "error": f"缺少分片（共缺 {len(missing)} 个）",
+                "missing_chunks": missing[:20],
+            }
+        if est_total > _UPLOAD_TOTAL_MAX_BYTES:
+            shutil.rmtree(session_dir, ignore_errors=True)
+            return 413, {"ok": False, "error": "文件超过 50MB 限制"}
+        if expected_total_size is not None and est_total != expected_total_size:
+            return 400, {
+                "ok": False,
+                "error": f"合并后大小不一致（期望 {expected_total_size}B，实际 {est_total}B）",
+            }
+
+        UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
+        dest = UPLOAD_DIR / f"{int(time.time() * 1000)}_{safe_name[:100]}"
+        tmp_dest = UPLOAD_DIR / f".merge_{upload_id}_{secrets.token_hex(4)}.tmp"
+        written = 0
+        try:
+            with tmp_dest.open("wb") as out_fh:
+                for pp in part_paths:
+                    with pp.open("rb") as in_fh:
+                        while True:
+                            buf = in_fh.read(65536)
+                            if not buf:
+                                break
+                            written += len(buf)
+                            if written > _UPLOAD_TOTAL_MAX_BYTES:
+                                out_fh.close()
+                                tmp_dest.unlink(missing_ok=True)
+                                shutil.rmtree(session_dir, ignore_errors=True)
+                                return 413, {"ok": False, "error": "文件超过 50MB 限制"}
+                            out_fh.write(buf)
+            os.replace(tmp_dest, dest)
+        except Exception as exc:
+            tmp_dest.unlink(missing_ok=True)
+            return 500, {"ok": False, "error": f"文件合并失败: {exc}"}
+        finally:
+            shutil.rmtree(session_dir, ignore_errors=True)
+
+        _cleanup_stale_upload_chunks()
+        meta = _build_attachment_meta(dest.resolve(), orig_name=orig_name)
+        meta["size"] = written
+        return 200, {"ok": True, **meta}
+
+    st_code, payload = await asyncio.to_thread(_assemble)
+    return web.json_response(payload, status=st_code)
 
 
 async def handle_files_list(request: web.Request) -> web.Response:
@@ -20414,6 +21406,12 @@ def _sanitize_qqbot_config_patch(body: dict[str, Any]) -> tuple[dict[str, Any], 
             return {}, "invalid video_recognition_mode"
         clean["video_recognition_mode"] = val
 
+    if "qq_drop_mode" in body:
+        val = str(body.get("qq_drop_mode") or "").strip().lower()
+        if val not in ("auto_media", "cmd_only", "off"):
+            return {}, "invalid qq_drop_mode"
+        clean["qq_drop_mode"] = val
+
     if "auto_clean_interval_hours" in body:
         raw_v = body.get("auto_clean_interval_hours")
         if isinstance(raw_v, bool):
@@ -20904,6 +21902,599 @@ async def handle_qqbot_test_model(request: web.Request) -> web.Response:
     if not ok_flag:
         out["error"] = bridge_error
     return web.json_response(out, status=200, headers={"Cache-Control": "no-store"})
+
+
+# ---------------------------------------------------------------------------
+# QQ Bidirectional Drop Inbox (方案二) — Zero Hardcoded QQ/Secrets
+# ---------------------------------------------------------------------------
+
+_QQ_DROP_VALID_MODES: frozenset[str] = frozenset({"auto_media", "cmd_only", "off"})
+_QQ_DROP_IMAGE_PUSH_MAX_BYTES = 10 * 1024 * 1024
+_QQ_DROP_FILE_PUSH_MAX_BYTES = 100 * 1024 * 1024
+_QQ_DROP_LOCK = threading.Lock()
+_QQ_DROP_DISMISSED_PATHS: set[str] = set()
+_QQ_DROP_CLEAR_CUTOFF_TS: float = 0.0
+_QQ_ONEBOT_PROBE_LOCK = threading.Lock()
+_QQ_ONEBOT_PROBE_CACHE: dict[str, Any] = {"url": "", "ts": 0.0, "online": False}
+
+
+def _norm_path_key(p: pathlib.Path) -> str:
+    s = p.as_posix()
+    return s.lower() if os.name == "nt" else s
+
+
+def _get_qq_onebot_base_url() -> str:
+    raw = str(os.environ.get("AGY_QQ_ONEBOT_URL") or "").strip().rstrip("/")
+    if raw:
+        try:
+            u = urllib.parse.urlparse(raw)
+            if u.scheme == "http" and _LOOPBACK_HOST_RE.match(u.netloc or ""):
+                return f"{u.scheme}://{u.netloc}"
+        except Exception:
+            pass
+    return "http://127.0.0.1:3000"
+
+
+def _read_qq_bot_config_local(cfg_path: pathlib.Path | None = None) -> dict[str, Any]:
+    target = cfg_path if cfg_path is not None else _resolve_qq_bot_config_path()
+    try:
+        if not target.is_file():
+            return {}
+        parsed = json.loads(target.read_text(encoding="utf-8", errors="replace"))
+        return parsed if isinstance(parsed, dict) else {}
+    except Exception:
+        return {}
+
+
+def _get_qq_drop_mode_local(cfg_path: pathlib.Path | None = None) -> str:
+    cfg = _read_qq_bot_config_local(cfg_path)
+    mode = str(cfg.get("qq_drop_mode") or "").strip().lower()
+    return mode if mode in _QQ_DROP_VALID_MODES else "auto_media"
+
+
+def _extract_valid_qq_digits(raw: Any) -> str:
+    s = str(raw or "").strip()
+    if not s:
+        return ""
+    low = s.lower()
+    for pfx in ("private:", "dm:", "c2c:", "qq:"):
+        if low.startswith(pfx):
+            s = s[len(pfx):].strip()
+            break
+    return s if _QQ_ID_RE.match(s) else ""
+
+
+def _read_qq_owner_id(cfg_path: pathlib.Path | None = None) -> str:
+    cfg = _read_qq_bot_config_local(cfg_path)
+    if not cfg:
+        return ""
+    hc = _extract_valid_qq_digits(cfg.get("home_channel"))
+    if hc:
+        return hc
+    owners = cfg.get("owner_qqs")
+    if isinstance(owners, list):
+        for item in owners:
+            cand = _extract_valid_qq_digits(item)
+            if cand:
+                return cand
+    elif isinstance(owners, (str, int)):
+        cand = _extract_valid_qq_digits(owners)
+        if cand:
+            return cand
+    return ""
+
+
+def _read_onebot_access_token(bridge_dir: pathlib.Path | None = None) -> str:
+    bdir = bridge_dir if bridge_dir is not None else _resolve_qq_bridge_dir()
+    ob_cfg = bdir / "qq_env" / "SnowLuma" / "config" / "onebot.json"
+    try:
+        if ob_cfg.is_file():
+            parsed = json.loads(ob_cfg.read_text(encoding="utf-8", errors="replace"))
+            if isinstance(parsed, dict):
+                nets = parsed.get("networks")
+                if isinstance(nets, dict):
+                    h_srvs = nets.get("httpServers")
+                    if isinstance(h_srvs, list):
+                        for srv in h_srvs:
+                            if not isinstance(srv, dict):
+                                continue
+                            if srv.get("enabled", True):
+                                tok = str(srv.get("accessToken") or "").strip()
+                                if tok:
+                                    return tok
+    except Exception:
+        pass
+    agy_env = bdir / "agy_env.json"
+    try:
+        if agy_env.is_file():
+            parsed_e = json.loads(agy_env.read_text(encoding="utf-8", errors="replace"))
+            if isinstance(parsed_e, dict):
+                tok = str(parsed_e.get("ONEBOT_ACCESS_TOKEN") or "").strip()
+                if tok:
+                    return tok
+    except Exception:
+        pass
+    return str(os.environ.get("ONEBOT_ACCESS_TOKEN") or "").strip()
+
+
+def _call_onebot_http(
+    action: str,
+    params: dict[str, Any] | None = None,
+    *,
+    timeout: float = 20.0,
+    method: str = "POST",
+) -> tuple[bool, dict[str, Any], str]:
+    """Direct loopback-only OneBot v11 HTTP call to SnowLuma (:3000) via _DIRECT_OPENER (no proxy)."""
+    act = str(action or "").strip().lstrip("/")
+    if not act or not re.match(r"^[A-Za-z0-9_/-]{1,64}$", act):
+        return False, {}, "invalid onebot action"
+    base_url = _get_qq_onebot_base_url()
+    url = f"{base_url}/{act}"
+    headers = {"Accept": "application/json"}
+    tok = _read_onebot_access_token()
+    if tok:
+        headers["Authorization"] = f"Bearer {tok}"
+    data_bytes: bytes | None = None
+    m = str(method or "POST").strip().upper()
+    if m == "POST":
+        data_bytes = json.dumps(params if isinstance(params, dict) else {}, ensure_ascii=False).encode("utf-8")
+        headers["Content-Type"] = "application/json"
+    req = urllib.request.Request(url, data=data_bytes, headers=headers, method=m)
+    try:
+        with _DIRECT_OPENER.open(req, timeout=max(0.3, float(timeout or 20.0))) as resp:
+            status = int(getattr(resp, "status", 200))
+            raw = resp.read(512 * 1024)
+            parsed: dict[str, Any] = {}
+            if raw:
+                try:
+                    dec = json.loads(raw.decode("utf-8", errors="replace"))
+                    if isinstance(dec, dict):
+                        parsed = dec
+                except Exception:
+                    parsed = {}
+            if not (200 <= status < 300):
+                return False, parsed, f"OneBot HTTP {status}"
+            ob_status = str(parsed.get("status") or "").strip().lower()
+            retcode = parsed.get("retcode")
+            if ob_status == "failed" or (isinstance(retcode, int) and retcode not in (0, 1)):
+                err_msg = str(parsed.get("wording") or parsed.get("message") or parsed.get("msg") or f"retcode={retcode}")
+                return False, parsed, _redact_secrets(err_msg)
+            return True, parsed, ""
+    except urllib.error.HTTPError as he:
+        code = int(getattr(he, "code", 502) or 502)
+        return False, {}, f"OneBot HTTP {code}"
+    except Exception as exc:
+        return False, {}, _redact_secrets(str(exc) or "OneBot 连接失败")
+
+
+def _probe_onebot_online(timeout: float = 0.5, *, force: bool = False) -> bool:
+    base_url = _get_qq_onebot_base_url()
+    now_m = time.monotonic()
+    if not force:
+        with _QQ_ONEBOT_PROBE_LOCK:
+            if _QQ_ONEBOT_PROBE_CACHE.get("url") == base_url and (now_m - float(_QQ_ONEBOT_PROBE_CACHE.get("ts") or 0.0)) < 4.0:
+                return bool(_QQ_ONEBOT_PROBE_CACHE.get("online"))
+    ok, parsed, _ = _call_onebot_http("get_status", None, timeout=timeout, method="GET")
+    online = False
+    if ok:
+        data_obj = parsed.get("data")
+        if isinstance(data_obj, dict) and "online" in data_obj:
+            online = bool(data_obj.get("online"))
+        else:
+            online = True
+    with _QQ_ONEBOT_PROBE_LOCK:
+        _QQ_ONEBOT_PROBE_CACHE["url"] = base_url
+        _QQ_ONEBOT_PROBE_CACHE["ts"] = now_m
+        _QQ_ONEBOT_PROBE_CACHE["online"] = online
+    return online
+
+
+def _detect_qq_drop_status(*, force_probe: bool = False) -> dict[str, Any]:
+    cfg_path = _resolve_qq_bot_config_path()
+    cfg_exists = cfg_path.is_file()
+    mode = _get_qq_drop_mode_local(cfg_path) if cfg_exists else "auto_media"
+    online = _probe_onebot_online(timeout=0.5, force=force_probe)
+    available = bool(cfg_exists or online)
+    return {
+        "available": available,
+        "online": online,
+        "qq_drop_mode": mode,
+    }
+
+
+def _get_qq_drop_resolved_roots() -> tuple[pathlib.Path, ...]:
+    img_dir, files_dir = _resolve_qq_drop_dirs()
+    out: list[pathlib.Path] = []
+    for d in (img_dir, files_dir):
+        try:
+            rd = d.resolve()
+        except Exception:
+            rd = d
+        if rd not in out:
+            out.append(rd)
+    return tuple(out)
+
+
+def _read_qq_drop_inbox_raw_entries(inbox_path: pathlib.Path) -> list[dict[str, Any]]:
+    if not inbox_path.is_file():
+        return []
+    try:
+        parsed = json.loads(inbox_path.read_text(encoding="utf-8", errors="replace"))
+    except Exception:
+        return []
+    if isinstance(parsed, list):
+        return [x for x in parsed if isinstance(x, dict)]
+    if isinstance(parsed, dict) and isinstance(parsed.get("items"), list):
+        return [x for x in parsed["items"] if isinstance(x, dict)]
+    return []
+
+
+def _write_qq_drop_inbox_atomic(inbox_path: pathlib.Path, entries: list[dict[str, Any]]) -> None:
+    inbox_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_p = inbox_path.with_name(f".{inbox_path.name}.{secrets.token_hex(4)}.tmp")
+    try:
+        tmp_p.write_text(json.dumps(entries[:100], ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        os.replace(tmp_p, inbox_path)
+    finally:
+        if tmp_p.exists():
+            try:
+                tmp_p.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+
+def _scan_qq_drop_fallback_entries(
+    drop_roots: tuple[pathlib.Path, ...],
+    seen_keys: set[str],
+    dismissed: set[str],
+    cutoff_ts: float,
+) -> list[dict[str, Any]]:
+    found: list[dict[str, Any]] = []
+    for root in drop_roots:
+        if not root.is_dir():
+            continue
+        try:
+            with os.scandir(root) as it:
+                for e in it:
+                    if not e.is_file(follow_symlinks=False):
+                        continue
+                    ename = e.name
+                    if ename.startswith(".") or ename.endswith((".tmp", ".part")):
+                        continue
+                    try:
+                        rp = pathlib.Path(e.path).resolve()
+                    except Exception:
+                        continue
+                    if not _is_within_allowed_roots(rp, drop_roots) or _is_sensitive_path(rp):
+                        continue
+                    nkey = _norm_path_key(rp)
+                    if nkey in seen_keys or nkey in dismissed:
+                        continue
+                    try:
+                        st = e.stat()
+                    except OSError:
+                        continue
+                    mt = float(st.st_mtime)
+                    if mt < cutoff_ts:
+                        continue
+                    seen_keys.add(nkey)
+                    meta = _build_attachment_meta(rp)
+                    scan_id = "qqscan_" + hashlib.sha1(rp.as_posix().encode("utf-8")).hexdigest()[:12]
+                    found.append({
+                        **meta,
+                        "id": scan_id,
+                        "ts": mt,
+                        "source": "scan",
+                    })
+        except OSError:
+            continue
+    return found
+
+
+def _load_qq_drop_inbox(limit: int = 40, *, include_status: bool = True) -> dict[str, Any]:
+    eff_limit = max(1, min(100, int(limit or 40)))
+    inbox_path = _resolve_qq_drop_inbox_path()
+    drop_roots = _get_qq_drop_resolved_roots()
+    now = time.time()
+
+    with _QQ_DROP_LOCK:
+        raw_entries = _read_qq_drop_inbox_raw_entries(inbox_path)
+        dismissed = set(_QQ_DROP_DISMISSED_PATHS)
+        clear_cutoff = float(_QQ_DROP_CLEAR_CUTOFF_TS)
+
+    items: list[dict[str, Any]] = []
+    seen_keys: set[str] = set()
+    for ent in raw_entries:
+        raw_p = str(ent.get("path") or "").strip()
+        if not raw_p or _has_unsafe_raw_path(raw_p, allow_absolute=True):
+            continue
+        try:
+            rp = pathlib.Path(raw_p).resolve()
+        except Exception:
+            continue
+        if not rp.is_file() or not _is_within_allowed_roots(rp, drop_roots) or _is_sensitive_path(rp):
+            continue
+        nkey = _norm_path_key(rp)
+        if nkey in seen_keys:
+            continue
+        seen_keys.add(nkey)
+        orig_name = str(ent.get("name") or "").strip()
+        mime_hint = str(ent.get("mime") or "").strip()
+        meta = _build_attachment_meta(rp, mime_hint=mime_hint, orig_name=orig_name)
+        try:
+            ts_val = float(ent.get("ts") or 0.0)
+        except (TypeError, ValueError):
+            ts_val = 0.0
+        if ts_val <= 0.0:
+            try:
+                ts_val = float(rp.stat().st_mtime)
+            except OSError:
+                ts_val = now
+        src_val = str(ent.get("source") or "silent_drop").strip() or "silent_drop"
+        item_id = str(ent.get("id") or "").strip() or (
+            "qqd_" + hashlib.sha1(f"{rp.as_posix()}|{ts_val}".encode("utf-8")).hexdigest()[:12]
+        )
+        items.append({
+            **meta,
+            "id": item_id,
+            "ts": ts_val,
+            "source": src_val,
+        })
+
+    scan_cutoff = max(now - 86400.0, clear_cutoff)
+    items.extend(_scan_qq_drop_fallback_entries(drop_roots, seen_keys, dismissed, scan_cutoff))
+    items.sort(key=lambda x: float(x.get("ts") or 0.0), reverse=True)
+    total_count = len(items)
+    sliced = items[:eff_limit]
+    latest_ts = float(sliced[0]["ts"]) if sliced else 0.0
+
+    out: dict[str, Any] = {
+        "ok": True,
+        "items": sliced,
+        "count": total_count,
+        "latest_ts": latest_ts,
+    }
+    if include_status:
+        st = _detect_qq_drop_status()
+        out["available"] = bool(st["available"])
+        out["online"] = bool(st["online"])
+        out["qq_drop_mode"] = str(st["qq_drop_mode"])
+    return out
+
+
+def _delete_qq_drop_items(*, item_id: str = "", clear_all: bool = False) -> int:
+    global _QQ_DROP_CLEAR_CUTOFF_TS
+    inbox_path = _resolve_qq_drop_inbox_path()
+    drop_roots = _get_qq_drop_resolved_roots()
+    now = time.time()
+    target_id = str(item_id or "").strip()
+
+    with _QQ_DROP_LOCK:
+        raw_entries = _read_qq_drop_inbox_raw_entries(inbox_path)
+        if clear_all:
+            seen_keys: set[str] = set()
+            for ent in raw_entries:
+                rp_str = str(ent.get("path") or "").strip()
+                if rp_str and not _has_unsafe_raw_path(rp_str, allow_absolute=True):
+                    try:
+                        seen_keys.add(_norm_path_key(pathlib.Path(rp_str).resolve()))
+                    except Exception:
+                        pass
+            scan_extra = _scan_qq_drop_fallback_entries(
+                drop_roots,
+                seen_keys,
+                set(_QQ_DROP_DISMISSED_PATHS),
+                max(now - 86400.0, float(_QQ_DROP_CLEAR_CUTOFF_TS)),
+            )
+            removed = len(raw_entries) + len(scan_extra)
+            _QQ_DROP_CLEAR_CUTOFF_TS = now
+            _QQ_DROP_DISMISSED_PATHS.clear()
+            _write_qq_drop_inbox_atomic(inbox_path, [])
+            return removed
+
+        if not target_id:
+            return 0
+
+        kept: list[dict[str, Any]] = []
+        removed = 0
+        for ent in raw_entries:
+            eid = str(ent.get("id") or "").strip()
+            if eid == target_id:
+                removed += 1
+                rp_str = str(ent.get("path") or "").strip()
+                if rp_str and not _has_unsafe_raw_path(rp_str, allow_absolute=True):
+                    try:
+                        _QQ_DROP_DISMISSED_PATHS.add(_norm_path_key(pathlib.Path(rp_str).resolve()))
+                    except Exception:
+                        pass
+            else:
+                kept.append(ent)
+        if removed > 0:
+            _write_qq_drop_inbox_atomic(inbox_path, kept)
+            return removed
+
+        # Check fallback-scanned items if not present in inbox JSON
+        scan_hits = _scan_qq_drop_fallback_entries(
+            drop_roots,
+            set(),
+            set(_QQ_DROP_DISMISSED_PATHS),
+            max(now - 86400.0, float(_QQ_DROP_CLEAR_CUTOFF_TS)),
+        )
+        for sh in scan_hits:
+            if sh.get("id") == target_id:
+                try:
+                    _QQ_DROP_DISMISSED_PATHS.add(_norm_path_key(pathlib.Path(str(sh["path"])).resolve()))
+                except Exception:
+                    pass
+                return 1
+        return 0
+
+
+def _update_qq_drop_mode_local(mode: str) -> tuple[bool, str]:
+    if mode not in _QQ_DROP_VALID_MODES:
+        return False, f"invalid qq_drop_mode: {mode}"
+    cfg_path = _resolve_qq_bot_config_path()
+    if not cfg_path.is_file():
+        return False, "本机未找到 QQ Bot 配置文件"
+    with _QQ_DROP_LOCK:
+        try:
+            raw = json.loads(cfg_path.read_text(encoding="utf-8", errors="replace"))
+            if not isinstance(raw, dict):
+                return False, "qq_bot_config.json 格式无效"
+            raw["qq_drop_mode"] = mode
+            tmp_p = cfg_path.with_name(f".{cfg_path.name}.{secrets.token_hex(4)}.tmp")
+            try:
+                tmp_p.write_text(json.dumps(raw, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+                os.replace(tmp_p, cfg_path)
+            finally:
+                if tmp_p.exists():
+                    try:
+                        tmp_p.unlink(missing_ok=True)
+                    except OSError:
+                        pass
+        except Exception as exc:
+            return False, f"更新 QQ 闪传配置失败: {exc}"
+    _invalidate_local_bridge_cache()
+    return True, ""
+
+
+def _push_file_to_qq_sync(p: pathlib.Path) -> tuple[int, dict[str, Any]]:
+    if not p.is_file() or _is_sensitive_path(p):
+        return 403, {"ok": False, "error": "禁止推送该文件"}
+    try:
+        fsize = int(p.stat().st_size)
+    except OSError as exc:
+        return 500, {"ok": False, "error": str(exc)}
+    if fsize > _QQ_DROP_FILE_PUSH_MAX_BYTES:
+        return 413, {"ok": False, "error": "文件超过 100MB 推送限制"}
+
+    owner_qq = _read_qq_owner_id()
+    if not owner_qq:
+        return 503, {"ok": False, "error": "未检测到有效的 QQ owner 配置，无法推送"}
+    uid_int = int(owner_qq)
+    rp = p.resolve()
+    ext = rp.suffix.lower()
+    is_img = ext in _IMAGE_EXTS
+
+    if is_img and fsize <= _QQ_DROP_IMAGE_PUSH_MAX_BYTES:
+        file_uri = f"file:///{rp.as_posix()}"
+        ok, resp_obj, err = _call_onebot_http(
+            "send_private_msg",
+            {
+                "user_id": uid_int,
+                "message": [{"type": "image", "data": {"file": file_uri}}],
+            },
+            timeout=25.0,
+        )
+        if ok:
+            return 200, {
+                "ok": True,
+                "action": "send_private_msg",
+                "name": rp.name,
+                "size": fsize,
+                "is_image": True,
+                "message_id": (resp_obj.get("data") or {}).get("message_id") if isinstance(resp_obj.get("data"), dict) else None,
+            }
+        # Fallback to upload_private_file if inline image send fails
+        ok_fb, resp_fb, err_fb = _call_onebot_http(
+            "upload_private_file",
+            {"user_id": uid_int, "file": str(rp), "name": rp.name},
+            timeout=35.0,
+        )
+        if ok_fb:
+            return 200, {
+                "ok": True,
+                "action": "upload_private_file",
+                "fallback": True,
+                "name": rp.name,
+                "size": fsize,
+                "is_image": True,
+            }
+        return 502, {"ok": False, "error": f"发送到 QQ 失败: {err_fb or err}"}
+
+    ok_u, _, err_u = _call_onebot_http(
+        "upload_private_file",
+        {"user_id": uid_int, "file": str(rp), "name": rp.name},
+        timeout=40.0,
+    )
+    if ok_u:
+        return 200, {
+            "ok": True,
+            "action": "upload_private_file",
+            "name": rp.name,
+            "size": fsize,
+            "is_image": is_img,
+        }
+    return 502, {"ok": False, "error": f"上传文件到 QQ 失败: {err_u}"}
+
+
+async def handle_qq_drop_inbox(request: web.Request) -> web.Response:
+    try:
+        limit = int(str(request.query.get("limit") or "40").strip())
+    except (TypeError, ValueError):
+        limit = 40
+    limit = max(1, min(100, limit))
+    data = await asyncio.to_thread(_load_qq_drop_inbox, limit, include_status=True)
+    return web.json_response(
+        {
+            "ok": True,
+            "available": bool(data.get("available")),
+            "online": bool(data.get("online")),
+            "qq_drop_mode": str(data.get("qq_drop_mode") or "auto_media"),
+            "items": data.get("items") or [],
+            "latest_ts": float(data.get("latest_ts") or 0.0),
+        },
+        headers={"Cache-Control": "no-store"},
+    )
+
+
+async def handle_qq_drop_delete(request: web.Request) -> web.Response:
+    try:
+        body = await request.json()
+    except Exception:
+        return web.json_response({"ok": False, "error": "invalid json"}, status=400)
+    if not isinstance(body, dict):
+        return web.json_response({"ok": False, "error": "invalid payload"}, status=400)
+    clear_all = bool(body.get("clear_all", False))
+    item_id = str(body.get("id") or "").strip()
+    if not clear_all and not item_id:
+        return web.json_response({"ok": False, "error": "missing id or clear_all"}, status=400)
+    removed = await asyncio.to_thread(_delete_qq_drop_items, item_id=item_id, clear_all=clear_all)
+    return web.json_response({"ok": True, "removed": removed}, headers={"Cache-Control": "no-store"})
+
+
+async def handle_qq_drop_config(request: web.Request) -> web.Response:
+    try:
+        body = await request.json()
+    except Exception:
+        return web.json_response({"ok": False, "error": "invalid json"}, status=400)
+    if not isinstance(body, dict):
+        return web.json_response({"ok": False, "error": "invalid payload"}, status=400)
+    mode = str(body.get("qq_drop_mode") or "").strip().lower()
+    if mode not in _QQ_DROP_VALID_MODES:
+        return web.json_response({"ok": False, "error": f"invalid qq_drop_mode: {mode}"}, status=400)
+    ok, err = await asyncio.to_thread(_update_qq_drop_mode_local, mode)
+    if not ok:
+        st_code = 503 if "未找到" in err else 500
+        return web.json_response({"ok": False, "error": err}, status=st_code, headers={"Cache-Control": "no-store"})
+    return web.json_response({"ok": True, "qq_drop_mode": mode}, headers={"Cache-Control": "no-store"})
+
+
+async def handle_qq_drop_push(request: web.Request) -> web.Response:
+    try:
+        body = await request.json()
+    except Exception:
+        return web.json_response({"ok": False, "error": "invalid json"}, status=400)
+    if not isinstance(body, dict):
+        return web.json_response({"ok": False, "error": "invalid payload"}, status=400)
+    raw_path = str(body.get("path") or "").strip()
+    p, err_status, err_msg = _resolve_requested_file_path(raw_path, allow_dir=False, use_preview_roots=True)
+    if p is None:
+        return web.json_response({"ok": False, "error": err_msg}, status=err_status)
+    if _is_sensitive_path(p):
+        return web.json_response({"ok": False, "error": "禁止推送受保护的文件"}, status=403)
+    st_code, payload = await asyncio.to_thread(_push_file_to_qq_sync, p)
+    return web.json_response(payload, status=st_code, headers={"Cache-Control": "no-store"})
 
 
 def _reject_non_finite_json_constant(token: str) -> Any:
@@ -25706,8 +27297,168 @@ def _fetch_optional_external_quota() -> dict[str, Any] | None:
     }
 
 
+def _normalize_usage_tier(raw_tier: Any, fallback: str = "") -> str:
+    s = str(raw_tier or "").strip()
+    if not s:
+        return fallback
+    low = s.lower()
+    if "ultra" in low:
+        return "Ultra"
+    if "pro" in low:
+        return "Pro"
+    if "starter" in low or "free" in low:
+        return "Starter"
+    if "按量" in s or "payg" in low or "pay-as-you-go" in low:
+        return "按量计费"
+    return s[:32]
+
+
+def _build_account_directory(
+    db_path: pathlib.Path | None = None,
+    hub: dict[str, Any] | None = None,
+) -> dict[str, dict[str, Any]]:
+    """Dynamically build deterministic account directory from local quota.db + active Desktop Hub (zero hardcoding)."""
+    target_db = db_path if db_path is not None else _STV_QUOTA_DB_PATH
+    # Map lowercase email -> (canonical_email, best_tier, latest_ts)
+    seen: dict[str, list[Any]] = {}
+
+    def _record_acc(raw_em: Any, raw_tier: Any = "", ts_val: float = 0.0, *, prefer_tier: bool = False) -> None:
+        em = str(raw_em or "").strip()
+        if not em:
+            return
+        k = em.lower()
+        t_norm = _normalize_usage_tier(raw_tier, "")
+        prev = seen.get(k)
+        if prev is None:
+            seen[k] = [em, t_norm, float(ts_val or 0.0)]
+        else:
+            if prefer_tier and t_norm:
+                prev[1] = t_norm
+                prev[2] = max(float(prev[2]), float(ts_val or 0.0))
+            elif t_norm and (not prev[1] or float(ts_val or 0.0) >= float(prev[2])):
+                prev[1] = t_norm
+                prev[2] = max(float(prev[2]), float(ts_val or 0.0))
+
+    if target_db.is_file():
+        try:
+            con = sqlite3.connect(f"file:{target_db.as_posix()}?mode=ro", uri=True, timeout=1.5)
+            cols = {r[1] for r in con.execute("pragma table_info(turns)").fetchall()}
+            if "account" in cols:
+                tier_col = "tier" if "tier" in cols else "''"
+                rows = con.execute(
+                    f"select account, {tier_col}, max(coalesce(last_ts, first_ts, 0)) "
+                    "from turns where account is not null and trim(account) != '' "
+                    f"group by account, {tier_col}"
+                ).fetchall()
+                for r_em, r_tier, r_ts in rows:
+                    _record_acc(r_em, r_tier, float(r_ts or 0.0))
+            try:
+                m_rows = dict(
+                    con.execute(
+                        "select k, v from meta where k in ('current_account', 'account_tiers', 'latest_q_account')"
+                    ).fetchall()
+                )
+            except Exception:
+                m_rows = {}
+            con.close()
+            if m_rows.get("account_tiers"):
+                try:
+                    at_map = json.loads(m_rows["account_tiers"])
+                    if isinstance(at_map, dict):
+                        for a_em, a_tier in at_map.items():
+                            if isinstance(a_tier, dict):
+                                t_str = a_tier.get("tier_short") or a_tier.get("tier_name") or a_tier.get("tier") or ""
+                            else:
+                                t_str = str(a_tier or "")
+                            _record_acc(a_em, t_str, 0.0)
+                except Exception:
+                    pass
+            if m_rows.get("current_account"):
+                try:
+                    ca = json.loads(m_rows["current_account"])
+                    if isinstance(ca, dict) and ca.get("email"):
+                        _record_acc(
+                            ca.get("email"),
+                            ca.get("tier_short") or ca.get("tier_name") or ca.get("tier_key") or "",
+                            time.time(),
+                        )
+                except Exception:
+                    pass
+            if m_rows.get("latest_q_account"):
+                try:
+                    lqa = str(m_rows["latest_q_account"]).strip().strip('"')
+                    if "@" in lqa:
+                        _record_acc(lqa, "", 0.0)
+                except Exception:
+                    pass
+        except Exception:
+            pass
+
+    eff_hub = hub
+    if eff_hub is None:
+        try:
+            eff_hub = discover_desktop_hub_status(timeout=0.8, force=False)
+        except Exception:
+            eff_hub = {}
+    if isinstance(eff_hub, dict) and eff_hub.get("email"):
+        _record_acc(
+            eff_hub.get("email"),
+            eff_hub.get("tier_name") or eff_hub.get("plan_name") or "",
+            time.time(),
+            prefer_tier=True,
+        )
+
+    directory: dict[str, dict[str, Any]] = {}
+    for idx, k in enumerate(sorted(seen.keys()), start=1):
+        em, t_norm, _ = seen[k]
+        prefix = em.split("@", 1)[0] if "@" in em else em
+        directory[em] = {
+            "email": em,
+            "prefix": prefix,
+            "short": f"账号 {idx}",
+            "tier": t_norm or "Ultra",
+            "index": idx,
+        }
+    return directory
+
+
+def _resolve_account_dir_entry(
+    raw_email: Any,
+    tier_hint: Any,
+    directory: dict[str, dict[str, Any]],
+) -> dict[str, Any]:
+    em = str(raw_email or "").strip()
+    t_hint = _normalize_usage_tier(tier_hint, "")
+    if not em:
+        return {"email": "", "prefix": "", "short": "", "tier": t_hint}
+    hit = directory.get(em)
+    if hit is None:
+        low = em.lower()
+        for v in directory.values():
+            if str(v.get("email") or "").lower() == low:
+                hit = v
+                break
+    if hit is None:
+        idx = len(directory) + 1
+        prefix = em.split("@", 1)[0] if "@" in em else em
+        hit = {
+            "email": em,
+            "prefix": prefix,
+            "short": f"账号 {idx}",
+            "tier": t_hint or "Ultra",
+            "index": idx,
+        }
+        directory[em] = hit
+    return {
+        "email": str(hit["email"]),
+        "prefix": str(hit["prefix"]),
+        "short": str(hit["short"]),
+        "tier": t_hint or str(hit.get("tier") or ""),
+    }
+
+
 def _load_stv_window_session_quotas(cutoffs: dict[str, float]) -> dict[str, dict[str, dict[str, Any]]]:
-    """Read-only per-window pool-separated `(gem_p5, gem_pw, tp_p5, tp_pw, turns)` lookup from AI Usage `quota.db`."""
+    """Read-only per-window pool-separated `(gem_p5, gem_pw, tp_p5, tp_pw, turns, accounts)` lookup from AI Usage `quota.db`."""
     out: dict[str, dict[str, dict[str, Any]]] = {wk: {} for wk in cutoffs}
     if not _STV_QUOTA_DB_PATH.is_file():
         return out
@@ -25715,12 +27466,19 @@ def _load_stv_window_session_quotas(cutoffs: dict[str, float]) -> dict[str, dict
         con = sqlite3.connect(f"file:{_STV_QUOTA_DB_PATH.as_posix()}?mode=ro", uri=True, timeout=1.5)
         cols = {r[1] for r in con.execute("pragma table_info(turns)").fetchall()}
         has_xgrp = "xgrp_p5" in cols and "xgrp_pw" in cols
+        has_acc = "account" in cols
+        has_tier = "tier" in cols
+        has_tok = "tokens" in cols
         x_sql = "xgrp_p5, xgrp_pw" if has_xgrp else "0.0, 0.0"
+        acc_sql = "coalesce(account, '')" if has_acc else "''"
+        tier_sql = "coalesce(tier, '')" if has_tier else "''"
+        tok_sql = "coalesce(tokens, 0)" if has_tok else "0"
         rows = con.execute(
-            f"select sid, g5, gw, p5, pw, {x_sql}, coalesce(last_ts, first_ts, 0) from turns where client='antigravity'"
+            f"select sid, g5, gw, p5, pw, {x_sql}, coalesce(last_ts, first_ts, 0), {acc_sql}, {tier_sql}, {tok_sql} "
+            "from turns where client='antigravity'"
         ).fetchall()
         con.close()
-        for sid, g5, gw, p5, pw, xp5, xpw, ts_val in rows:
+        for sid, g5, gw, p5, pw, xp5, xpw, ts_val, acc_raw, tier_raw, tok_val in rows:
             s_id = str(sid or "").strip()
             if not s_id:
                 continue
@@ -25730,6 +27488,9 @@ def _load_stv_window_session_quotas(cutoffs: dict[str, float]) -> dict[str, dict
             pw_f = float(pw or 0.0)
             xp5_f = float(xp5 or 0.0)
             xpw_f = float(xpw or 0.0)
+            acc_s = str(acc_raw or "").strip()
+            tier_s = _normalize_usage_tier(tier_raw, "")
+            tok_i = max(0, int(tok_val or 0))
             add_g5 = 0.0 if is_3p else p5_f
             add_gw = 0.0 if is_3p else pw_f
             add_tp5 = p5_f if is_3p else xp5_f
@@ -25741,19 +27502,36 @@ def _load_stv_window_session_quotas(cutoffs: dict[str, float]) -> dict[str, dict
                 if c_ts <= 0.0 or ts_f >= c_ts:
                     prev = out[wk].get(s_id)
                     if prev is None:
-                        out[wk][s_id] = {
+                        prev = {
                             "gem_p5": add_g5,
                             "gem_pw": add_gw,
                             "tp_p5": add_tp5,
                             "tp_pw": add_tpw,
                             "turns": 1,
+                            "accounts": {},
                         }
+                        out[wk][s_id] = prev
                     else:
                         prev["gem_p5"] += add_g5
                         prev["gem_pw"] += add_gw
                         prev["tp_p5"] += add_tp5
                         prev["tp_pw"] += add_tpw
                         prev["turns"] += 1
+                    if acc_s:
+                        a_rec = prev["accounts"].get(acc_s)
+                        if a_rec is None:
+                            prev["accounts"][acc_s] = {
+                                "turns": 1,
+                                "tokens": tok_i,
+                                "tier": tier_s,
+                                "last_ts": ts_f,
+                            }
+                        else:
+                            a_rec["turns"] += 1
+                            a_rec["tokens"] += tok_i
+                            if tier_s and (not a_rec["tier"] or ts_f >= float(a_rec["last_ts"])):
+                                a_rec["tier"] = tier_s
+                                a_rec["last_ts"] = max(float(a_rec["last_ts"]), ts_f)
     except Exception:
         pass
     return out
@@ -25894,6 +27672,16 @@ def _compute_global_usage_buckets(now: float) -> dict[str, Any]:
     stv_win_quotas = _load_stv_window_session_quotas(win_cutoffs)
     rates_info = _get_stv_quota_rates()
     active_tier = str(rates_info.get("tier_short") or "Ultra")
+    try:
+        live_hub = discover_desktop_hub_status(timeout=0.8, force=False)
+    except Exception:
+        live_hub = {}
+    account_directory = _build_account_directory(hub=live_hub)
+    live_hub_email = str(live_hub.get("email") or "").strip() if isinstance(live_hub, dict) else ""
+    live_hub_tier = _normalize_usage_tier(
+        (live_hub.get("tier_name") or live_hub.get("plan_name") or "") if isinstance(live_hub, dict) else "",
+        active_tier,
+    )
 
     win_recs: dict[str, list[tuple[float, str, int, int, int]]] = {wk: [] for wk in win_cutoffs}
     win_conv_maps: dict[str, dict[str, dict[str, Any]]] = {wk: {} for wk in win_cutoffs}
@@ -25996,6 +27784,67 @@ def _compute_global_usage_buckets(now: float) -> dict[str, Any]:
         if conv_has_agy:
             scanned_convs += 1
 
+    def _collect_conv_accounts(wk: str, cid_k: str, cli_sid: str, c_acc: dict[str, Any]) -> list[dict[str, Any]]:
+        cids_to_check = [cid_k]
+        if cli_sid and cli_sid != cid_k:
+            cids_to_check.append(cli_sid)
+
+        def _merge_from_map(smap: dict[str, dict[str, Any]]) -> dict[str, dict[str, Any]]:
+            merged: dict[str, dict[str, Any]] = {}
+            for sid_cand in cids_to_check:
+                hit_s = smap.get(sid_cand)
+                if not isinstance(hit_s, dict):
+                    continue
+                accs = hit_s.get("accounts")
+                if not isinstance(accs, dict):
+                    continue
+                for a_em, a_info in accs.items():
+                    if not isinstance(a_info, dict):
+                        continue
+                    cur = merged.get(a_em)
+                    if cur is None:
+                        merged[a_em] = {
+                            "turns": int(a_info.get("turns") or 0),
+                            "tokens": int(a_info.get("tokens") or 0),
+                            "tier": str(a_info.get("tier") or ""),
+                            "last_ts": float(a_info.get("last_ts") or 0.0),
+                        }
+                    else:
+                        cur["turns"] += int(a_info.get("turns") or 0)
+                        cur["tokens"] += int(a_info.get("tokens") or 0)
+                        if a_info.get("tier") and (not cur["tier"] or float(a_info.get("last_ts") or 0.0) >= cur["last_ts"]):
+                            cur["tier"] = str(a_info.get("tier") or "")
+                            cur["last_ts"] = max(cur["last_ts"], float(a_info.get("last_ts") or 0.0))
+            return merged
+
+        merged_accs = _merge_from_map(stv_win_quotas.get(wk) or {})
+        if not merged_accs and wk != "all":
+            merged_accs = _merge_from_map(stv_win_quotas.get("all") or {})
+        out_list: list[dict[str, Any]] = []
+        if merged_accs:
+            for a_em, a_info in merged_accs.items():
+                ent_d = _resolve_account_dir_entry(a_em, a_info.get("tier") or "", account_directory)
+                out_list.append({
+                    "email": ent_d["email"],
+                    "prefix": ent_d["prefix"],
+                    "short": ent_d["short"],
+                    "tier": ent_d["tier"] or active_tier,
+                    "turns": int(a_info.get("turns") or 0),
+                    "tokens": int(a_info.get("tokens") or 0),
+                })
+            out_list.sort(key=lambda x: (-int(x["tokens"]), -int(x["turns"]), str(x["email"]).lower()))
+        elif live_hub_email:
+            ent_d = _resolve_account_dir_entry(live_hub_email, live_hub_tier, account_directory)
+            out_list.append({
+                "email": ent_d["email"],
+                "prefix": ent_d["prefix"],
+                "short": ent_d["short"],
+                "tier": ent_d["tier"] or live_hub_tier or active_tier,
+                "turns": max(1, int(c_acc.get("turns") or 1)),
+                "tokens": int(c_acc.get("total_tokens") or 0),
+            })
+        return out_list
+
     def _finalize_window_convs(wk: str) -> list[dict[str, Any]]:
         cmap = win_conv_maps[wk]
         stv_map = stv_win_quotas.get(wk) or {}
@@ -26007,7 +27856,8 @@ def _compute_global_usage_buckets(now: float) -> dict[str, Any]:
             top_m = max(mtok, key=mtok.get) if mtok else "unknown"
             pid, _ = _classify_usage_pool(top_m)
             top_is_3p = _agy_quota_group_for_model(top_m) == "3p"
-            stv_hit = stv_map.get(cid_k)
+            cli_sid_val = str(user_convs.get(cid_k, {}).get("cli_sid") or "").strip()
+            stv_hit = stv_map.get(cid_k) or (stv_map.get(cli_sid_val) if cli_sid_val else None)
             c_acc["quota_pool"] = "3p" if top_is_3p else "gemini"
             c_acc["tp_quota_5h_pct"] = 0.0
             c_acc["tp_quota_week_pct"] = 0.0
@@ -26037,7 +27887,9 @@ def _compute_global_usage_buckets(now: float) -> dict[str, Any]:
             c_acc["cost_cny"] = round(float(c_acc["cost_cny"]), 2)
             c_acc["quota_5h_pct"] = round(float(c_acc["quota_5h_pct"]), 2)
             c_acc["quota_week_pct"] = round(float(c_acc["quota_week_pct"]), 2)
-            c_acc["quota_tier"] = active_tier
+            conv_accounts = _collect_conv_accounts(wk, cid_k, cli_sid_val, c_acc)
+            c_acc["accounts"] = conv_accounts
+            c_acc["quota_tier"] = str(conv_accounts[0].get("tier") or active_tier) if conv_accounts else active_tier
             c_acc["last_at"] = (
                 datetime.fromtimestamp(c_acc["last_ts"], tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
                 if c_acc["last_ts"] > 0.0
@@ -26089,6 +27941,7 @@ def _compute_global_usage_buckets(now: float) -> dict[str, Any]:
     return {
         "scanned_conversations": scanned_convs,
         "total_conversations": scanned_convs,
+        "account_directory": account_directory,
         "window_5h": _build_win_bucket("5h", window_sec=5.0 * 3600.0),
         "window_today": _build_win_bucket("today", window_sec=86400.0),
         "window_24h": _build_win_bucket("24h", window_sec=86400.0),
@@ -26350,6 +28203,7 @@ def compute_usage_summary(current_cid: str = "", force: bool = False) -> dict[st
         "generated_at": datetime.fromtimestamp(now, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
         "scanned_conversations": cached_global["scanned_conversations"],
         "total_conversations": cached_global["total_conversations"],
+        "account_directory": cached_global.get("account_directory") or {},
         "window_5h": cached_global["window_5h"],
         "window_today": cached_global["window_today"],
         "window_24h": cached_global["window_24h"],
@@ -26361,6 +28215,505 @@ def compute_usage_summary(current_cid: str = "", force: bool = False) -> dict[st
         "external_quota": _fetch_optional_external_quota(),
         "deepseek": _fetch_deepseek_usage_and_balance(force=force),
     }
+
+
+def _clean_turn_summary_text(raw: Any, max_len: int = 180) -> str:
+    txt = _clean_user_text(str(raw or ""), strip_att_note=True)
+    txt = re.sub(r"^/swarm\s+", "", txt.strip(), flags=re.I).strip()
+    lines = [re.sub(r"\s+", " ", ln).strip() for ln in txt.splitlines()]
+    picked = ""
+    for ln in lines:
+        if ln and not ln.startswith(("<SYSTEM_MESSAGE>", "</SYSTEM_MESSAGE>")):
+            picked = ln
+            break
+    if not picked:
+        picked = " ".join(x for x in lines if x)
+    picked = re.sub(r"[\x00-\x1f]+", " ", picked).strip()
+    return picked[:max_len]
+
+
+def _extract_transcript_turns_for_usage(
+    tf_items: list[tuple[pathlib.Path, str, str]],
+) -> list[dict[str, Any]]:
+    """Extract per-turn usage summaries from `transcript.jsonl` files for fallback / live (<20s) turn merge."""
+    out_turns: list[dict[str, Any]] = []
+    for tf, sid, origin in tf_items:
+        if not tf.is_file():
+            continue
+        try:
+            file_mt = float(tf.stat().st_mtime)
+        except OSError:
+            continue
+        cur: dict[str, Any] | None = None
+
+        def _flush_cur() -> None:
+            nonlocal cur
+            if cur is None:
+                return
+            if cur["steps"] <= 0 and (cur["input"] + cur["output"] + cur["cache"]) <= 0:
+                cur = None
+                return
+            mtok = cur["models_tok"]
+            top_m = max(mtok, key=mtok.get) if mtok else "unknown"
+            in_t = int(cur["input"])
+            out_t = int(cur["output"])
+            ca_t = int(cur["cache"])
+            tot_t = in_t + out_t + ca_t
+            ft = float(cur["first_ts"] or cur["last_ts"] or file_mt)
+            lt = float(cur["last_ts"] or ft)
+            out_turns.append({
+                "sid": sid,
+                "first_ts": ft,
+                "last_ts": lt,
+                "tokens": tot_t,
+                "input": in_t,
+                "output": out_t,
+                "cache": ca_t,
+                "steps": int(cur["steps"]),
+                "subagent_tokens": 0,
+                "subagent_steps": 0,
+                "p5": float(cur["p5"]),
+                "pw": float(cur["pw"]),
+                "cost": float(cur["cost_usd"]),
+                "cost_cny": float(cur["cost_cny"]),
+                "model": top_m,
+                "model_label": _format_model_display_label(top_m),
+                "user_text": str(cur["user_text"] or ""),
+                "origin": origin,
+                "account": "",
+                "tier": "按量计费" if _is_deepseek_model(top_m) else "",
+                "from_transcript": True,
+            })
+            cur = None
+
+        try:
+            with tf.open("r", encoding="utf-8", errors="ignore") as fh:
+                for ln in fh:
+                    if '"USER_INPUT"' in ln and '"USER_EXPLICIT"' in ln:
+                        try:
+                            uobj = json.loads(ln)
+                        except Exception:
+                            continue
+                        if uobj.get("type") != "USER_INPUT" or uobj.get("source") != "USER_EXPLICIT":
+                            continue
+                        _flush_cur()
+                        uts = _parse_iso_ts(uobj.get("created_at"))
+                        cur = {
+                            "first_ts": uts,
+                            "last_ts": uts,
+                            "user_text": _clean_turn_summary_text(uobj.get("content") or ""),
+                            "input": 0,
+                            "output": 0,
+                            "cache": 0,
+                            "steps": 0,
+                            "cost_usd": 0.0,
+                            "cost_cny": 0.0,
+                            "p5": 0.0,
+                            "pw": 0.0,
+                            "models_tok": {},
+                        }
+                    elif '"PLANNER_RESPONSE"' in ln:
+                        try:
+                            pobj = json.loads(ln)
+                        except Exception:
+                            continue
+                        if pobj.get("type") != "PLANNER_RESPONSE":
+                            continue
+                        in_t = max(0, int(pobj.get("input_tokens") or 0))
+                        ca_t = max(0, int(pobj.get("cache_read_tokens") or 0))
+                        out_t = max(0, int(pobj.get("output_tokens") or 0))
+                        if in_t <= 0 and ca_t <= 0 and out_t <= 0:
+                            continue
+                        pts = _parse_iso_ts(pobj.get("created_at")) or file_mt
+                        mod = str(pobj.get("model") or "unknown").strip() or "unknown"
+                        if cur is None:
+                            cur = {
+                                "first_ts": pts,
+                                "last_ts": pts,
+                                "user_text": "",
+                                "input": 0,
+                                "output": 0,
+                                "cache": 0,
+                                "steps": 0,
+                                "cost_usd": 0.0,
+                                "cost_cny": 0.0,
+                                "p5": 0.0,
+                                "pw": 0.0,
+                                "models_tok": {},
+                            }
+                        if cur["first_ts"] <= 0.0:
+                            cur["first_ts"] = pts
+                        if pts > cur["last_ts"]:
+                            cur["last_ts"] = pts
+                        cur["input"] += in_t
+                        cur["cache"] += ca_t
+                        cur["output"] += out_t
+                        cur["steps"] += 1
+                        tot_step = in_t + ca_t + out_t
+                        cur["models_tok"][mod] = cur["models_tok"].get(mod, 0) + tot_step
+                        s_usd, s_q5, s_qw, s_cny = _calc_aligned_step_metrics(mod, in_t, ca_t, out_t, ts=pts)
+                        cur["cost_usd"] += s_usd
+                        cur["cost_cny"] += s_cny
+                        cur["p5"] += s_q5
+                        cur["pw"] += s_qw
+        except OSError:
+            continue
+        _flush_cur()
+
+    out_turns.sort(key=lambda x: (float(x["first_ts"]), float(x["last_ts"])))
+    return out_turns
+
+
+def _resolve_usage_window_cutoff(win: str, now: float) -> float:
+    w = str(win or "all").strip().lower()
+    if w == "5h":
+        return now - 5.0 * 3600.0
+    if w == "today":
+        return datetime.fromtimestamp(now).replace(hour=0, minute=0, second=0, microsecond=0).timestamp()
+    if w == "24h":
+        return now - 86400.0
+    if w == "3d":
+        return now - 3.0 * 86400.0
+    if w == "7d":
+        return now - 7.0 * 86400.0
+    return 0.0
+
+
+def compute_conversation_usage_turns(
+    cid: str,
+    *,
+    win: str = "all",
+    scope: str = "window",
+    offset: int = 0,
+    limit: int = 3,
+    now: float | None = None,
+) -> dict[str, Any]:
+    """Compute paginated newest-first per-turn usage breakdown for a conversation (quota.db + live transcript merge)."""
+    now_ts = float(now if now is not None else time.time())
+    eff_win = str(win or "all").strip().lower()
+    if eff_win not in ("5h", "today", "24h", "3d", "7d", "all", "conv"):
+        eff_win = "all"
+    eff_scope = str(scope or "window").strip().lower()
+    if eff_scope not in ("window", "all"):
+        eff_scope = "window"
+    eff_offset = max(0, int(offset or 0))
+    eff_limit = max(1, min(50, int(limit or 3)))
+    cutoff = _resolve_usage_window_cutoff(eff_win, now_ts)
+
+    canon_cid, alias_cid, cand_cids = _get_cid_alias_candidates(cid)
+    if not cand_cids:
+        cand_cids = [cid]
+
+    try:
+        hub = discover_desktop_hub_status(timeout=0.8, force=False)
+    except Exception:
+        hub = {}
+    account_directory = _build_account_directory(hub=hub)
+    hub_email = str(hub.get("email") or "").strip() if isinstance(hub, dict) else ""
+    rates_info = _get_stv_quota_rates()
+    active_tier = str(rates_info.get("tier_short") or "Ultra")
+    hub_tier = _normalize_usage_tier(
+        (hub.get("tier_name") or hub.get("plan_name") or "") if isinstance(hub, dict) else "",
+        active_tier,
+    )
+
+    # 1. Load per-turn rows from quota.db across all aliased candidate CIDs
+    db_rows_raw: list[dict[str, Any]] = []
+    db_sids_seen: set[str] = set()
+    if _STV_QUOTA_DB_PATH.is_file():
+        try:
+            con = sqlite3.connect(f"file:{_STV_QUOTA_DB_PATH.as_posix()}?mode=ro", uri=True, timeout=1.5)
+            cols = {r[1] for r in con.execute("pragma table_info(turns)").fetchall()}
+            sel_exprs = [
+                "sid",
+                "turn",
+                "coalesce(tokens, 0)",
+                "coalesce(input, 0)",
+                "coalesce(output, 0)",
+                "coalesce(cache, 0)",
+                "coalesce(steps, 0)",
+                "coalesce(subagent_tokens, 0)" if "subagent_tokens" in cols else "0",
+                "coalesce(subagent_steps, 0)" if "subagent_steps" in cols else "0",
+                "coalesce(p5, 0.0)",
+                "coalesce(pw, 0.0)",
+                "coalesce(cost, 0.0)",
+                "coalesce(model, '')" if "model" in cols else "''",
+                "coalesce(model_label, '')" if "model_label" in cols else "''",
+                "coalesce(first_ts, 0.0)",
+                "coalesce(last_ts, 0.0)",
+                "coalesce(user_text, '')" if "user_text" in cols else "''",
+                "coalesce(origin, '')" if "origin" in cols else "''",
+                "coalesce(account, '')" if "account" in cols else "''",
+                "coalesce(tier, '')" if "tier" in cols else "''",
+            ]
+            placeholders = ",".join("?" for _ in cand_cids)
+            q_sql = (
+                f"select {', '.join(sel_exprs)} from turns "
+                f"where sid in ({placeholders}) order by coalesce(first_ts, last_ts, 0) asc, turn asc"
+            )
+            for r in con.execute(q_sql, tuple(cand_cids)).fetchall():
+                r_sid = str(r[0] or "").strip()
+                db_sids_seen.add(r_sid)
+                ft = float(r[14] or 0.0)
+                lt = float(r[15] or ft)
+                in_t = max(0, int(r[3] or 0))
+                out_t = max(0, int(r[4] or 0))
+                ca_t = max(0, int(r[5] or 0))
+                tot_t = max(0, int(r[2] or 0)) or (in_t + out_t + ca_t)
+                mod_id = str(r[12] or "").strip() or "unknown"
+                mod_lbl = str(r[13] or "").strip() or _format_model_display_label(mod_id)
+                cost_usd = float(r[11] or 0.0)
+                db_rows_raw.append({
+                    "sid": r_sid,
+                    "turn": int(r[1] or 0),
+                    "first_ts": ft,
+                    "last_ts": lt,
+                    "tokens": tot_t,
+                    "input": in_t,
+                    "output": out_t,
+                    "cache": ca_t,
+                    "steps": max(0, int(r[6] or 0)),
+                    "subagent_tokens": max(0, int(r[7] or 0)),
+                    "subagent_steps": max(0, int(r[8] or 0)),
+                    "p5": float(r[9] or 0.0),
+                    "pw": float(r[10] or 0.0),
+                    "cost": cost_usd,
+                    "cost_cny": cost_usd * _USD_TO_CNY,
+                    "model": mod_id,
+                    "model_label": mod_lbl,
+                    "user_text": _clean_turn_summary_text(r[16] or ""),
+                    "origin": str(r[17] or "").strip(),
+                    "account": str(r[18] or "").strip(),
+                    "tier": _normalize_usage_tier(r[19] or "", ""),
+                    "from_transcript": False,
+                })
+            con.close()
+        except Exception:
+            pass
+
+    # 2. Collect transcript files across DESKTOP_BRAIN, CLI_BRAIN, DEEPSEEK_BRAIN for all candidate CIDs
+    tf_items: list[tuple[pathlib.Path, str, str]] = []
+    seen_tf: set[str] = set()
+    for c_cand in cand_cids:
+        for root_dir, orig_tag in ((DESKTOP_BRAIN, "desktop"), (CLI_BRAIN, "mobile"), (DEEPSEEK_BRAIN, "deepseek")):
+            if root_dir is None:
+                continue
+            tf_p = root_dir / c_cand / ".system_generated" / "logs" / "transcript.jsonl"
+            if tf_p.is_file():
+                k = tf_p.as_posix()
+                if k not in seen_tf:
+                    seen_tf.add(k)
+                    tf_items.append((tf_p, c_cand, orig_tag))
+
+    tr_turns = _extract_transcript_turns_for_usage(tf_items) if tf_items else []
+
+    # 3. Merge quota.db turns with live / unindexed transcript turns
+    merged_raw: list[dict[str, Any]] = []
+    if db_rows_raw:
+        # Deduplicate across aliased sids if exact same turn timestamp & token count
+        dedup_db: list[dict[str, Any]] = []
+        for row in db_rows_raw:
+            dup = False
+            for ex in dedup_db:
+                if ex["sid"] != row["sid"] and abs(ex["first_ts"] - row["first_ts"]) <= 2.0 and ex["tokens"] == row["tokens"]:
+                    dup = True
+                    break
+            if not dup:
+                dedup_db.append(row)
+        merged_raw.extend(dedup_db)
+        max_db_last_ts = max(float(r["last_ts"] or r["first_ts"] or 0.0) for r in dedup_db)
+        max_db_turn = max(int(r["turn"] or 0) for r in dedup_db)
+        last_db_acc = ""
+        last_db_tier = ""
+        for r in reversed(dedup_db):
+            if r.get("account"):
+                last_db_acc = str(r["account"])
+                last_db_tier = str(r.get("tier") or "")
+                break
+        next_turn_no = max_db_turn
+        for tr in tr_turns:
+            tr_lt = float(tr["last_ts"] or tr["first_ts"] or 0.0)
+            tr_ft = float(tr["first_ts"] or tr_lt)
+            is_newer_live = tr_lt > (max_db_last_ts + 2.0)
+            is_unindexed_alias = (tr["sid"] not in db_sids_seen) and not any(
+                (float(d["first_ts"]) - 5.0) <= tr_ft <= (float(d["last_ts"]) + 5.0)
+                or abs(float(d["last_ts"]) - tr_lt) <= 5.0
+                for d in dedup_db
+            )
+            if is_newer_live or is_unindexed_alias:
+                next_turn_no += 1
+                tr_copy = dict(tr)
+                tr_copy["turn"] = next_turn_no
+                if not tr_copy.get("account"):
+                    tr_copy["account"] = hub_email or last_db_acc
+                if not tr_copy.get("tier"):
+                    tr_copy["tier"] = hub_tier if hub_email else (last_db_tier or active_tier)
+                merged_raw.append(tr_copy)
+    else:
+        for idx_t, tr in enumerate(tr_turns, start=1):
+            tr_copy = dict(tr)
+            tr_copy["turn"] = idx_t
+            if not tr_copy.get("account") and hub_email:
+                tr_copy["account"] = hub_email
+            if not tr_copy.get("tier"):
+                tr_copy["tier"] = hub_tier or active_tier
+            merged_raw.append(tr_copy)
+
+    # Re-sequence turn numbers ONLY if multiple aliased sids produced colliding turn numbers
+    turn_nums = [int(r.get("turn") or 0) for r in merged_raw]
+    if len(turn_nums) != len(set(turn_nums)) or any(n <= 0 for n in turn_nums):
+        merged_raw.sort(key=lambda r: (float(r.get("first_ts") or r.get("last_ts") or 0.0), float(r.get("last_ts") or 0.0)))
+        for idx_n, r in enumerate(merged_raw, start=1):
+            r["turn"] = idx_n
+
+    # 4. Format normalized turn items and compute in_window
+    formatted_turns: list[dict[str, Any]] = []
+    for r in merged_raw:
+        ft = float(r.get("first_ts") or 0.0)
+        lt = float(r.get("last_ts") or ft)
+        in_t = max(0, int(r.get("input") or 0))
+        out_t = max(0, int(r.get("output") or 0))
+        ca_t = max(0, int(r.get("cache") or 0))
+        tot_t = max(0, int(r.get("tokens") or 0)) or (in_t + out_t + ca_t)
+        p_tot = in_t + ca_t
+        cache_hit_pct = round(ca_t * 100.0 / p_tot, 1) if p_tot > 0 else 0.0
+        cost_usd = round(float(r.get("cost") or 0.0), 4)
+        cost_cny = round(float(r.get("cost_cny") if r.get("cost_cny") is not None else (cost_usd * _USD_TO_CNY)), 2)
+        acc_obj = _resolve_account_dir_entry(r.get("account") or "", r.get("tier") or "", account_directory)
+        if not acc_obj["tier"]:
+            acc_obj["tier"] = active_tier
+        ts_ref = lt if lt > 0.0 else ft
+        in_win = True if cutoff <= 0.0 else (ts_ref >= cutoff)
+        last_at = (
+            datetime.fromtimestamp(ts_ref, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+            if ts_ref > 0.0
+            else ""
+        )
+        formatted_turns.append({
+            "turn": int(r.get("turn") or 0),
+            "first_ts": ft,
+            "last_ts": lt,
+            "last_at": last_at,
+            "account": acc_obj,
+            "model": str(r.get("model") or "unknown"),
+            "model_label": str(r.get("model_label") or _format_model_display_label(str(r.get("model") or ""))),
+            "tokens": tot_t,
+            "input_tokens": in_t,
+            "output_tokens": out_t,
+            "cache_read_tokens": ca_t,
+            "cache_hit_pct": cache_hit_pct,
+            "steps": max(0, int(r.get("steps") or 0)),
+            "subagent_tokens": max(0, int(r.get("subagent_tokens") or 0)),
+            "subagent_steps": max(0, int(r.get("subagent_steps") or 0)),
+            "quota_5h_pct": round(float(r.get("p5") or 0.0), 3),
+            "quota_week_pct": round(float(r.get("pw") or 0.0), 3),
+            "cost_usd": cost_usd,
+            "cost_cny": cost_cny,
+            "user_text": str(r.get("user_text") or ""),
+            "origin": str(r.get("origin") or ""),
+            "in_window": in_win,
+        })
+
+    total_turns = len(formatted_turns)
+    window_turns = sum(1 for t in formatted_turns if t["in_window"])
+    if eff_scope == "window" and eff_win not in ("all", "conv"):
+        filtered = [t for t in formatted_turns if t["in_window"]]
+    else:
+        filtered = list(formatted_turns)
+
+    filtered.sort(
+        key=lambda t: (int(t["turn"]), float(t["last_ts"]), float(t["first_ts"])),
+        reverse=True,
+    )
+    returned_total = len(filtered)
+    page = filtered[eff_offset : eff_offset + eff_limit]
+    next_offset = eff_offset + len(page)
+    has_more = next_offset < returned_total
+
+    # Aggregate accounts for this conversation (filtered scope first, fallback all turns, then hub)
+    def _agg_accounts(turns_src: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        by_em: dict[str, dict[str, Any]] = {}
+        for t in turns_src:
+            a = t.get("account") if isinstance(t.get("account"), dict) else {}
+            em = str(a.get("email") or "").strip()
+            if not em:
+                continue
+            cur_a = by_em.get(em)
+            if cur_a is None:
+                by_em[em] = {
+                    "email": em,
+                    "prefix": str(a.get("prefix") or (em.split("@", 1)[0] if "@" in em else em)),
+                    "short": str(a.get("short") or ""),
+                    "tier": str(a.get("tier") or active_tier),
+                    "turns": 1,
+                    "tokens": int(t.get("tokens") or 0),
+                }
+            else:
+                cur_a["turns"] += 1
+                cur_a["tokens"] += int(t.get("tokens") or 0)
+                if a.get("tier"):
+                    cur_a["tier"] = str(a["tier"])
+        res_a = list(by_em.values())
+        res_a.sort(key=lambda x: (-int(x["tokens"]), -int(x["turns"]), str(x["email"]).lower()))
+        return res_a
+
+    conv_accounts = _agg_accounts(filtered)
+    if not conv_accounts:
+        conv_accounts = _agg_accounts(formatted_turns)
+    if not conv_accounts and hub_email and formatted_turns:
+        ent_h = _resolve_account_dir_entry(hub_email, hub_tier, account_directory)
+        conv_accounts = [{
+            "email": ent_h["email"],
+            "prefix": ent_h["prefix"],
+            "short": ent_h["short"],
+            "tier": ent_h["tier"] or hub_tier or active_tier,
+            "turns": len(filtered) if filtered else len(formatted_turns),
+            "tokens": sum(int(t["tokens"]) for t in (filtered if filtered else formatted_turns)),
+        }]
+
+    return {
+        "ok": True,
+        "conversation_id": cid,
+        "win": eff_win,
+        "scope": eff_scope,
+        "total_turns": total_turns,
+        "window_turns": window_turns,
+        "returned_total": returned_total,
+        "offset": eff_offset,
+        "limit": eff_limit,
+        "has_more": has_more,
+        "next_offset": next_offset,
+        "accounts": conv_accounts,
+        "account_directory": account_directory,
+        "turns": page,
+    }
+
+
+async def handle_usage_conversation(request: web.Request) -> web.Response:
+    cid = str(request.match_info.get("cid") or "").strip()
+    if not cid or not _is_valid_cid(cid):
+        return web.json_response({"ok": False, "error": "invalid conversation_id"}, status=400)
+    win = str(request.query.get("win") or "all").strip().lower()
+    scope = str(request.query.get("scope") or "window").strip().lower()
+    try:
+        offset = int(str(request.query.get("offset") or "0").strip())
+    except (TypeError, ValueError):
+        offset = 0
+    try:
+        limit = int(str(request.query.get("limit") or "3").strip())
+    except (TypeError, ValueError):
+        limit = 3
+    offset = max(0, offset)
+    limit = max(1, min(50, limit))
+    payload = await asyncio.to_thread(
+        compute_conversation_usage_turns,
+        cid,
+        win=win,
+        scope=scope,
+        offset=offset,
+        limit=limit,
+    )
+    return web.json_response(payload, headers={"Cache-Control": "no-store"})
 
 
 async def handle_usage(request: web.Request) -> web.Response:
@@ -26401,6 +28754,7 @@ def _build_ws_active_runs_snapshot(now_ts: float | None = None) -> list[dict[str
             chunks = ar.get("chunks") or []
             stream_len = sum(len(str(x)) for x in chunks)
             tools_cnt = len(ar.get("tools") or [])
+            ar_pa_raw = ar.get("pending_approval")
             item: dict[str, Any] = {
                 "conversation_id": disp_cid,
                 "run_id": str(ar.get("run_id") or ""),
@@ -26410,7 +28764,16 @@ def _build_ws_active_runs_snapshot(now_ts: float | None = None) -> list[dict[str
                 "stream_len": stream_len,
                 "swarm_mode": bool(ar.get("swarm_mode", False)),
                 "model": str(ar.get("model") or ""),
+                "pending_approval": copy.deepcopy(ar_pa_raw) if isinstance(ar_pa_raw, dict) else None,
             }
+            if ar.get("provider"):
+                item["provider"] = str(ar.get("provider") or "")
+            if ar.get("offload_task_id"):
+                item["offload_task_id"] = str(ar.get("offload_task_id") or "")
+            if ar.get("stage"):
+                item["stage"] = str(ar.get("stage") or "")
+            if ar.get("stage_label"):
+                item["stage_label"] = str(ar.get("stage_label") or "")
             if cli_cid and cli_cid != disp_cid:
                 item["aliased_cid"] = cli_cid
             out.append(item)
@@ -27820,12 +30183,25 @@ class _TranscriptWatchTracker:
 
 
 async def _desktop_transcript_push_loop(_app: web.Application) -> None:
-    """Broadcast real-time `desktop_update` pings whenever any Desktop, tracked CLI/Swarm, or DeepSeek transcript changes visibly."""
+    """Broadcast real-time `desktop_update` pings whenever any Desktop, tracked CLI/Swarm, or DeepSeek transcript changes visibly, plus lightweight `qq_drop_update` watcher."""
     tracker = _TranscriptWatchTracker()
     await asyncio.to_thread(tracker.seed)
 
+    def _stat_qq_drop_mtime_ns() -> int:
+        p = _resolve_qq_drop_inbox_path()
+        try:
+            return int(p.stat().st_mtime_ns) if p.is_file() else 0
+        except OSError:
+            return 0
+
+    qq_drop_last_mtime_ns = await asyncio.to_thread(_stat_qq_drop_mtime_ns)
+
     while True:
         await asyncio.sleep(2.0)
+        try:
+            await asyncio.to_thread(_cleanup_stale_upload_chunks)
+        except Exception:
+            pass
         if not _WS_CLIENTS:
             continue
         try:
@@ -27833,6 +30209,16 @@ async def _desktop_transcript_push_loop(_app: web.Application) -> None:
             events = await asyncio.to_thread(tracker.scan_changes, now)
             for payload in events:
                 _broadcast_ws(payload)
+            cur_qq_mt = await asyncio.to_thread(_stat_qq_drop_mtime_ns)
+            if cur_qq_mt > qq_drop_last_mtime_ns:
+                qq_drop_last_mtime_ns = cur_qq_mt
+                inbox_snap = await asyncio.to_thread(_load_qq_drop_inbox, 5, include_status=False)
+                _broadcast_ws({
+                    "type": "qq_drop_update",
+                    "latest_ts": float(inbox_snap.get("latest_ts") or 0.0),
+                    "count": int(inbox_snap.get("count") or 0),
+                    "latest_items": inbox_snap.get("items") or [],
+                })
         except asyncio.CancelledError:
             raise
         except Exception:
@@ -28058,6 +30444,7 @@ def create_app(mcp_bridge: Any = None) -> web.Application:
     app.router.add_post("/api/settings/orchestrator", handle_set_orchestrator_config)
     app.router.add_get("/api/models", handle_models)
     app.router.add_get("/api/conversations", handle_conversations)
+    app.router.add_get("/api/conversations/search", handle_conversations_search)
     app.router.add_get("/api/conversations/{cid}", handle_conversation_detail)
     app.router.add_delete("/api/conversations/{cid}", handle_conversation_delete)
     app.router.add_post("/api/conversations/{cid}/meta", handle_conversation_meta)
@@ -28075,7 +30462,10 @@ def create_app(mcp_bridge: Any = None) -> web.Application:
     app.router.add_post("/api/chat/queue/{cid}/{item_id}/interrupt", handle_chat_queue_interrupt)
     app.router.add_post("/api/chat/cancel", handle_chat_cancel)
     app.router.add_post("/api/chat/cancel/{cid}", handle_chat_cancel)
+    app.router.add_post("/api/chat/approval", handle_chat_approval)
     app.router.add_post("/api/upload", handle_upload)
+    app.router.add_post("/api/upload/chunk", handle_upload_chunk)
+    app.router.add_post("/api/upload/finish", handle_upload_finish)
     app.router.add_get("/api/files", handle_files_list)
     app.router.add_get("/api/files/preview", handle_file_preview)
     app.router.add_get("/api/files/download", handle_file_download)
@@ -28083,6 +30473,11 @@ def create_app(mcp_bridge: Any = None) -> web.Application:
     app.router.add_post("/api/files/open", handle_file_open)
     app.router.add_post("/api/translate", handle_translate)
     app.router.add_get("/api/usage", handle_usage)
+    app.router.add_get("/api/usage/conversation/{cid}", handle_usage_conversation)
+    app.router.add_get("/api/qq-drop/inbox", handle_qq_drop_inbox)
+    app.router.add_post("/api/qq-drop/delete", handle_qq_drop_delete)
+    app.router.add_post("/api/qq-drop/config", handle_qq_drop_config)
+    app.router.add_post("/api/qq-drop/push", handle_qq_drop_push)
     app.router.add_get("/api/qqbot/status", handle_qqbot_status)
     app.router.add_post("/api/qqbot/switch-model", handle_qqbot_switch)
     app.router.add_get("/api/qqbot/qrcode", handle_qqbot_qrcode)

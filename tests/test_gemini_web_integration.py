@@ -182,6 +182,12 @@ class GeminiWebPureUnitTests(unittest.TestCase):
         self.assertTrue(srv._is_valid_gemini_web_conv_url("https://gemini.google.com/u/1/app/conv_abc12345"))
         self.assertTrue(srv._is_valid_gemini_web_conv_url("https://gemini.google.com/u/0/app/a1b2c3d4e5?hl=zh"))
 
+    def test_gemini_web_poll_interval_and_approval_stage(self) -> None:
+        self.assertLessEqual(srv._GEMINI_WEB_POLL_INTERVAL_SEC, 0.5)
+        self.assertGreaterEqual(srv._GEMINI_WEB_POLL_INTERVAL_SEC, 0.1)
+        self.assertIn("awaiting_approval", srv._GEMINI_WEB_STAGE_LABELS)
+        self.assertEqual(srv._GEMINI_WEB_VALID_APPROVAL_DECISIONS, frozenset({"allow", "always_allow", "deny"}))
+
 
 class GeminiWebServerIntegrationTests(AioHTTPTestCase):
     """End-to-end aiohttp TestClient integration tests against isolated temp state."""
@@ -586,6 +592,7 @@ class GeminiWebServerIntegrationTests(AioHTTPTestCase):
                 p1 = run_payloads[0]
                 self.assertEqual(p1["wait"], False)
                 self.assertEqual(p1["keep_conversation"], True)
+                self.assertEqual(p1["interactive_approval"], True)
                 self.assertEqual(p1["source"], "mobile_web_chat")
                 self.assertEqual(p1["conversation_policy"], "fresh")
                 self.assertEqual(p1["mode"], "task")
@@ -626,6 +633,7 @@ class GeminiWebServerIntegrationTests(AioHTTPTestCase):
                 self.assertEqual(len(run_payloads), 2)
                 p2 = run_payloads[1]
                 self.assertEqual(p2["conversation_policy"], "continue")
+                self.assertEqual(p2["interactive_approval"], True)
                 self.assertEqual(p2["continue_task_id"], "task_gw_001")
                 self.assertEqual(p2["continue_conv_url"], "https://gemini.google.com/u/1/app/conv_abc12345")
                 self.assertEqual(p2["mode"], "chat")
@@ -1058,6 +1066,450 @@ class GeminiWebServerIntegrationTests(AioHTTPTestCase):
         )
         self.assertEqual(r_del.status, 200)
         self.assertTrue((await r_del.json())["ok"])
+
+    # ------------------------------------------------------------------
+    # 7. Interactive MCP approval bridge (dispatch -> WS -> hydration ->
+    #    POST /api/chat/approval -> sequential approvals -> resolve -> done)
+    # ------------------------------------------------------------------
+    async def test_gemini_web_interactive_approval_end_to_end(self) -> None:
+        # 1) Unauthenticated request must return 401 with standard API CORS
+        r_unauth = await self.client.post(
+            "/api/chat/approval",
+            json={"conversation_id": "conv_unauth_1", "approval_id": "appr_1", "decision": "allow"},
+        )
+        self.assertEqual(r_unauth.status, 401)
+        self.assertEqual(r_unauth.headers.get("Access-Control-Allow-Origin"), "*")
+
+        # 2) Input validation & no-active-run errors
+        r_bad_cid = await self.client.post(
+            "/api/chat/approval",
+            headers=self._auth_headers(),
+            json={"conversation_id": "../bad", "approval_id": "appr_1", "decision": "allow"},
+        )
+        self.assertEqual(r_bad_cid.status, 400)
+        self.assertEqual((await r_bad_cid.json())["error_code"], "INVALID_CID")
+
+        r_bad_dec = await self.client.post(
+            "/api/chat/approval",
+            headers=self._auth_headers(),
+            json={"conversation_id": "valid_cid_1234", "approval_id": "appr_1", "decision": "auto_bypass"},
+        )
+        self.assertEqual(r_bad_dec.status, 400)
+        self.assertEqual((await r_bad_dec.json())["error_code"], "INVALID_DECISION")
+
+        r_no_run = await self.client.post(
+            "/api/chat/approval",
+            headers=self._auth_headers(),
+            json={"conversation_id": "valid_cid_1234", "approval_id": "appr_1", "decision": "allow"},
+        )
+        self.assertEqual(r_no_run.status, 404)
+        self.assertEqual((await r_no_run.json())["error_code"], "NO_ACTIVE_RUN")
+
+        # 3) Full interactive lifecycle with two sequential MCP approval prompts
+        appr_1 = {
+            "approval_id": "appr_1_a1b2c3d4",
+            "task_id": "task_int_appr_1",
+            "tool_name": "workspace_snapshot",
+            "prompt_text": "允许 AntigravityLocal 读取工作区快照？",
+            "buttons": [
+                {"action": "allow", "label": "允许一次"},
+                {"action": "always_allow", "label": "始终允许"},
+                {"action": "deny", "label": "拒绝"},
+            ],
+            "reason": "turn_paired_buttons",
+            "detected_at": 1765702020.123,
+            "expires_at": 1765702320.123,
+            "timeout_s": 300,
+        }
+        appr_2 = {
+            "approval_id": "appr_2_e5f60718",
+            "task_id": "task_int_appr_1",
+            "tool_name": "safe_patch",
+            "prompt_text": "允许 AntigravityLocal 应用代码补丁？",
+            "buttons": [
+                {"action": "allow", "label": "允许一次"},
+                {"action": "always_allow", "label": "始终允许"},
+                {"action": "deny", "label": "拒绝"},
+            ],
+            "reason": "turn_paired_buttons",
+            "detected_at": 1765702050.456,
+            "expires_at": 1765702350.456,
+            "timeout_s": 300,
+        }
+
+        state_box: dict[str, Any] = {
+            "phase": "await_1",
+            "run_payloads": [],
+            "approval_posts": [],
+            "simulate_503": False,
+        }
+
+        def _fake_interactive_offload(
+            method: str, path: str, payload: dict[str, Any] | None = None, **kwargs: Any
+        ) -> tuple[int, dict[str, Any]]:
+            if method == "POST" and path == "/api/tasks/run":
+                assert isinstance(payload, dict)
+                state_box["run_payloads"].append(dict(payload))
+                return 200, {"ok": True, "task_id": "task_int_appr_1", "status": "queued"}
+            if method == "GET" and path == "/api/tasks/task_int_appr_1":
+                ph = state_box["phase"]
+                if ph == "await_1":
+                    return 200, {
+                        "ok": True,
+                        "task_id": "task_int_appr_1",
+                        "status": "running",
+                        "stage": "awaiting_approval",
+                        "elapsed_s": 1.0,
+                        "partial_text": "正在调用工作区快照…",
+                        "pending_approval": dict(appr_1),
+                        "conv_url": "https://gemini.google.com/u/1/app/conv_appr_999",
+                    }
+                if ph == "between":
+                    return 200, {
+                        "ok": True,
+                        "task_id": "task_int_appr_1",
+                        "status": "running",
+                        "stage": "generating",
+                        "elapsed_s": 2.0,
+                        "partial_text": "快照完成，准备修补文件…",
+                        "pending_approval": None,
+                        "conv_url": "https://gemini.google.com/u/1/app/conv_appr_999",
+                    }
+                if ph == "await_2":
+                    return 200, {
+                        "ok": True,
+                        "task_id": "task_int_appr_1",
+                        "status": "running",
+                        "stage": "awaiting_approval",
+                        "elapsed_s": 3.0,
+                        "partial_text": "快照完成，准备修补文件…",
+                        "pending_approval": dict(appr_2),
+                        "conv_url": "https://gemini.google.com/u/1/app/conv_appr_999",
+                    }
+                return 200, {
+                    "ok": True,
+                    "task_id": "task_int_appr_1",
+                    "status": "ok",
+                    "stage": "done",
+                    "elapsed_s": 4.2,
+                    "partial_text": "两步 MCP 审批均已处理，任务完成。",
+                    "reply": "两步 MCP 审批均已处理，任务完成。",
+                    "pending_approval": None,
+                    "conv_url": "https://gemini.google.com/u/1/app/conv_appr_999",
+                }
+            if method == "POST" and path == "/api/tasks/task_int_appr_1/approval":
+                if state_box["simulate_503"]:
+                    return 503, {"ok": False, "error": "daemon unreachable"}
+                assert isinstance(payload, dict)
+                state_box["approval_posts"].append(dict(payload))
+                aid = str(payload.get("approval_id") or "")
+                dec = str(payload.get("decision") or "")
+                ph = state_box["phase"]
+                expected_id = appr_1["approval_id"] if ph == "await_1" else (appr_2["approval_id"] if ph == "await_2" else "")
+                if not expected_id:
+                    return 409, {"ok": False, "error": "no pending approval", "error_code": "NO_PENDING_APPROVAL"}
+                if aid and aid != expected_id:
+                    return 409, {"ok": False, "error": "approval_id mismatch", "error_code": "APPROVAL_ID_MISMATCH"}
+                if ph == "await_1":
+                    state_box["phase"] = "between"
+                elif ph == "await_2":
+                    state_box["phase"] = "done"
+                return 200, {
+                    "ok": True,
+                    "task_id": "task_int_appr_1",
+                    "approval_id": expected_id,
+                    "decision": dec,
+                }
+            return 404, {"ok": False, "error": "not found"}
+
+        async with self.client.ws_connect(f"/ws?token={self._token}") as ws:
+            with (
+                mock.patch.object(srv, "_ensure_offload_daemon_running", return_value=(True, "")),
+                mock.patch.object(srv, "_offload_request_json", side_effect=_fake_interactive_offload),
+            ):
+                r_send = await self.client.post(
+                    "/api/chat/send",
+                    headers=self._auth_headers(),
+                    json={
+                        "conversation_id": "__new__",
+                        "prompt": "读取快照并修复 hello.py",
+                        "model": "gemini-web:task:4-neon",
+                        "gemini_web_use_mcp": True,
+                    },
+                )
+                self.assertEqual(r_send.status, 200)
+                send_d = await r_send.json()
+                cid = send_d["conversation_id"]
+                run_id = send_d["run_id"]
+
+                # Wait for first run_approval_required WS event
+                req_ev_1 = None
+                for _ in range(40):
+                    msg = await asyncio.wait_for(ws.receive(), timeout=3.0)
+                    if msg.type == WSMsgType.TEXT:
+                        ev = json.loads(msg.data)
+                        if ev.get("type") == "run_approval_required" and ev.get("conversation_id") == cid:
+                            req_ev_1 = ev
+                            break
+                self.assertIsNotNone(req_ev_1)
+                assert req_ev_1 is not None
+                self.assertEqual(req_ev_1["run_id"], run_id)
+                self.assertEqual(req_ev_1["offload_task_id"], "task_int_appr_1")
+                self.assertEqual(req_ev_1["provider"], "gemini_web")
+                self.assertEqual(req_ev_1["approval"]["approval_id"], appr_1["approval_id"])
+                self.assertEqual(req_ev_1["approval"]["tool_name"], "workspace_snapshot")
+                self.assertEqual(len(req_ev_1["approval"]["buttons"]), 3)
+
+                # Verify interactive_approval=True was dispatched to 18796
+                self.assertEqual(len(state_box["run_payloads"]), 1)
+                self.assertTrue(state_box["run_payloads"][0]["interactive_approval"])
+
+                # Verify reload hydration via GET /api/conversations/{cid}
+                r_det = await self.client.get(f"/api/conversations/{cid}", headers=self._auth_headers())
+                self.assertEqual(r_det.status, 200)
+                conv_det = (await r_det.json())["conversation"]
+                self.assertIsNotNone(conv_det["activeRun"])
+                self.assertEqual(conv_det["activeRun"]["pending_approval"]["approval_id"], appr_1["approval_id"])
+                self.assertEqual(conv_det["pending_approval"]["approval_id"], appr_1["approval_id"])
+                self.assertEqual(conv_det["activeRun"]["stage"], "awaiting_approval")
+
+                # Verify WS reconnect hydration (hello + run_sync include pending_approval)
+                async with self.client.ws_connect(f"/ws?token={self._token}") as ws2:
+                    hello_msg = json.loads((await asyncio.wait_for(ws2.receive(), timeout=2.0)).data)
+                    self.assertEqual(hello_msg["type"], "hello")
+                    ar_hits = [a for a in hello_msg["active_runs"] if a.get("conversation_id") == cid]
+                    self.assertEqual(len(ar_hits), 1)
+                    self.assertEqual(ar_hits[0]["pending_approval"]["approval_id"], appr_1["approval_id"])
+                    sync_msg = json.loads((await asyncio.wait_for(ws2.receive(), timeout=2.0)).data)
+                    self.assertEqual(sync_msg["type"], "run_sync")
+                    self.assertEqual(sync_msg["pending_approval"]["approval_id"], appr_1["approval_id"])
+
+                # Test 502 error handling when 18796 is temporarily unreachable
+                state_box["simulate_503"] = True
+                r_502 = await self.client.post(
+                    "/api/chat/approval",
+                    headers=self._auth_headers(),
+                    json={"conversation_id": cid, "approval_id": appr_1["approval_id"], "decision": "allow"},
+                )
+                self.assertEqual(r_502.status, 502)
+                self.assertEqual((await r_502.json())["error_code"], "DAEMON_OFFLINE")
+                state_box["simulate_503"] = False
+
+                # Test 409 mismatch pass-through
+                r_409 = await self.client.post(
+                    "/api/chat/approval",
+                    headers=self._auth_headers(),
+                    json={"conversation_id": cid, "approval_id": "appr_wrong", "decision": "allow"},
+                )
+                self.assertEqual(r_409.status, 409)
+                self.assertEqual((await r_409.json())["error_code"], "APPROVAL_ID_MISMATCH")
+
+                # Submit approval #1 ("allow")
+                r_ap1 = await self.client.post(
+                    "/api/chat/approval",
+                    headers=self._auth_headers(),
+                    json={"conversation_id": cid, "approval_id": appr_1["approval_id"], "decision": "allow"},
+                )
+                self.assertEqual(r_ap1.status, 200)
+                ap1_d = await r_ap1.json()
+                self.assertTrue(ap1_d["ok"])
+                self.assertEqual(ap1_d["decision"], "allow")
+                self.assertEqual(ap1_d["approval_id"], appr_1["approval_id"])
+                self.assertEqual(ap1_d["offload_task_id"], "task_int_appr_1")
+
+                # Wait for run_approval_resolved for approval #1
+                res_ev_1 = None
+                for _ in range(40):
+                    msg = await asyncio.wait_for(ws.receive(), timeout=3.0)
+                    if msg.type == WSMsgType.TEXT:
+                        ev = json.loads(msg.data)
+                        if ev.get("type") == "run_approval_resolved" and ev.get("conversation_id") == cid:
+                            res_ev_1 = ev
+                            break
+                self.assertIsNotNone(res_ev_1)
+                assert res_ev_1 is not None
+                self.assertEqual(res_ev_1["approval_id"], appr_1["approval_id"])
+
+                # Trigger second sequential approval in same turn
+                state_box["phase"] = "await_2"
+                req_ev_2 = None
+                for _ in range(40):
+                    msg = await asyncio.wait_for(ws.receive(), timeout=3.0)
+                    if msg.type == WSMsgType.TEXT:
+                        ev = json.loads(msg.data)
+                        if ev.get("type") == "run_approval_required" and ev.get("conversation_id") == cid:
+                            req_ev_2 = ev
+                            break
+                self.assertIsNotNone(req_ev_2)
+                assert req_ev_2 is not None
+                self.assertEqual(req_ev_2["approval"]["approval_id"], appr_2["approval_id"])
+                self.assertEqual(req_ev_2["approval"]["tool_name"], "safe_patch")
+
+                # Submit approval #2 ("always_allow") -> transitions straight to done
+                r_ap2 = await self.client.post(
+                    "/api/chat/approval",
+                    headers=self._auth_headers(),
+                    json={"conversation_id": cid, "approval_id": appr_2["approval_id"], "decision": "always_allow"},
+                )
+                self.assertEqual(r_ap2.status, 200)
+                self.assertEqual((await r_ap2.json())["decision"], "always_allow")
+
+                # Collect remaining events until run_done; verify resolved #2 arrives BEFORE run_done
+                tail_events: list[dict[str, Any]] = []
+                for _ in range(40):
+                    msg = await asyncio.wait_for(ws.receive(), timeout=3.0)
+                    if msg.type == WSMsgType.TEXT:
+                        ev = json.loads(msg.data)
+                        if ev.get("conversation_id") == cid:
+                            tail_events.append(ev)
+                            if ev.get("type") == "run_done":
+                                break
+                tail_types = [e.get("type") for e in tail_events]
+                self.assertIn("run_approval_resolved", tail_types)
+                self.assertIn("run_done", tail_types)
+                res_idx = tail_types.index("run_approval_resolved")
+                done_idx = tail_types.index("run_done")
+                self.assertLess(res_idx, done_idx)
+                self.assertEqual(tail_events[res_idx]["approval_id"], appr_2["approval_id"])
+                self.assertEqual(tail_events[done_idx]["response"], "两步 MCP 审批均已处理，任务完成。")
+
+                # After completion, pending_approval must be cleared
+                r_det_after = await self.client.get(f"/api/conversations/{cid}", headers=self._auth_headers())
+                self.assertEqual(r_det_after.status, 200)
+                conv_after = (await r_det_after.json())["conversation"]
+                self.assertIsNone(conv_after["activeRun"])
+                self.assertIsNone(conv_after["pending_approval"])
+
+    async def test_gemini_web_interactive_approval_deny_and_direct_switch(self) -> None:
+        # 1) Non-gemini_web active run must return 400 NOT_GEMINI_WEB_RUN
+        fake_cli_cid = "cli_active_conv_01"
+        with srv._ACTIVE_RUNS_LOCK:
+            srv._ACTIVE_RUNS[fake_cli_cid] = {
+                "run_id": "run_cli_1",
+                "cid": fake_cli_cid,
+                "display_cid": fake_cli_cid,
+                "provider": "antigravity",
+                "running": True,
+            }
+        try:
+            r_non_gw = await self.client.post(
+                "/api/chat/approval",
+                headers=self._auth_headers(),
+                json={"conversation_id": fake_cli_cid, "approval_id": "appr_x", "decision": "deny"},
+            )
+            self.assertEqual(r_non_gw.status, 400)
+            self.assertEqual((await r_non_gw.json())["error_code"], "NOT_GEMINI_WEB_RUN")
+        finally:
+            with srv._ACTIVE_RUNS_LOCK:
+                srv._ACTIVE_RUNS.pop(fake_cli_cid, None)
+
+        # 2) Direct approval switch (appr_a -> appr_b without intermediate null) + deny decision
+        appr_a = {
+            "approval_id": "appr_a_1111",
+            "task_id": "task_deny_1",
+            "tool_name": "read_file",
+            "prompt_text": "允许读取？",
+            "buttons": [{"action": "allow", "label": "允许一次"}, {"action": "deny", "label": "拒绝"}],
+        }
+        appr_b = {
+            "approval_id": "appr_b_2222",
+            "task_id": "task_deny_1",
+            "tool_name": "run_cmd",
+            "prompt_text": "允许执行？",
+            "buttons": [{"action": "allow", "label": "允许一次"}, {"action": "deny", "label": "拒绝"}],
+        }
+        st: dict[str, Any] = {"phase": "a", "decisions": []}
+
+        def _fake_deny_flow(
+            method: str, path: str, payload: dict[str, Any] | None = None, **kwargs: Any
+        ) -> tuple[int, dict[str, Any]]:
+            if method == "POST" and path == "/api/tasks/run":
+                return 200, {"ok": True, "task_id": "task_deny_1", "status": "queued"}
+            if method == "GET" and path == "/api/tasks/task_deny_1":
+                if st["phase"] == "a":
+                    return 200, {"ok": True, "task_id": "task_deny_1", "status": "running", "stage": "awaiting_approval", "pending_approval": dict(appr_a)}
+                if st["phase"] == "b":
+                    return 200, {"ok": True, "task_id": "task_deny_1", "status": "running", "stage": "awaiting_approval", "pending_approval": dict(appr_b)}
+                return 200, {"ok": True, "task_id": "task_deny_1", "status": "ok", "stage": "done", "pending_approval": None, "reply": "用户已拒绝该工具调用，已优雅结束。"}
+            if method == "POST" and path == "/api/tasks/task_deny_1/approval":
+                assert isinstance(payload, dict)
+                st["decisions"].append(dict(payload))
+                if st["phase"] == "a":
+                    st["phase"] = "b"
+                    return 200, {"ok": True, "task_id": "task_deny_1", "approval_id": "appr_a_1111", "decision": payload["decision"]}
+                st["phase"] = "done"
+                return 200, {"ok": True, "task_id": "task_deny_1", "approval_id": "appr_b_2222", "decision": payload["decision"]}
+            return 404, {"ok": False}
+
+        async with self.client.ws_connect(f"/ws?token={self._token}") as ws:
+            with (
+                mock.patch.object(srv, "_ensure_offload_daemon_running", return_value=(True, "")),
+                mock.patch.object(srv, "_offload_request_json", side_effect=_fake_deny_flow),
+            ):
+                r_s = await self.client.post(
+                    "/api/chat/send",
+                    headers=self._auth_headers(),
+                    json={"conversation_id": "__new__", "prompt": "测试拒绝", "model": "gemini-web:task:4-neon"},
+                )
+                self.assertEqual(r_s.status, 200)
+                cid = (await r_s.json())["conversation_id"]
+
+                # Wait for appr_a
+                for _ in range(30):
+                    ev = json.loads((await asyncio.wait_for(ws.receive(), timeout=3.0)).data)
+                    if ev.get("type") == "run_approval_required" and ev.get("conversation_id") == cid:
+                        self.assertEqual(ev["approval"]["approval_id"], "appr_a_1111")
+                        break
+
+                # Approve a (omitting approval_id -> auto-uses current active run pending_approval id) -> switches directly to appr_b
+                r_1 = await self.client.post(
+                    "/api/chat/approval",
+                    headers=self._auth_headers(),
+                    json={"conversation_id": cid, "decision": "allow"},
+                )
+                self.assertEqual(r_1.status, 200)
+                self.assertEqual((await r_1.json())["approval_id"], "appr_a_1111")
+
+                # Expect resolved(appr_a) followed by required(appr_b)
+                seen_a_res = False
+                seen_b_req = False
+                for _ in range(30):
+                    ev = json.loads((await asyncio.wait_for(ws.receive(), timeout=3.0)).data)
+                    if ev.get("conversation_id") != cid:
+                        continue
+                    if ev.get("type") == "run_approval_resolved" and ev.get("approval_id") == "appr_a_1111":
+                        seen_a_res = True
+                    elif ev.get("type") == "run_approval_required" and ev.get("approval", {}).get("approval_id") == "appr_b_2222":
+                        self.assertTrue(seen_a_res)
+                        seen_b_req = True
+                        break
+                self.assertTrue(seen_a_res and seen_b_req)
+
+                # Deny b -> graceful done
+                r_2 = await self.client.post(
+                    "/api/chat/approval",
+                    headers=self._auth_headers(),
+                    json={"conversation_id": cid, "approval_id": "appr_b_2222", "decision": "deny"},
+                )
+                self.assertEqual(r_2.status, 200)
+                self.assertEqual((await r_2.json())["decision"], "deny")
+
+                done_ev = None
+                for _ in range(30):
+                    ev = json.loads((await asyncio.wait_for(ws.receive(), timeout=3.0)).data)
+                    if ev.get("type") == "run_done" and ev.get("conversation_id") == cid:
+                        done_ev = ev
+                        break
+                self.assertIsNotNone(done_ev)
+                assert done_ev is not None
+                self.assertIn("优雅结束", done_ev["response"])
+                self.assertEqual(
+                    st["decisions"],
+                    [
+                        {"decision": "allow", "approval_id": "appr_a_1111"},
+                        {"decision": "deny", "approval_id": "appr_b_2222"},
+                    ],
+                )
 
 
 if __name__ == "__main__":

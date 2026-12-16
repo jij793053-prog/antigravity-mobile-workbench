@@ -19,11 +19,14 @@ import android.content.res.Configuration;
 import android.database.Cursor;
 import android.graphics.Bitmap;
 import android.graphics.BitmapFactory;
+import android.graphics.Canvas;
 import android.graphics.Color;
 import android.graphics.Insets;
+import android.graphics.Matrix;
 import android.graphics.Rect;
 import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
+import android.media.ExifInterface;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
@@ -92,8 +95,12 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
+import java.util.UUID;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.regex.Pattern;
 
 public class MainActivity extends Activity {
@@ -109,7 +116,7 @@ public class MainActivity extends Activity {
     private static final String MEDIA_THUMB_PATH = "/media-thumb";
     private static final String MEDIA_FULL_PATH = "/media-full";
     private static final String OFFICIAL_WEB_URL = "https://antigravity.google";
-    private static final String APP_VERSION_NAME = "1.9.21";
+    private static final String APP_VERSION_NAME = "1.9.24";
     private static final int FILE_CHOOSER_REQUEST_CODE = 1001;
     private static final int QR_SCAN_REQUEST_CODE = 1002;
     private static final int SAVE_FILE_REQUEST_CODE = 1003;
@@ -121,6 +128,25 @@ public class MainActivity extends Activity {
     private static final int MAX_APK_UPDATE_REDIRECTS = 3;
     private static final String DEFAULT_UPDATE_APK_NAME = "Antigravity-Mobile-Update.apk";
     private static final Pattern SAFE_UPDATE_APK_NAME = Pattern.compile("^[A-Za-z0-9._-]+\\.apk$");
+
+    private static final long NATIVE_UPLOAD_CHUNK_THRESHOLD_BYTES = 512L * 1024L;
+    private static final int NATIVE_UPLOAD_CHUNK_SIZE_BYTES = 256 * 1024;
+    private static final int NATIVE_UPLOAD_MAX_CHUNK_SIZE_BYTES = 2 * 1024 * 1024;
+    private static final int NATIVE_UPLOAD_MAX_CHUNKS = 512;
+    private static final int NATIVE_UPLOAD_STREAM_BUFFER_BYTES = 16 * 1024;
+    private static final long NATIVE_UPLOAD_COMPRESS_THRESHOLD_BYTES = 350L * 1024L;
+    private static final int NATIVE_UPLOAD_DEFAULT_MAX_EDGE = 2048;
+    private static final int NATIVE_UPLOAD_DEFAULT_QUALITY = 85;
+    private static final long NATIVE_UPLOAD_PROGRESS_INTERVAL_MS = 150L;
+    private static final String NATIVE_UPLOAD_CANCELLED_ERROR = "__CANCELLED__";
+
+    private final ConcurrentHashMap<String, MediaUploadWorker> activeMediaUploads = new ConcurrentHashMap<>();
+    private final Object imageCompressLock = new Object();
+    private final ExecutorService uploadExecutor = Executors.newFixedThreadPool(2, r -> {
+        Thread t = new Thread(r, "AgyUploadMedia");
+        t.setDaemon(true);
+        return t;
+    });
 
     private volatile String pendingSaveUrl = null;
     private volatile String pendingSaveFilename = null;
@@ -370,7 +396,9 @@ public class MainActivity extends Activity {
         }
         updateCancelRequested = true;
         disconnectActiveUpdateConnAsync();
+        cancelAllNativeUploads();
         updateExecutor.shutdownNow();
+        uploadExecutor.shutdownNow();
         hapticExecutor.shutdownNow();
         mediaThumbCache.evictAll();
         if (filePathCallback != null) {
@@ -1789,13 +1817,91 @@ public class MainActivity extends Activity {
             String filename,
             String uploadUrl,
             String token,
-            String cbId) {
-        new Thread(new MediaUploadWorker(this, mediaId, filename, uploadUrl, token, cbId), "AgyUploadMedia").start();
+            String cbId,
+            boolean compress,
+            int maxEdge,
+            int quality,
+            boolean useChunked) {
+        if (uploadExecutor.isShutdown()) {
+            deliverNativeUploadDone(cbId, "", "应用正在退出");
+            return;
+        }
+        String mapKey = (cbId != null && !cbId.isEmpty()) ? cbId : ("native_" + System.nanoTime());
+        MediaUploadWorker worker = new MediaUploadWorker(
+                this,
+                mediaId,
+                filename,
+                uploadUrl,
+                token,
+                cbId,
+                mapKey,
+                compress,
+                maxEdge,
+                quality,
+                useChunked);
+        MediaUploadWorker prev = activeMediaUploads.put(mapKey, worker);
+        if (prev != null) {
+            prev.cancel(false);
+        }
+        try {
+            uploadExecutor.execute(worker);
+        } catch (Throwable t) {
+            activeMediaUploads.remove(mapKey, worker);
+            deliverNativeUploadDone(cbId, "", "无法启动上传任务");
+        }
+    }
+
+    private boolean cancelNativeUploadInternal(String cbId) {
+        if (cbId == null || cbId.isEmpty()) {
+            return false;
+        }
+        MediaUploadWorker worker = activeMediaUploads.remove(cbId);
+        if (worker == null) {
+            return false;
+        }
+        worker.cancel(true);
+        return true;
+    }
+
+    private void cancelAllNativeUploads() {
+        List<MediaUploadWorker> snapshot = new ArrayList<>(activeMediaUploads.values());
+        activeMediaUploads.clear();
+        for (MediaUploadWorker worker : snapshot) {
+            if (worker != null) {
+                worker.cancel(false);
+            }
+        }
+    }
+
+    private void deliverNativeUploadProgress(
+            String cbId,
+            long uploadedBytes,
+            long totalBytes,
+            long speedBps,
+            String stage) {
+        final long safeUploaded = Math.max(0L, uploadedBytes);
+        final long safeTotal = Math.max(0L, totalBytes);
+        final long safeSpeed = Math.max(0L, speedBps);
+        final String safeStage = (stage != null && !stage.isEmpty()) ? stage : "uploading";
+        mainHandler.post(() -> {
+            if (webView == null || inOfficialWebMode || isDestroyed()) {
+                return;
+            }
+            String js = "if (typeof window.__onNativeUploadProgress === 'function') {"
+                    + "window.__onNativeUploadProgress("
+                    + JSONObject.quote(cbId != null ? cbId : "") + ","
+                    + safeUploaded + ","
+                    + safeTotal + ","
+                    + safeSpeed + ","
+                    + JSONObject.quote(safeStage)
+                    + ");}";
+            webView.evaluateJavascript(js, null);
+        });
     }
 
     private void deliverNativeUploadDone(String cbId, String responseJson, String errorMsg) {
         mainHandler.post(() -> {
-            if (webView == null || inOfficialWebMode) {
+            if (webView == null || inOfficialWebMode || isDestroyed()) {
                 return;
             }
             String js = "if (typeof window.__onNativeUploadDone === 'function') {"
@@ -1808,13 +1914,140 @@ public class MainActivity extends Activity {
         });
     }
 
+    private static final class UploadCancelledException extends IOException {
+        UploadCancelledException() {
+            super(NATIVE_UPLOAD_CANCELLED_ERROR);
+        }
+    }
+
+    private static final class UploadPayload {
+        final byte[] bytes;
+        final Uri contentUri;
+        final long totalSize;
+        final String filename;
+        final String mime;
+
+        UploadPayload(byte[] bytes, Uri contentUri, long totalSize, String filename, String mime) {
+            this.bytes = bytes;
+            this.contentUri = contentUri;
+            this.totalSize = totalSize;
+            this.filename = filename;
+            this.mime = mime;
+        }
+
+        InputStream openStream(ContentResolver cr) throws IOException {
+            if (bytes != null) {
+                return new ByteArrayInputStream(bytes);
+            }
+            InputStream in = cr.openInputStream(contentUri);
+            if (in == null) {
+                throw new IOException("无法读取原图文件");
+            }
+            return in;
+        }
+    }
+
+    private static final class UploadProgressTracker {
+        private final MediaUploadWorker worker;
+        private long startElapsedMs = 0L;
+        private long lastEmitElapsedMs = 0L;
+        private long lastSampleElapsedMs = 0L;
+        private long lastSampleWireBytes = 0L;
+        private long totalWireBytes = 0L;
+        private double ewmaBps = -1.0;
+        private String currentStage = "";
+
+        UploadProgressTracker(MediaUploadWorker worker) {
+            this.worker = worker;
+        }
+
+        void emitStage(String stage, long uploadedBytes, long totalBytes) {
+            if (worker.isCancelledOrDone()) {
+                return;
+            }
+            long now = SystemClock.elapsedRealtime();
+            if ("uploading".equals(stage) && !"uploading".equals(currentStage)) {
+                startElapsedMs = now;
+                lastSampleElapsedMs = now;
+                lastSampleWireBytes = 0L;
+                totalWireBytes = 0L;
+                ewmaBps = -1.0;
+            }
+            currentStage = stage;
+            lastEmitElapsedMs = now;
+            long speed = ("uploading".equals(stage) || "finishing".equals(stage))
+                    ? Math.max(0L, Math.round(ewmaBps > 0.0 ? ewmaBps : 0.0))
+                    : 0L;
+            worker.emitProgress(uploadedBytes, totalBytes, speed, stage);
+        }
+
+        void onBytesWritten(long logicalUploaded, long totalBytes, int deltaWireBytes, boolean force) {
+            if (worker.isCancelledOrDone()) {
+                return;
+            }
+            long now = SystemClock.elapsedRealtime();
+            if (startElapsedMs == 0L) {
+                startElapsedMs = now;
+                lastSampleElapsedMs = now;
+                lastEmitElapsedMs = now;
+            }
+            if (deltaWireBytes > 0) {
+                totalWireBytes += deltaWireBytes;
+            }
+            long sampleDt = now - lastSampleElapsedMs;
+            if (sampleDt >= NATIVE_UPLOAD_PROGRESS_INTERVAL_MS || (force && sampleDt > 0L)) {
+                long dWire = Math.max(0L, totalWireBytes - lastSampleWireBytes);
+                double instBps = ((double) dWire * 1000.0) / (double) Math.max(1L, sampleDt);
+                if (ewmaBps < 0.0) {
+                    long totalElapsed = Math.max(NATIVE_UPLOAD_PROGRESS_INTERVAL_MS, now - startElapsedMs);
+                    ewmaBps = ((double) totalWireBytes * 1000.0) / (double) totalElapsed;
+                } else {
+                    ewmaBps = 0.35 * instBps + 0.65 * ewmaBps;
+                }
+                lastSampleElapsedMs = now;
+                lastSampleWireBytes = totalWireBytes;
+            } else if (force && ewmaBps < 0.0 && totalWireBytes > 0L) {
+                long totalElapsed = Math.max(1L, now - startElapsedMs);
+                ewmaBps = ((double) totalWireBytes * 1000.0) / (double) totalElapsed;
+            }
+
+            boolean completed = (totalBytes > 0L && logicalUploaded >= totalBytes);
+            long emitDt = now - lastEmitElapsedMs;
+            if (force || completed || emitDt >= NATIVE_UPLOAD_PROGRESS_INTERVAL_MS) {
+                lastEmitElapsedMs = now;
+                currentStage = "uploading";
+                long clampedUploaded = (totalBytes > 0L)
+                        ? Math.min(logicalUploaded, totalBytes)
+                        : Math.max(0L, logicalUploaded);
+                long speed = Math.max(0L, Math.round(ewmaBps > 0.0 ? ewmaBps : 0.0));
+                worker.emitProgress(clampedUploaded, Math.max(0L, totalBytes), speed, "uploading");
+            }
+        }
+    }
+
     private static final class MediaUploadWorker implements Runnable {
+        private static final int CHUNKED_DONE = 0;
+        private static final int CHUNKED_FALLBACK_SINGLE = 1;
+        private static final int CHUNKED_CANCELLED = 2;
+        private static final int CHUNKED_FAILED = 3;
+
         private final MainActivity activity;
         private final long mediaId;
         private final String filename;
         private final String uploadUrl;
         private final String token;
         private final String cbId;
+        private final String mapKey;
+        private final boolean compress;
+        private final int maxEdge;
+        private final int quality;
+        private final boolean useChunked;
+
+        private final AtomicBoolean cancelled = new AtomicBoolean(false);
+        private final AtomicBoolean doneDelivered = new AtomicBoolean(false);
+        private final AtomicReference<HttpURLConnection> activeConn = new AtomicReference<>(null);
+        private final AtomicReference<Thread> workerThread = new AtomicReference<>(null);
+        private String lastChunkedError = "上传失败";
 
         MediaUploadWorker(
                 MainActivity activity,
@@ -1822,17 +2055,77 @@ public class MainActivity extends Activity {
                 String filename,
                 String uploadUrl,
                 String token,
-                String cbId) {
+                String cbId,
+                String mapKey,
+                boolean compress,
+                int maxEdge,
+                int quality,
+                boolean useChunked) {
             this.activity = activity;
             this.mediaId = mediaId;
             this.filename = filename;
             this.uploadUrl = uploadUrl;
             this.token = token;
             this.cbId = cbId;
+            this.mapKey = mapKey;
+            this.compress = compress;
+            this.maxEdge = (maxEdge <= 0)
+                    ? NATIVE_UPLOAD_DEFAULT_MAX_EDGE
+                    : Math.max(256, Math.min(maxEdge, 8192));
+            this.quality = (quality <= 0)
+                    ? NATIVE_UPLOAD_DEFAULT_QUALITY
+                    : Math.max(60, Math.min(95, quality));
+            this.useChunked = useChunked;
+        }
+
+        boolean isCancelled() {
+            return cancelled.get() || Thread.currentThread().isInterrupted();
+        }
+
+        boolean isCancelledOrDone() {
+            return cancelled.get() || doneDelivered.get();
+        }
+
+        void emitProgress(long uploadedBytes, long totalBytes, long speedBps, String stage) {
+            if (isCancelledOrDone()) {
+                return;
+            }
+            activity.deliverNativeUploadProgress(cbId, uploadedBytes, totalBytes, speedBps, stage);
+        }
+
+        private void deliverDoneOnce(String responseJson, String errorMsg) {
+            if (doneDelivered.compareAndSet(false, true)) {
+                activity.deliverNativeUploadDone(cbId, responseJson, errorMsg);
+            }
+        }
+
+        void cancel(boolean notifyWeb) {
+            cancelled.set(true);
+            final HttpURLConnection conn = activeConn.getAndSet(null);
+            if (conn != null) {
+                Thread t = new Thread(() -> {
+                    try {
+                        conn.disconnect();
+                    } catch (Throwable ignored) {
+                    }
+                }, "AgyUploadCancel");
+                t.setDaemon(true);
+                t.start();
+            }
+            Thread wt = workerThread.get();
+            if (wt != null) {
+                wt.interrupt();
+            }
+            if (notifyWeb) {
+                deliverDoneOnce("", NATIVE_UPLOAD_CANCELLED_ERROR);
+            } else {
+                doneDelivered.set(true);
+            }
         }
 
         private long resolveContentLength(Uri contentUri) {
-            try (AssetFileDescriptor afd = activity.getContentResolver().openAssetFileDescriptor(contentUri, "r")) {
+            ContentResolver cr = activity.getContentResolver();
+            try (AssetFileDescriptor afd = cr.openAssetFileDescriptor(contentUri, "r")) {
                 if (afd != null) {
                     long len = afd.getLength();
                     if (len >= 0L) {
@@ -1841,32 +2134,694 @@ public class MainActivity extends Activity {
                 }
             } catch (Throwable ignored) {
             }
+            try (Cursor cursor = cr.query(
+                    contentUri,
+                    new String[]{MediaStore.Images.Media.SIZE},
+                    null,
+                    null,
+                    null)) {
+                if (cursor != null && cursor.moveToFirst()) {
+                    long len = cursor.getLong(0);
+                    if (len > 0L) {
+                        return len;
+                    }
+                }
+            } catch (Throwable ignored) {
+            }
             return -1L;
         }
 
-        @Override
-        public void run() {
-            Uri contentUri = ContentUris.withAppendedId(
-                    MediaStore.Images.Media.EXTERNAL_CONTENT_URI, mediaId);
-            String safeName = (filename == null || filename.trim().isEmpty())
-                    ? ("IMG_" + mediaId + ".jpg")
-                    : filename.trim().replace("\"", "_").replace("\r", "").replace("\n", "");
-            String mime = activity.getContentResolver().getType(contentUri);
-            if (mime == null || mime.trim().isEmpty()) {
-                mime = activity.guessMimeType(safeName);
+        private static String ensureJpegExtension(String name) {
+            if (name == null || name.trim().isEmpty()) {
+                return "image.jpg";
             }
-            long fileLen = resolveContentLength(contentUri);
+            int dot = name.lastIndexOf('.');
+            if (dot > 0 && dot < name.length() - 1) {
+                String ext = name.substring(dot + 1).toLowerCase(Locale.US);
+                if ("jpg".equals(ext) || "jpeg".equals(ext)) {
+                    return name;
+                }
+                return name.substring(0, dot) + ".jpg";
+            }
+            return name + ".jpg";
+        }
+
+        private static boolean isAnimatedOrGifImage(
+                ContentResolver cr,
+                Uri contentUri,
+                String mime,
+                String outMimeType,
+                String safeName) {
+            String lowerMime = mime != null ? mime.toLowerCase(Locale.US) : "";
+            String lowerOutMime = outMimeType != null ? outMimeType.toLowerCase(Locale.US) : "";
+            String lowerName = safeName != null ? safeName.toLowerCase(Locale.US) : "";
+            if ("image/gif".equals(lowerMime)
+                    || "image/gif".equals(lowerOutMime)
+                    || lowerName.endsWith(".gif")) {
+                return true;
+            }
+            try (InputStream is = cr.openInputStream(contentUri)) {
+                if (is == null) {
+                    return false;
+                }
+                byte[] head = new byte[4096];
+                int n = 0;
+                while (n < head.length) {
+                    int r = is.read(head, n, head.length - n);
+                    if (r == -1) {
+                        break;
+                    }
+                    n += r;
+                }
+                if (n >= 6
+                        && head[0] == 'G' && head[1] == 'I' && head[2] == 'F'
+                        && head[3] == '8' && (head[4] == '7' || head[4] == '9') && head[5] == 'a') {
+                    return true;
+                }
+                if (n >= 16
+                        && head[0] == 'R' && head[1] == 'I' && head[2] == 'F' && head[3] == 'F'
+                        && head[8] == 'W' && head[9] == 'E' && head[10] == 'B' && head[11] == 'P') {
+                    // Check for VP8X animation flag or ANIM chunk in WebP header
+                    if (n >= 21
+                            && head[12] == 'V' && head[13] == 'P' && head[14] == '8' && head[15] == 'X'
+                            && (head[20] & 0x02) != 0) {
+                        return true;
+                    }
+                    for (int i = 12; i <= n - 4; i++) {
+                        if (head[i] == 'A' && head[i + 1] == 'N'
+                                && head[i + 2] == 'I' && head[i + 3] == 'M') {
+                            return true;
+                        }
+                    }
+                }
+                if (n >= 24
+                        && (head[0] & 0xFF) == 0x89 && head[1] == 'P' && head[2] == 'N' && head[3] == 'G'
+                        && head[4] == 0x0D && head[5] == 0x0A && head[6] == 0x1A && head[7] == 0x0A) {
+                    int pos = 8;
+                    while (pos + 8 <= n) {
+                        int chunkLen = ((head[pos] & 0xFF) << 24)
+                                | ((head[pos + 1] & 0xFF) << 16)
+                                | ((head[pos + 2] & 0xFF) << 8)
+                                | (head[pos + 3] & 0xFF);
+                        if (chunkLen < 0) {
+                            break;
+                        }
+                        if (head[pos + 4] == 'a' && head[pos + 5] == 'c'
+                                && head[pos + 6] == 'T' && head[pos + 7] == 'L') {
+                            return true;
+                        }
+                        if ((head[pos + 4] == 'I' && head[pos + 5] == 'D'
+                                && head[pos + 6] == 'A' && head[pos + 7] == 'T')
+                                || (head[pos + 4] == 'I' && head[pos + 5] == 'E'
+                                && head[pos + 6] == 'N' && head[pos + 7] == 'D')) {
+                            break;
+                        }
+                        long nextPos = (long) pos + 12L + (long) chunkLen;
+                        if (nextPos > n || nextPos <= pos) {
+                            break;
+                        }
+                        pos = (int) nextPos;
+                    }
+                }
+            } catch (Throwable ignored) {
+            }
+            return false;
+        }
+
+        private static Matrix buildExifMatrix(int orientation) {
+            Matrix m = new Matrix();
+            switch (orientation) {
+                case ExifInterface.ORIENTATION_FLIP_HORIZONTAL:
+                    m.setScale(-1f, 1f);
+                    return m;
+                case ExifInterface.ORIENTATION_ROTATE_180:
+                    m.setRotate(180f);
+                    return m;
+                case ExifInterface.ORIENTATION_FLIP_VERTICAL:
+                    m.setRotate(180f);
+                    m.postScale(-1f, 1f);
+                    return m;
+                case ExifInterface.ORIENTATION_TRANSPOSE:
+                    m.setRotate(90f);
+                    m.postScale(-1f, 1f);
+                    return m;
+                case ExifInterface.ORIENTATION_ROTATE_90:
+                    m.setRotate(90f);
+                    return m;
+                case ExifInterface.ORIENTATION_TRANSVERSE:
+                    m.setRotate(-90f);
+                    m.postScale(-1f, 1f);
+                    return m;
+                case ExifInterface.ORIENTATION_ROTATE_270:
+                    m.setRotate(-90f);
+                    return m;
+                default:
+                    return null;
+            }
+        }
+
+        private static Bitmap decodeBitmapWithSample(ContentResolver cr, Uri contentUri, int sampleSize) {
+            int currentSample = Math.max(1, sampleSize);
+            for (int attempt = 0; attempt < 2; attempt++) {
+                BitmapFactory.Options opts = new BitmapFactory.Options();
+                opts.inJustDecodeBounds = false;
+                opts.inSampleSize = currentSample;
+                opts.inPreferredConfig = Bitmap.Config.ARGB_8888;
+                try (InputStream is = cr.openInputStream(contentUri)) {
+                    if (is == null) {
+                        return null;
+                    }
+                    return BitmapFactory.decodeStream(is, null, opts);
+                } catch (OutOfMemoryError oom) {
+                    currentSample *= 2;
+                } catch (Throwable ignored) {
+                    return null;
+                }
+            }
+            return null;
+        }
+
+        private UploadPayload prepareUploadPayload(
+                Uri contentUri,
+                String safeName,
+                String origMime,
+                long origFileSize,
+                UploadProgressTracker tracker) throws UploadCancelledException {
+            UploadPayload rawPayload = new UploadPayload(null, contentUri, origFileSize, safeName, origMime);
+            if (!compress) {
+                return rawPayload;
+            }
+            if (isCancelled()) {
+                throw new UploadCancelledException();
+            }
+
+            ContentResolver cr = activity.getContentResolver();
+            BitmapFactory.Options boundsOpts = new BitmapFactory.Options();
+            boundsOpts.inJustDecodeBounds = true;
+            try (InputStream is = cr.openInputStream(contentUri)) {
+                if (is != null) {
+                    BitmapFactory.decodeStream(is, null, boundsOpts);
+                }
+            } catch (Throwable ignored) {
+                return rawPayload;
+            }
+
+            int origW = boundsOpts.outWidth;
+            int origH = boundsOpts.outHeight;
+            if (origW <= 0 || origH <= 0) {
+                return rawPayload;
+            }
+
+            if (isAnimatedOrGifImage(cr, contentUri, origMime, boundsOpts.outMimeType, safeName)) {
+                return rawPayload;
+            }
+
+            boolean needsResize = Math.max(origW, origH) > maxEdge;
+            boolean largeFile = (origFileSize < 0L) || (origFileSize > NATIVE_UPLOAD_COMPRESS_THRESHOLD_BYTES);
+            if (!needsResize && !largeFile) {
+                return rawPayload;
+            }
+
+            tracker.emitStage("preparing", 0L, Math.max(0L, origFileSize));
+
+            synchronized (activity.imageCompressLock) {
+                if (isCancelled()) {
+                    throw new UploadCancelledException();
+                }
+
+                int exifOrientation = ExifInterface.ORIENTATION_NORMAL;
+                try (InputStream exifIn = cr.openInputStream(contentUri)) {
+                    if (exifIn != null) {
+                        ExifInterface exif = new ExifInterface(exifIn);
+                        exifOrientation = exif.getAttributeInt(
+                                ExifInterface.TAG_ORIENTATION,
+                                ExifInterface.ORIENTATION_NORMAL);
+                    }
+                } catch (Throwable ignored) {
+                    exifOrientation = ExifInterface.ORIENTATION_NORMAL;
+                }
+
+                int sampleSize = 1;
+                int halfW = origW / 2;
+                int halfH = origH / 2;
+                while ((halfW / sampleSize) >= maxEdge || (halfH / sampleSize) >= maxEdge) {
+                    sampleSize *= 2;
+                }
+
+                Bitmap decoded = null;
+                Bitmap transformed = null;
+                Bitmap jpegInput = null;
+                try {
+                    decoded = decodeBitmapWithSample(cr, contentUri, sampleSize);
+                    if (decoded == null) {
+                        return rawPayload;
+                    }
+                    if (isCancelled()) {
+                        throw new UploadCancelledException();
+                    }
+
+                    int bw = decoded.getWidth();
+                    int bh = decoded.getHeight();
+                    int maxDim = Math.max(bw, bh);
+                    float scale = (maxDim > maxEdge) ? ((float) maxEdge / (float) maxDim) : 1.0f;
+                    if (scale < 1.0f && Math.round(maxDim * scale) > maxEdge) {
+                        scale = ((float) maxEdge - 0.01f) / (float) maxDim;
+                    }
+
+                    Matrix matrix = buildExifMatrix(exifOrientation);
+                    boolean needsTransform = (matrix != null) || (scale < 1.0f);
+                    if (needsTransform) {
+                        if (matrix == null) {
+                            matrix = new Matrix();
+                        }
+                        if (scale < 1.0f) {
+                            matrix.postScale(scale, scale);
+                        }
+                        transformed = Bitmap.createBitmap(decoded, 0, 0, bw, bh, matrix, true);
+                        if (transformed != decoded) {
+                            decoded.recycle();
+                            decoded = null;
+                        }
+                    } else {
+                        transformed = decoded;
+                        decoded = null;
+                    }
+
+                    if (isCancelled()) {
+                        throw new UploadCancelledException();
+                    }
+
+                    jpegInput = transformed;
+                    transformed = null;
+                    if (jpegInput.hasAlpha()) {
+                        try {
+                            Bitmap opaque = Bitmap.createBitmap(
+                                    jpegInput.getWidth(),
+                                    jpegInput.getHeight(),
+                                    Bitmap.Config.ARGB_8888);
+                            Canvas canvas = new Canvas(opaque);
+                            canvas.drawColor(Color.WHITE);
+                            canvas.drawBitmap(jpegInput, 0f, 0f, null);
+                            jpegInput.recycle();
+                            jpegInput = opaque;
+                        } catch (OutOfMemoryError ignored) {
+                            // Continue encoding jpegInput directly when heap is tight.
+                        }
+                    }
+
+                    int initCap = (origFileSize > 0L)
+                            ? (int) Math.min(origFileSize, 256L * 1024L)
+                            : 65536;
+                    ByteArrayOutputStream baos = new ByteArrayOutputStream(Math.max(16384, initCap));
+                    boolean compressedOk = jpegInput.compress(Bitmap.CompressFormat.JPEG, quality, baos);
+                    jpegInput.recycle();
+                    jpegInput = null;
+                    if (!compressedOk) {
+                        return rawPayload;
+                    }
+                    if (isCancelled()) {
+                        throw new UploadCancelledException();
+                    }
+
+                    byte[] compressedBytes = baos.toByteArray();
+                    if (compressedBytes.length == 0
+                            || (origFileSize > 0L && (long) compressedBytes.length >= origFileSize)) {
+                        return rawPayload;
+                    }
+
+                    String jpegName = ensureJpegExtension(safeName);
+                    return new UploadPayload(
+                            compressedBytes,
+                            null,
+                            compressedBytes.length,
+                            jpegName,
+                            "image/jpeg");
+                } catch (UploadCancelledException uce) {
+                    throw uce;
+                } catch (Throwable ignored) {
+                    return rawPayload;
+                } finally {
+                    if (decoded != null && !decoded.isRecycled()) {
+                        decoded.recycle();
+                    }
+                    if (transformed != null && !transformed.isRecycled()) {
+                        transformed.recycle();
+                    }
+                    if (jpegInput != null && !jpegInput.isRecycled()) {
+                        jpegInput.recycle();
+                    }
+                }
+            }
+        }
+
+        private static String deriveChunkEndpointUrl(String rawUploadUrl, String suffix) {
+            if (rawUploadUrl == null) {
+                return null;
+            }
+            String trimmed = rawUploadUrl.trim();
+            int cut = trimmed.length();
+            int qIdx = trimmed.indexOf('?');
+            int hIdx = trimmed.indexOf('#');
+            if (qIdx >= 0 && qIdx < cut) {
+                cut = qIdx;
+            }
+            if (hIdx >= 0 && hIdx < cut) {
+                cut = hIdx;
+            }
+            String base = trimmed.substring(0, cut);
+            while (base.endsWith("/")) {
+                base = base.substring(0, base.length() - 1);
+            }
+            if (!base.endsWith("/api/upload")) {
+                return null;
+            }
+            return base + suffix;
+        }
+
+        private static String readResponseBody(HttpURLConnection conn, int code) throws IOException {
+            InputStream respIn = (code >= 200 && code < 300)
+                    ? conn.getInputStream()
+                    : conn.getErrorStream();
+            if (respIn == null) {
+                return "";
+            }
+            ByteArrayOutputStream respBuf = new ByteArrayOutputStream();
+            try (InputStream rin = respIn) {
+                byte[] buf = new byte[8192];
+                int n;
+                while ((n = rin.read(buf)) != -1) {
+                    respBuf.write(buf, 0, n);
+                }
+            }
+            return respBuf.toString("UTF-8");
+        }
+
+        private static boolean isRetryableHttpCode(int code) {
+            return code == 408 || code == 429 || (code >= 500 && code < 600);
+        }
+
+        private boolean sleepBeforeRetry(int attempt) {
+            long delayMs = (attempt == 1) ? 600L : 1400L;
+            try {
+                Thread.sleep(delayMs);
+                return !isCancelled();
+            } catch (InterruptedException ie) {
+                Thread.currentThread().interrupt();
+                return false;
+            }
+        }
+
+        private int uploadChunked(UploadPayload payload, UploadProgressTracker tracker) {
+            String chunkBaseUrl = deriveChunkEndpointUrl(uploadUrl, "/chunk");
+            String finishUrl = deriveChunkEndpointUrl(uploadUrl, "/finish");
+            if (chunkBaseUrl == null || finishUrl == null
+                    || !activity.isPairedHostOrigin(chunkBaseUrl)
+                    || !activity.isPairedHostOrigin(finishUrl)) {
+                return CHUNKED_FALLBACK_SINGLE;
+            }
+
+            int chunkSize = NATIVE_UPLOAD_CHUNK_SIZE_BYTES;
+            while (payload.totalSize > (long) NATIVE_UPLOAD_MAX_CHUNKS * (long) chunkSize
+                    && chunkSize < NATIVE_UPLOAD_MAX_CHUNK_SIZE_BYTES) {
+                chunkSize *= 2;
+            }
+            int totalChunks = (int) ((payload.totalSize + (long) chunkSize - 1L) / (long) chunkSize);
+            if (totalChunks <= 0 || totalChunks > NATIVE_UPLOAD_MAX_CHUNKS) {
+                return CHUNKED_FALLBACK_SINGLE;
+            }
+
+            String uploadId = "and_"
+                    + Long.toString(System.currentTimeMillis(), 36)
+                    + "_"
+                    + UUID.randomUUID().toString().replace("-", "").substring(0, 12);
+
+            tracker.emitStage("uploading", 0L, payload.totalSize);
+
+            ContentResolver cr = activity.getContentResolver();
+            byte[] chunkBuf = new byte[chunkSize];
+            long uploadedBase = 0L;
+
+            try (InputStream in = payload.openStream(cr)) {
+                for (int chunkIndex = 0; chunkIndex < totalChunks; chunkIndex++) {
+                    if (isCancelled()) {
+                        return CHUNKED_CANCELLED;
+                    }
+                    int expectedLen = (int) Math.min((long) chunkSize, payload.totalSize - uploadedBase);
+                    int chunkLen = 0;
+                    while (chunkLen < expectedLen) {
+                        if (isCancelled()) {
+                            return CHUNKED_CANCELLED;
+                        }
+                        int r = in.read(chunkBuf, chunkLen, expectedLen - chunkLen);
+                        if (r == -1) {
+                            break;
+                        }
+                        chunkLen += r;
+                    }
+                    if (chunkLen != expectedLen) {
+                        if (chunkIndex == 0) {
+                            return CHUNKED_FALLBACK_SINGLE;
+                        }
+                        lastChunkedError = "读取原图分片长度不一致";
+                        return CHUNKED_FAILED;
+                    }
+
+                    String chunkUrl = Uri.parse(chunkBaseUrl).buildUpon()
+                            .appendQueryParameter("upload_id", uploadId)
+                            .appendQueryParameter("chunk_index", String.valueOf(chunkIndex))
+                            .appendQueryParameter("total_chunks", String.valueOf(totalChunks))
+                            .build()
+                            .toString();
+
+                    final int maxAttempts = 3;
+                    boolean chunkDone = false;
+                    String chunkErr = "分片上传失败";
+
+                    for (int attempt = 1; attempt <= maxAttempts; attempt++) {
+                        if (isCancelled()) {
+                            return CHUNKED_CANCELLED;
+                        }
+                        HttpURLConnection conn = null;
+                        boolean keepAliveSafe = false;
+                        try {
+                            conn = (HttpURLConnection) new URL(chunkUrl).openConnection();
+                            conn.setInstanceFollowRedirects(false);
+                            conn.setDoOutput(true);
+                            conn.setUseCaches(false);
+                            conn.setRequestMethod("POST");
+                            conn.setConnectTimeout(20000);
+                            conn.setReadTimeout(90000);
+                            if (attempt > 1) {
+                                conn.setRequestProperty("Connection", "close");
+                            }
+                            conn.setRequestProperty("Accept", "application/json");
+                            conn.setRequestProperty("Content-Type", "application/octet-stream");
+                            if (token != null && !token.isEmpty()) {
+                                conn.setRequestProperty("Authorization", "Bearer " + token);
+                            }
+                            conn.setFixedLengthStreamingMode(chunkLen);
+
+                            activeConn.set(conn);
+                            if (isCancelled()) {
+                                throw new UploadCancelledException();
+                            }
+
+                            try (OutputStream out = conn.getOutputStream()) {
+                                int off = 0;
+                                while (off < chunkLen) {
+                                    if (isCancelled()) {
+                                        throw new UploadCancelledException();
+                                    }
+                                    int slice = Math.min(NATIVE_UPLOAD_STREAM_BUFFER_BYTES, chunkLen - off);
+                                    out.write(chunkBuf, off, slice);
+                                    off += slice;
+                                    tracker.onBytesWritten(
+                                            uploadedBase + off,
+                                            payload.totalSize,
+                                            slice,
+                                            false);
+                                }
+                                out.flush();
+                            }
+
+                            int code = conn.getResponseCode();
+                            String body = readResponseBody(conn, code);
+                            if (code >= 200 && code < 300) {
+                                keepAliveSafe = (attempt == 1 && !isCancelled());
+                                chunkDone = true;
+                                break;
+                            }
+                            if (chunkIndex == 0 && code == 404) {
+                                return CHUNKED_FALLBACK_SINGLE;
+                            }
+                            chunkErr = "分片 " + (chunkIndex + 1) + "/" + totalChunks
+                                    + " HTTP " + code + (body.isEmpty() ? "" : (": " + body));
+                            if (!isRetryableHttpCode(code) || attempt >= maxAttempts) {
+                                lastChunkedError = chunkErr;
+                                return CHUNKED_FAILED;
+                            }
+                        } catch (UploadCancelledException uce) {
+                            return CHUNKED_CANCELLED;
+                        } catch (Throwable t) {
+                            if (isCancelled()) {
+                                return CHUNKED_CANCELLED;
+                            }
+                            chunkErr = t.getMessage() != null ? t.getMessage() : t.getClass().getSimpleName();
+                            boolean nonRetryable = (t instanceof SecurityException)
+                                    || (t instanceof IllegalArgumentException);
+                            if (nonRetryable || attempt >= maxAttempts) {
+                                lastChunkedError = chunkErr;
+                                return CHUNKED_FAILED;
+                            }
+                        } finally {
+                            activeConn.compareAndSet(conn, null);
+                            if (conn != null && !keepAliveSafe) {
+                                try {
+                                    conn.disconnect();
+                                } catch (Throwable ignored) {
+                                }
+                            }
+                        }
+                        if (!sleepBeforeRetry(attempt)) {
+                            return CHUNKED_CANCELLED;
+                        }
+                    }
+
+                    if (!chunkDone) {
+                        lastChunkedError = chunkErr;
+                        return CHUNKED_FAILED;
+                    }
+                    uploadedBase += chunkLen;
+                    if (chunkIndex == totalChunks - 1) {
+                        tracker.onBytesWritten(uploadedBase, payload.totalSize, 0, true);
+                    }
+                }
+            } catch (Throwable t) {
+                if (isCancelled()) {
+                    return CHUNKED_CANCELLED;
+                }
+                lastChunkedError = t.getMessage() != null ? t.getMessage() : t.getClass().getSimpleName();
+                return CHUNKED_FAILED;
+            }
+
+            if (isCancelled()) {
+                return CHUNKED_CANCELLED;
+            }
+
+            tracker.emitStage("finishing", payload.totalSize, payload.totalSize);
+
+            byte[] finishBytes;
+            try {
+                JSONObject finishObj = new JSONObject();
+                finishObj.put("upload_id", uploadId);
+                finishObj.put("filename", payload.filename);
+                finishObj.put("total_chunks", totalChunks);
+                finishObj.put("total_size", payload.totalSize);
+                finishBytes = finishObj.toString().getBytes(StandardCharsets.UTF_8);
+            } catch (Throwable t) {
+                lastChunkedError = "构建合并请求失败";
+                return CHUNKED_FAILED;
+            }
+
+            final int maxFinishAttempts = 3;
+            String finishErr = "合并分片失败";
+            for (int attempt = 1; attempt <= maxFinishAttempts; attempt++) {
+                if (isCancelled()) {
+                    return CHUNKED_CANCELLED;
+                }
+                HttpURLConnection conn = null;
+                boolean keepAliveSafe = false;
+                try {
+                    conn = (HttpURLConnection) new URL(finishUrl).openConnection();
+                    conn.setInstanceFollowRedirects(false);
+                    conn.setDoOutput(true);
+                    conn.setUseCaches(false);
+                    conn.setRequestMethod("POST");
+                    conn.setConnectTimeout(20000);
+                    conn.setReadTimeout(120000);
+                    if (attempt > 1) {
+                        conn.setRequestProperty("Connection", "close");
+                    }
+                    conn.setRequestProperty("Accept", "application/json");
+                    conn.setRequestProperty("Content-Type", "application/json; charset=utf-8");
+                    if (token != null && !token.isEmpty()) {
+                        conn.setRequestProperty("Authorization", "Bearer " + token);
+                    }
+                    conn.setFixedLengthStreamingMode(finishBytes.length);
+
+                    activeConn.set(conn);
+                    if (isCancelled()) {
+                        throw new UploadCancelledException();
+                    }
+
+                    try (OutputStream out = conn.getOutputStream()) {
+                        out.write(finishBytes);
+                        out.flush();
+                    }
+
+                    int code = conn.getResponseCode();
+                    String body = readResponseBody(conn, code);
+                    if (code >= 200 && code < 300) {
+                        keepAliveSafe = (attempt == 1 && !isCancelled());
+                        deliverDoneOnce(body, "");
+                        return CHUNKED_DONE;
+                    }
+                    finishErr = "HTTP " + code + (body.isEmpty() ? "" : (": " + body));
+                    if (!isRetryableHttpCode(code) || attempt >= maxFinishAttempts) {
+                        lastChunkedError = finishErr;
+                        return CHUNKED_FAILED;
+                    }
+                } catch (UploadCancelledException uce) {
+                    return CHUNKED_CANCELLED;
+                } catch (Throwable t) {
+                    if (isCancelled()) {
+                        return CHUNKED_CANCELLED;
+                    }
+                    finishErr = t.getMessage() != null ? t.getMessage() : t.getClass().getSimpleName();
+                    boolean nonRetryable = (t instanceof SecurityException)
+                            || (t instanceof IllegalArgumentException);
+                    if (nonRetryable || attempt >= maxFinishAttempts) {
+                        lastChunkedError = finishErr;
+                        return CHUNKED_FAILED;
+                    }
+                } finally {
+                    activeConn.compareAndSet(conn, null);
+                    if (conn != null && !keepAliveSafe) {
+                        try {
+                            conn.disconnect();
+                        } catch (Throwable ignored) {
+                        }
+                    }
+                }
+                if (!sleepBeforeRetry(attempt)) {
+                    return CHUNKED_CANCELLED;
+                }
+            }
+
+            lastChunkedError = finishErr;
+            return CHUNKED_FAILED;
+        }
+
+        private void uploadSingleMultipart(UploadPayload payload, UploadProgressTracker tracker) {
             final int maxAttempts = 3;
             String lastErr = "上传失败";
+            ContentResolver cr = activity.getContentResolver();
 
             for (int attempt = 1; attempt <= maxAttempts; attempt++) {
+                if (isCancelled()) {
+                    deliverDoneOnce("", NATIVE_UPLOAD_CANCELLED_ERROR);
+                    return;
+                }
+                tracker.emitStage("uploading", 0L, Math.max(0L, payload.totalSize));
+
                 HttpURLConnection conn = null;
+                boolean keepAliveSafe = false;
                 try {
                     String boundary = "----AgyMobileBoundary" + System.currentTimeMillis() + "_" + attempt;
                     byte[] headerBytes = (
                             "--" + boundary + "\r\n"
-                                    + "Content-Disposition: form-data; name=\"file\"; filename=\"" + safeName + "\"\r\n"
-                                    + "Content-Type: " + mime + "\r\n\r\n"
+                                    + "Content-Disposition: form-data; name=\"file\"; filename=\"" + payload.filename + "\"\r\n"
+                                    + "Content-Type: " + payload.mime + "\r\n\r\n"
                     ).getBytes(StandardCharsets.UTF_8);
                     byte[] footerBytes = ("\r\n--" + boundary + "--\r\n").getBytes(StandardCharsets.UTF_8);
 
@@ -1877,87 +2832,162 @@ public class MainActivity extends Activity {
                     conn.setRequestMethod("POST");
                     conn.setConnectTimeout(20000);
                     conn.setReadTimeout(120000);
-                    // Prevent Android's HttpURLConnection pool from reusing stale sockets across 5G / tunnel transitions
-                    conn.setRequestProperty("Connection", "close");
+                    if (attempt > 1) {
+                        conn.setRequestProperty("Connection", "close");
+                    }
                     conn.setRequestProperty("Accept", "application/json");
                     conn.setRequestProperty("Content-Type", "multipart/form-data; boundary=" + boundary);
                     if (token != null && !token.isEmpty()) {
                         conn.setRequestProperty("Authorization", "Bearer " + token);
                     }
 
-                    long totalLen = (fileLen >= 0L)
-                            ? ((long) headerBytes.length + fileLen + (long) footerBytes.length)
+                    long totalHttpLen = (payload.totalSize >= 0L)
+                            ? ((long) headerBytes.length + payload.totalSize + (long) footerBytes.length)
                             : -1L;
-                    if (totalLen >= 0L) {
-                        conn.setFixedLengthStreamingMode(totalLen);
+                    if (totalHttpLen >= 0L) {
+                        conn.setFixedLengthStreamingMode(totalHttpLen);
                     } else {
                         conn.setChunkedStreamingMode(65536);
                     }
 
-                    try (InputStream in = activity.getContentResolver().openInputStream(contentUri);
+                    activeConn.set(conn);
+                    if (isCancelled()) {
+                        throw new UploadCancelledException();
+                    }
+
+                    long sentPayloadBytes = 0L;
+                    try (InputStream in = payload.openStream(cr);
                          OutputStream out = conn.getOutputStream()) {
-                        if (in == null) {
-                            throw new RuntimeException("无法读取原图文件");
-                        }
                         out.write(headerBytes);
-                        byte[] buf = new byte[32768];
+                        byte[] buf = new byte[NATIVE_UPLOAD_STREAM_BUFFER_BYTES];
                         int n;
                         while ((n = in.read(buf)) != -1) {
+                            if (isCancelled()) {
+                                throw new UploadCancelledException();
+                            }
                             out.write(buf, 0, n);
+                            sentPayloadBytes += n;
+                            tracker.onBytesWritten(
+                                    sentPayloadBytes,
+                                    Math.max(0L, payload.totalSize),
+                                    n,
+                                    false);
+                        }
+                        if (isCancelled()) {
+                            throw new UploadCancelledException();
                         }
                         out.write(footerBytes);
                         out.flush();
                     }
 
+                    tracker.onBytesWritten(
+                            sentPayloadBytes,
+                            payload.totalSize > 0L ? payload.totalSize : sentPayloadBytes,
+                            0,
+                            true);
+
                     int code = conn.getResponseCode();
-                    InputStream respIn = (code >= 200 && code < 300)
-                            ? conn.getInputStream()
-                            : conn.getErrorStream();
-                    ByteArrayOutputStream respBuf = new ByteArrayOutputStream();
-                    if (respIn != null) {
-                        try (InputStream rin = respIn) {
-                            byte[] buf = new byte[8192];
-                            int n;
-                            while ((n = rin.read(buf)) != -1) {
-                                respBuf.write(buf, 0, n);
-                            }
-                        }
-                    }
-                    String body = respBuf.toString("UTF-8");
+                    String body = readResponseBody(conn, code);
                     if (code >= 200 && code < 300) {
-                        activity.deliverNativeUploadDone(cbId, body, "");
+                        keepAliveSafe = (attempt == 1 && !isCancelled());
+                        deliverDoneOnce(body, "");
                         return;
                     }
                     lastErr = "HTTP " + code + (body.isEmpty() ? "" : (": " + body));
-                    boolean retryableHttp = (code == 408 || code == 429 || code == 502 || code == 503 || code == 504 || code == 520 || code == 522 || code == 524);
-                    if (!retryableHttp || attempt >= maxAttempts) {
-                        activity.deliverNativeUploadDone(cbId, "", lastErr);
+                    if (!isRetryableHttpCode(code) || attempt >= maxAttempts) {
+                        deliverDoneOnce("", lastErr);
                         return;
                     }
+                } catch (UploadCancelledException uce) {
+                    deliverDoneOnce("", NATIVE_UPLOAD_CANCELLED_ERROR);
+                    return;
                 } catch (Throwable t) {
+                    if (isCancelled()) {
+                        deliverDoneOnce("", NATIVE_UPLOAD_CANCELLED_ERROR);
+                        return;
+                    }
                     lastErr = t.getMessage() != null ? t.getMessage() : t.getClass().getSimpleName();
-                    boolean nonRetryable = (t instanceof SecurityException) || (t instanceof IllegalArgumentException);
+                    boolean nonRetryable = (t instanceof SecurityException)
+                            || (t instanceof IllegalArgumentException);
                     if (nonRetryable || attempt >= maxAttempts) {
-                        activity.deliverNativeUploadDone(cbId, "", lastErr);
+                        deliverDoneOnce("", lastErr);
                         return;
                     }
                 } finally {
-                    if (conn != null) {
+                    activeConn.compareAndSet(conn, null);
+                    if (conn != null && !keepAliveSafe) {
                         try {
                             conn.disconnect();
                         } catch (Throwable ignored) {
                         }
                     }
                 }
-                try {
-                    Thread.sleep(attempt == 1 ? 700L : 1500L);
-                } catch (InterruptedException ie) {
-                    Thread.currentThread().interrupt();
-                    activity.deliverNativeUploadDone(cbId, "", lastErr);
+                if (!sleepBeforeRetry(attempt)) {
+                    deliverDoneOnce("", NATIVE_UPLOAD_CANCELLED_ERROR);
                     return;
                 }
             }
-            activity.deliverNativeUploadDone(cbId, "", lastErr);
+            deliverDoneOnce("", lastErr);
+        }
+
+        @Override
+        public void run() {
+            workerThread.set(Thread.currentThread());
+            try {
+                if (isCancelled()) {
+                    deliverDoneOnce("", NATIVE_UPLOAD_CANCELLED_ERROR);
+                    return;
+                }
+                Uri contentUri = ContentUris.withAppendedId(
+                        MediaStore.Images.Media.EXTERNAL_CONTENT_URI, mediaId);
+                String safeName = (filename == null || filename.trim().isEmpty())
+                        ? ("IMG_" + mediaId + ".jpg")
+                        : filename.trim().replace("\"", "_").replace("\r", "").replace("\n", "");
+                String mime = activity.getContentResolver().getType(contentUri);
+                if (mime == null || mime.trim().isEmpty()) {
+                    mime = activity.guessMimeType(safeName);
+                }
+                long origFileLen = resolveContentLength(contentUri);
+
+                UploadProgressTracker tracker = new UploadProgressTracker(this);
+                UploadPayload payload = prepareUploadPayload(
+                        contentUri, safeName, mime, origFileLen, tracker);
+
+                if (isCancelled()) {
+                    deliverDoneOnce("", NATIVE_UPLOAD_CANCELLED_ERROR);
+                    return;
+                }
+
+                if (useChunked && payload.totalSize > NATIVE_UPLOAD_CHUNK_THRESHOLD_BYTES) {
+                    int outcome = uploadChunked(payload, tracker);
+                    if (outcome == CHUNKED_DONE) {
+                        return;
+                    }
+                    if (outcome == CHUNKED_CANCELLED) {
+                        deliverDoneOnce("", NATIVE_UPLOAD_CANCELLED_ERROR);
+                        return;
+                    }
+                    if (outcome == CHUNKED_FAILED) {
+                        deliverDoneOnce("", lastChunkedError);
+                        return;
+                    }
+                    // CHUNKED_FALLBACK_SINGLE falls through cleanly to single-POST below.
+                }
+
+                uploadSingleMultipart(payload, tracker);
+            } catch (UploadCancelledException uce) {
+                deliverDoneOnce("", NATIVE_UPLOAD_CANCELLED_ERROR);
+            } catch (Throwable t) {
+                if (isCancelled()) {
+                    deliverDoneOnce("", NATIVE_UPLOAD_CANCELLED_ERROR);
+                } else {
+                    String msg = t.getMessage() != null ? t.getMessage() : t.getClass().getSimpleName();
+                    deliverDoneOnce("", msg);
+                }
+            } finally {
+                workerThread.compareAndSet(Thread.currentThread(), null);
+                activity.activeMediaUploads.remove(mapKey, this);
+            }
         }
     }
 
@@ -3390,6 +4420,29 @@ public class MainActivity extends Activity {
 
         @JavascriptInterface
         public void uploadMediaImage(long mediaId, String filename, String uploadUrl, String token, String cbId) {
+            uploadMediaImageEx(
+                    mediaId,
+                    filename,
+                    uploadUrl,
+                    token,
+                    cbId,
+                    false,
+                    NATIVE_UPLOAD_DEFAULT_MAX_EDGE,
+                    NATIVE_UPLOAD_DEFAULT_QUALITY,
+                    true);
+        }
+
+        @JavascriptInterface
+        public void uploadMediaImageEx(
+                long mediaId,
+                String filename,
+                String uploadUrl,
+                String token,
+                String cbId,
+                boolean compress,
+                int maxEdge,
+                int quality,
+                boolean useChunked) {
             if (!activity.isBridgeCallAllowed()) {
                 activity.deliverNativeUploadDone(cbId, "", "仅允许在本地应用内上传");
                 return;
@@ -3398,7 +4451,24 @@ public class MainActivity extends Activity {
                 activity.deliverNativeUploadDone(cbId, "", "上传目标不在已配对主机列表中");
                 return;
             }
-            activity.uploadMediaImageAsync(mediaId, filename, uploadUrl, token, cbId);
+            activity.uploadMediaImageAsync(
+                    mediaId,
+                    filename,
+                    uploadUrl,
+                    token,
+                    cbId,
+                    compress,
+                    maxEdge,
+                    quality,
+                    useChunked);
+        }
+
+        @JavascriptInterface
+        public boolean cancelNativeUpload(String cbId) {
+            if (!activity.isBridgeCallAllowed()) {
+                return false;
+            }
+            return activity.cancelNativeUploadInternal(cbId);
         }
 
         @JavascriptInterface

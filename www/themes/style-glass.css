@@ -892,6 +892,7 @@ html[data-style="glass"] #welcome-view.welcome-view {
   background-image: var(--tr-canvas-grad);
   isolation: isolate;
   overflow: hidden;
+  overflow: clip;
 }
 
 /* Full-Screen Modals: Clean Static Ambient Backdrop (Zero extra GPU animation layer) */
@@ -900,6 +901,7 @@ html[data-style="glass"] .m3-full-view {
   background-image: var(--tr-backdrop);
   isolation: isolate;
   overflow: hidden;
+  overflow: clip;
 }
 
 /* Single Lightweight GPU-Composited Ambient Aurora Layer */
@@ -1854,6 +1856,7 @@ html[data-style="glass"] #app > #composer-wrap.composer-wrap.ctx-open {
 }
 html[data-style="glass"] #composer-wrap .composer-pill,
 html[data-style="glass"] #composer-wrap .composer-box,
+html[data-style="glass"] #composer-wrap .qq-drop-banner,
 html[data-style="glass"] #composer-wrap .queue-tray,
 html[data-style="glass"] #composer-wrap .attach-tray,
 html[data-style="glass"] #composer-wrap .ctx-window-panel {
@@ -1861,6 +1864,7 @@ html[data-style="glass"] #composer-wrap .ctx-window-panel {
 }
 html[data-style="glass"] #composer-wrap .composer-pill,
 html[data-style="glass"] #composer-wrap .composer-box,
+html[data-style="glass"] #composer-wrap .qq-drop-banner,
 html[data-style="glass"] #composer-wrap .queue-tray,
 html[data-style="glass"] #composer-wrap .attach-tray {
   position: relative;
@@ -3392,6 +3396,7 @@ html[data-style="glass"] #toast.m3-snackbar {
   }
   html[data-style="glass"] body:not(.agy-sidecar-auxpane) #composer-wrap .composer-pill,
   html[data-style="glass"] body:not(.agy-sidecar-auxpane) #composer-wrap .composer-box,
+  html[data-style="glass"] body:not(.agy-sidecar-auxpane) #composer-wrap .qq-drop-banner,
   html[data-style="glass"] body:not(.agy-sidecar-auxpane) #composer-wrap .queue-tray,
   html[data-style="glass"] body:not(.agy-sidecar-auxpane) #composer-wrap .attach-tray {
     max-width: 860px;

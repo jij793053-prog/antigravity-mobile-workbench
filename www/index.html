@@ -73,10 +73,10 @@
       }
     })();
   </script>
-  <link rel="stylesheet" href="./app.css?v=1.9.21" />
-  <link rel="stylesheet" href="./themes/style-editorial.css?v=1.9.21" />
-  <link rel="stylesheet" href="./themes/style-glass.css?v=1.9.21" />
-  <link rel="stylesheet" href="./themes/stylelab.css?v=1.9.21" />
+  <link rel="stylesheet" href="./app.css?v=1.9.24" />
+  <link rel="stylesheet" href="./themes/style-editorial.css?v=1.9.24" />
+  <link rel="stylesheet" href="./themes/style-glass.css?v=1.9.24" />
+  <link rel="stylesheet" href="./themes/stylelab.css?v=1.9.24" />
 </head>
 <body>
   <!-- =========================================================
@@ -402,6 +402,25 @@
       <!-- Antigravity-Style Context Window Popover -->
       <section id="ctx-window-panel" class="ctx-window-panel hidden" role="dialog" data-i18n-aria="ctx.aria" aria-label="上下文窗口详情"></section>
 
+      <!-- QQ Bidirectional Drop Quick Banner (shown only when qq_drop_available & new files arrived) -->
+      <section id="qq-drop-banner" class="qq-drop-banner hidden" role="status" aria-live="polite">
+        <div class="qq-drop-banner-lead">
+          <span class="qq-drop-banner-ic" aria-hidden="true">
+            <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"></path>
+              <polyline points="7 10 12 15 17 10"></polyline>
+              <line x1="12" y1="15" x2="12" y2="3"></line>
+            </svg>
+          </span>
+          <span id="qq-drop-banner-text" class="qq-drop-banner-text"></span>
+        </div>
+        <div class="qq-drop-banner-actions">
+          <button id="btn-qq-drop-banner-attach" class="qq-drop-banner-btn primary" type="button" data-i18n="qqdrop.bannerAttach">一键附加</button>
+          <button id="btn-qq-drop-banner-view" class="qq-drop-banner-btn" type="button" data-i18n="qqdrop.bannerView">查看</button>
+          <button id="btn-qq-drop-banner-close" class="qq-drop-banner-close" type="button" data-i18n-aria="qqdrop.bannerCloseAria" aria-label="忽略此提示">✕</button>
+        </div>
+      </section>
+
       <!-- Prompt Queue Tray (Queued & Cut-in Items) -->
       <section id="queue-tray" class="queue-tray hidden" data-i18n-aria="queue.trayAria" aria-label="排队消息列表"></section>
 
@@ -542,7 +561,8 @@
           <circle cx="11" cy="11" r="7"></circle>
           <line x1="21" y1="21" x2="16.65" y2="16.65"></line>
         </svg>
-        <input id="conv-search" class="m3-search-input" type="search" data-i18n-placeholder="drawer.searchPlaceholder" placeholder="搜索会话..." />
+        <input id="conv-search" class="m3-search-input" type="search" data-i18n-placeholder="drawer.searchPlaceholder" placeholder="搜索会话标题或内容..." />
+        <button id="btn-conv-search-clear" class="m3-search-clear-btn hidden" type="button" data-i18n-aria="search.clearAria" aria-label="清空搜索">✕</button>
       </div>
 
       <!-- Sidebar Conversation Source Filter Bar -->
@@ -712,12 +732,40 @@
   <section id="attach-sheet" class="m3-bottom-sheet attach-sheet hidden" data-i18n-aria="sheet.attachAria" aria-label="选择图片与文件">
     <div class="sheet-drag-handle" aria-hidden="true"></div>
     <div id="attach-photo-strip" class="photo-strip" data-i18n-aria="sheet.recentPhotosAria" aria-label="最近照片"></div>
+    <div id="attach-qqdrop-panel" class="qqdrop-panel hidden" data-i18n-aria="qqdrop.title" aria-label="QQ 闪传箱">
+      <div class="qqdrop-panel-head">
+        <div class="qqdrop-panel-title-wrap">
+          <span class="qqdrop-panel-title" data-i18n="qqdrop.title">QQ 闪传箱</span>
+          <span id="qqdrop-status-pill" class="qqdrop-status-pill hidden"></span>
+        </div>
+        <div class="qqdrop-panel-tools">
+          <button id="btn-qqdrop-refresh" class="qqdrop-tool-btn" type="button" data-i18n-aria="qqdrop.refreshAria" data-i18n-title="qqdrop.refreshAria" aria-label="刷新 QQ 闪传箱" title="刷新">
+            <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <polyline points="23 4 23 10 17 10"></polyline>
+              <path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"></path>
+            </svg>
+          </button>
+          <button id="btn-qqdrop-clear" class="qqdrop-tool-btn danger" type="button" data-i18n="qqdrop.clearAll" disabled>清空</button>
+        </div>
+      </div>
+      <div id="qqdrop-inbox-list" class="qqdrop-inbox-list" role="list"></div>
+    </div>
     <div class="attach-sheet-bar">
       <div class="attach-bar-actions">
         <button id="btn-attach-album" class="attach-bar-link" type="button" data-i18n="sheet.album">相册</button>
         <button id="btn-attach-folder" class="attach-bar-link" type="button" data-i18n="sheet.openFolder">打开文件夹</button>
+        <button id="btn-attach-qqdrop" class="attach-bar-link attach-qqdrop-btn hidden" type="button" aria-pressed="false">
+          <span data-i18n="qqdrop.tabShort">QQ 闪传</span>
+          <span id="attach-qqdrop-badge" class="attach-qqdrop-badge hidden">0</span>
+        </button>
       </div>
-      <button id="btn-attach-confirm" class="attach-confirm-btn" type="button" data-i18n="sheet.add" disabled>添加</button>
+      <div class="attach-bar-right">
+        <button id="btn-attach-orig-toggle" class="attach-orig-pill" type="button" role="switch" aria-checked="false" data-i18n-title="upload.origToggleTitle" title="切换发送无损原图或智能压缩">
+          <span class="attach-orig-dot" aria-hidden="true"></span>
+          <span data-i18n="upload.origPill">原图</span>
+        </button>
+        <button id="btn-attach-confirm" class="attach-confirm-btn" type="button" data-i18n="sheet.add" disabled>添加</button>
+      </div>
     </div>
   </section>
 
@@ -870,6 +918,13 @@
           </svg>
           <span class="preview-reveal-label" data-i18n="reveal.short">打开文件夹</span>
         </button>
+        <button id="btn-preview-send-qq" class="m3-btn outlined sm qq-push-action-btn hidden" type="button" data-i18n-aria="qqdrop.pushAria" data-i18n-title="qqdrop.pushAria" aria-label="发送此文件到 QQ" title="发送此文件到 QQ">
+          <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <line x1="22" y1="2" x2="11" y2="13"></line>
+            <polygon points="22 2 15 22 11 13 2 9 22 2"></polygon>
+          </svg>
+          <span class="preview-qq-label" data-i18n="qqdrop.pushBtn">发到 QQ</span>
+        </button>
         <button id="btn-preview-download" class="m3-btn tonal sm" type="button" data-i18n-aria="preview.download" data-i18n-title="preview.download">
           <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round">
             <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"></path>
@@ -942,6 +997,12 @@
         <button id="lightbox-reveal-btn" class="img-lightbox-btn desktop-host-only hidden" type="button" data-i18n-aria="reveal.action" data-i18n-title="reveal.action" aria-label="定位并打开文件夹" title="定位并打开文件夹">
           <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
             <path d="m6 14 1.5-2.9A2 2 0 0 1 9.24 10H20a2 2 0 0 1 1.94 2.5l-1.54 6a2 2 0 0 1-1.95 1.5H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h3.9a2 2 0 0 1 1.69.9l.81 1.2a2 2 0 0 0 1.67.9H18a2 2 0 0 1 2 2v2"></path>
+          </svg>
+        </button>
+        <button id="btn-img-lightbox-send-qq" class="img-lightbox-btn hidden" type="button" data-i18n-aria="qqdrop.pushAria" data-i18n-title="qqdrop.pushAria" aria-label="发送此文件到 QQ" title="发到 QQ">
+          <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <line x1="22" y1="2" x2="11" y2="13"></line>
+            <polygon points="22 2 15 22 11 13 2 9 22 2"></polygon>
           </svg>
         </button>
         <button id="btn-img-lightbox-download" class="img-lightbox-btn" type="button" data-i18n-aria="preview.download" data-i18n-title="preview.download" aria-label="下载" title="下载">
@@ -1772,6 +1833,31 @@
               <p class="info-text" style="margin-top:8px;" data-i18n="settings.filterDesc">默认仅显示桌面端与手机/工作台会话；开启后侧栏将多出「外部/QQ」栏位，用于查看终端或 QQ 机器人产生的独立对话。</p>
             </div>
           </div>
+
+          <div class="m3-card settings-group-card">
+            <div class="settings-group-item">
+              <div class="section-heading" data-i18n="usage.acctDispHeading">统计表账号显示</div>
+              <div id="usage-acct-disp-group" class="m3-segmented sm seg-animated" role="radiogroup" data-i18n-aria="usage.acctDispAria" aria-label="统计表账号显示格式">
+                <span class="seg-indicator" aria-hidden="true"></span>
+                <button type="button" class="seg-btn usage-acct-disp-opt active" data-usage-acct-disp="prefix" role="radio" aria-checked="true" data-i18n="usage.acctDispPrefix">邮箱前缀</button>
+                <button type="button" class="seg-btn usage-acct-disp-opt" data-usage-acct-disp="full" role="radio" aria-checked="false" data-i18n="usage.acctDispFull">完整邮箱</button>
+                <button type="button" class="seg-btn usage-acct-disp-opt" data-usage-acct-disp="short" role="radio" aria-checked="false" data-i18n="usage.acctDispShort">简化短名</button>
+              </div>
+              <p class="info-text" style="margin-top:8px;" data-i18n="usage.acctDispDesc">控制「额度与用量」中各对话卡片和单轮明细的账号徽章显示形式（如邮箱前缀、完整邮箱或「账号 1」短名）。</p>
+            </div>
+
+            <div class="settings-group-divider" aria-hidden="true"></div>
+
+            <div class="settings-group-item">
+              <div class="section-heading" data-i18n="usage.turnScopeHeading">统计表展开轮次</div>
+              <div id="usage-turn-scope-group" class="m3-segmented sm seg-animated" role="radiogroup" data-i18n-aria="usage.turnScopeAria" aria-label="统计表展开轮次范围">
+                <span class="seg-indicator" aria-hidden="true"></span>
+                <button type="button" class="seg-btn usage-turn-scope-opt active" data-usage-turn-scope="window" role="radio" aria-checked="true" data-i18n="usage.turnScopeWindow">当前周期</button>
+                <button type="button" class="seg-btn usage-turn-scope-opt" data-usage-turn-scope="all" role="radio" aria-checked="false" data-i18n="usage.turnScopeAll">全部历史</button>
+              </div>
+              <p class="info-text" style="margin-top:8px;" data-i18n="usage.turnScopeDesc">点击用量统计表中的对话卡片展开单轮消耗时，默认仅查看当前所选周期内的轮次，或展示该对话全部历史轮次。</p>
+            </div>
+          </div>
         </div>
 
         <!-- Sub-page 3: Execution & Files -->
@@ -1789,6 +1875,45 @@
                 <button type="button" class="seg-btn perm-mode-opt" data-perm-mode="bypass" role="radio" aria-checked="false" data-i18n="settings.permBypass">全自动放行</button>
               </div>
               <p class="info-text" id="settings-perm-desc" style="margin-top:8px;" data-i18n="settings.permDescAuto">按电脑端默认策略运行；当 AI 发起方案选择（ask_question）或高危操作需确认时，将自动在手机端与工作台弹出交互卡片。</p>
+            </div>
+
+            <div class="settings-group-divider" aria-hidden="true"></div>
+
+            <div class="settings-group-item">
+              <div class="section-heading" data-i18n="upload.modeHeading">图片上传默认画质</div>
+              <div id="upload-img-mode-group" class="m3-segmented sm seg-animated" role="radiogroup" data-i18n-aria="upload.modeAria" aria-label="图片上传默认画质选择">
+                <span class="seg-indicator" aria-hidden="true"></span>
+                <button type="button" class="seg-btn upload-img-mode-opt active" data-upload-img-mode="compress" role="radio" aria-checked="true" data-i18n="upload.modeCompress">智能压缩</button>
+                <button type="button" class="seg-btn upload-img-mode-opt" data-upload-img-mode="original" role="radio" aria-checked="false" data-i18n="upload.modeOriginal">无损原图</button>
+              </div>
+              <p id="settings-upload-mode-desc" class="info-text" style="margin-top:8px;" data-i18n="upload.modeDescCompress">默认对大于 350 KB 的非动图智能缩至最长边 2048px（JPEG 85%），体积变小才替换；可大幅提速弱网上传，且发图抽屉随时支持单次切回原图。</p>
+            </div>
+
+            <div id="settings-qqdrop-section" class="hidden">
+              <div class="settings-group-divider" aria-hidden="true"></div>
+
+              <div class="settings-group-item">
+                <div class="section-heading" data-i18n="qqdrop.settingsModeHeading">QQ 闪传接收策略</div>
+                <div id="qq-drop-mode-group" class="m3-segmented sm seg-animated" role="radiogroup" data-i18n-aria="qqdrop.settingsModeAria" aria-label="QQ 闪传接收策略">
+                  <span class="seg-indicator" aria-hidden="true"></span>
+                  <button type="button" class="seg-btn qq-drop-mode-opt active" data-qq-drop-mode="auto_media" role="radio" aria-checked="true" data-i18n="qqdrop.modeAutoMedia">纯图静默</button>
+                  <button type="button" class="seg-btn qq-drop-mode-opt" data-qq-drop-mode="cmd_only" role="radio" aria-checked="false" data-i18n="qqdrop.modeCmdOnly">仅 #传</button>
+                  <button type="button" class="seg-btn qq-drop-mode-opt" data-qq-drop-mode="off" role="radio" aria-checked="false" data-i18n="qqdrop.modeOff">关闭</button>
+                </div>
+                <p id="settings-qqdrop-mode-desc" class="info-text" style="margin-top:8px;" data-i18n="qqdrop.modeDescAuto">主人私聊发纯图/文件或带「#传」时自动秒入闪传箱且不调 LLM（零扣额）；带文字提问时也会顺带索引进闪传箱。</p>
+              </div>
+
+              <div class="settings-group-divider" aria-hidden="true"></div>
+
+              <div class="settings-group-item">
+                <div class="section-heading" data-i18n="qqdrop.settingsBannerHeading">QQ 闪传快捷提示条</div>
+                <div id="qq-drop-banner-group" class="m3-segmented sm seg-animated" role="radiogroup" data-i18n-aria="qqdrop.settingsBannerAria" aria-label="QQ 闪传快捷提示条开关">
+                  <span class="seg-indicator" aria-hidden="true"></span>
+                  <button type="button" class="seg-btn qq-drop-banner-opt active" data-qq-drop-banner="on" role="radio" aria-checked="true" data-i18n="qqdrop.bannerOn">开启</button>
+                  <button type="button" class="seg-btn qq-drop-banner-opt" data-qq-drop-banner="off" role="radio" aria-checked="false" data-i18n="qqdrop.bannerOff">关闭</button>
+                </div>
+                <p class="info-text" style="margin-top:8px;" data-i18n="qqdrop.bannerDesc">QQ 闪传箱收到新文件（5 分钟内）时，在输入框上方弹出紧凑快捷栏，支持一键 0 流量附加。</p>
+              </div>
             </div>
 
             <div class="settings-group-divider phone-only" aria-hidden="true"></div>
@@ -2150,8 +2275,8 @@
   <!-- M3 Snackbar Toast -->
   <div id="toast" class="m3-snackbar hidden" role="status" aria-live="polite"></div>
 
-  <script src="./i18n.js?v=1.9.21"></script>
-  <script src="./app.js?v=1.9.21"></script>
-  <script defer src="./themes/stylelab.js?v=1.9.21"></script>
+  <script src="./i18n.js?v=1.9.24"></script>
+  <script src="./app.js?v=1.9.24"></script>
+  <script defer src="./themes/stylelab.js?v=1.9.24"></script>
 </body>
 </html>
