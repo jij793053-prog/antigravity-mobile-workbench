@@ -332,7 +332,7 @@ class TestChunkedUpload(_BaseIsolatedServerTest):
             )
             self.assertEqual(r.status, 400, f"expected 400 for bad upload_id={bad_id!r}")
 
-        # Out-of-range chunk_index / total_chunks
+        # Out-of-range chunk_index / total_chunks (max 1024 chunks, index 0..1023)
         r_oob = await self.client.post(
             "/api/upload/chunk?upload_id=valid_id_1234&chunk_index=2&total_chunks=2",
             data=b"abc",
@@ -340,12 +340,22 @@ class TestChunkedUpload(_BaseIsolatedServerTest):
         )
         self.assertEqual(r_oob.status, 400)
 
+        r_ok_1023 = await self.client.post(
+            "/api/upload/chunk?upload_id=valid_id_1024&chunk_index=1023&total_chunks=1024",
+            data=b"abc",
+            headers=self.auth_headers,
+        )
+        self.assertEqual(r_ok_1023.status, 200)
+
         r_tc = await self.client.post(
-            "/api/upload/chunk?upload_id=valid_id_1234&chunk_index=0&total_chunks=513",
+            "/api/upload/chunk?upload_id=valid_id_1234&chunk_index=0&total_chunks=1025",
             data=b"abc",
             headers=self.auth_headers,
         )
         self.assertEqual(r_tc.status, 400)
+        self.assertEqual(srv.APP_VERSION, "1.9.25")
+        self.assertEqual(srv.APK_FILENAME, "Antigravity-Mobile-Universal-v2.23.apk")
+        self.assertEqual(srv._DEFAULT_APK_VERSION_CODE, 54)
 
         # Oversized single chunk (>4MB, patched to 10KB for fast test)
         with mock.patch.object(srv, "_UPLOAD_CHUNK_MAX_BYTES", 1024):

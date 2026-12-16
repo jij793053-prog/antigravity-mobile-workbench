@@ -1321,12 +1321,45 @@
     requestAnimationFrame(() => syncAllSegmentedGroups($("welcome-view"), { animate: false }));
   }
 
+  let _lastComposerStackH = -1;
+  let _composerStackRO = null;
+  function syncComposerStackHeight() {
+    const appEl = $("app");
+    const wrapEl = $("composer-wrap");
+    if (!appEl || !wrapEl) return;
+    const rect = wrapEl.getBoundingClientRect();
+    const h = Math.ceil(rect.height || 0);
+    if (h > 0 && h !== _lastComposerStackH) {
+      _lastComposerStackH = h;
+      const px = `${h}px`;
+      appEl.style.setProperty("--composer-stack-h", px);
+      document.documentElement.style.setProperty("--composer-stack-h", px);
+    }
+  }
+
+  function initComposerStackObserver() {
+    const wrapEl = $("composer-wrap");
+    if (!wrapEl) return;
+    syncComposerStackHeight();
+    if (!_composerStackRO && typeof ResizeObserver !== "undefined") {
+      try {
+        _composerStackRO = new ResizeObserver(() => syncComposerStackHeight());
+        _composerStackRO.observe(wrapEl);
+      } catch (_) {}
+    }
+    window.addEventListener("resize", syncComposerStackHeight, { passive: true });
+  }
+
   function showWorkspaceScreen() {
     document.body.classList.remove("welcome-active");
     $("welcome-view").classList.add("hidden");
     $("app").classList.remove("hidden");
     updateHostDisplays();
-    requestAnimationFrame(() => syncAllSegmentedGroups(document, { animate: false }));
+    syncComposerStackHeight();
+    requestAnimationFrame(() => {
+      syncAllSegmentedGroups(document, { animate: false });
+      syncComposerStackHeight();
+    });
   }
 
   let toastTimer = null;
@@ -2168,6 +2201,7 @@
     state.attachments = d && Array.isArray(d.attachments) ? d.attachments.slice() : [];
     renderAttachTray();
     updateSendButton();
+    syncComposerStackHeight();
   }
 
   function migrateDraftKey(oldKey, newKey) {
@@ -8137,6 +8171,7 @@
       _seenQueueCardIds.clear();
       tray.classList.add("hidden");
       tray.innerHTML = "";
+      syncComposerStackHeight();
       return;
     }
 
@@ -8205,6 +8240,7 @@
       </div>
       <div class="queue-list">${cardsHtml}</div>`;
     _seenQueueCardIds = new Set(queue.map((it) => String((it && it.id) || "")).filter(Boolean));
+    syncComposerStackHeight();
   }
 
   let _pendingQueueDeleteId = "";
@@ -19123,17 +19159,23 @@
     return `${(v / (1024 * 1024)).toFixed(1)} MB/s`;
   }
 
+  function isIndeterminateUploadStage(stage, pct) {
+    const st = String(stage || "uploading").toLowerCase();
+    if (st === "preparing" || st === "compressing" || st === "sending" || st === "finishing") return true;
+    return !(Number.isFinite(Number(pct)) && Number(pct) > 0);
+  }
+
   function formatUploadProgressText(prog) {
     const stage = String((prog && prog.stage) || "uploading").toLowerCase();
-    if (stage === "preparing") return t("upload.stagePreparing");
+    if (stage === "preparing" || stage === "compressing") return t("upload.stagePreparing");
+    if (stage === "sending") return t("upload.stageSending");
     if (stage === "finishing") return t("upload.stageFinishing");
     const pct = Number(prog && prog.pct);
     const speedStr = formatSpeedBps(prog && prog.speedBps);
     if (Number.isFinite(pct) && pct > 0) {
       return speedStr ? `${pct}% · ${speedStr}` : `${pct}%`;
     }
-    if (speedStr) return speedStr;
-    return t("upload.stageUploading");
+    return t("upload.stageSending");
   }
 
   function updatePendingAttachmentProgress(tempId, targetDraftKey, prog) {
@@ -19141,13 +19183,27 @@
     const key = targetDraftKey || currentDraftKey();
     const uploaded = Math.max(0, Number(prog.uploaded) || 0);
     const total = Math.max(0, Number(prog.total) || 0);
-    const speedBps = Math.max(0, Number(prog.speedBps) || 0);
-    const stage = String(prog.stage || "uploading").toLowerCase();
+    let speedBps = Math.max(0, Number(prog.speedBps) || 0);
+    let stage = String(prog.stage || "uploading").toLowerCase();
     let pct = 0;
-    if (stage === "finishing") {
-      pct = 99;
-    } else if (total > 0) {
-      pct = Math.max(0, Math.min(99, Math.round((uploaded * 100) / total)));
+    if (stage === "preparing" || stage === "compressing") {
+      stage = "preparing";
+      pct = 0;
+      speedBps = 0;
+    } else if (stage === "sending") {
+      pct = 0;
+      speedBps = 0;
+    } else if (stage === "finishing") {
+      pct = 100;
+    } else if (total > 0 && uploaded >= total) {
+      stage = "finishing";
+      pct = 100;
+    } else if (total > 0 && uploaded > 0) {
+      pct = Math.max(1, Math.min(98, Math.round((uploaded * 100) / total)));
+    } else {
+      stage = "sending";
+      pct = 0;
+      speedBps = 0;
     }
     const patch = (arr) => {
       const idx = arr.findIndex((a) => a && a._tempId === tempId);
@@ -19165,11 +19221,21 @@
       const tray = $("attach-tray");
       const chip = tray ? Array.from(tray.querySelectorAll(".attach-chip[data-temp-id]")).find((el) => el.dataset.tempId === tempId) : null;
       if (chip) {
+        const indet = isIndeterminateUploadStage(stage, pct);
         chip.dataset.stage = stage;
+        chip.dataset.indeterminate = indet ? "1" : "0";
         const tag = chip.querySelector(".attach-status-tag.uploading");
         if (tag) tag.textContent = formatUploadProgressText({ pct, speedBps, stage });
         const fill = chip.querySelector(".attach-progress-fill");
-        if (fill) fill.style.width = stage === "preparing" ? "32%" : `${pct}%`;
+        if (fill) fill.style.width = indet ? (stage === "finishing" ? "100%" : "38%") : `${pct}%`;
+        const bar = chip.querySelector(".attach-progress-bar");
+        if (bar) {
+          if (indet && stage !== "finishing") {
+            bar.removeAttribute("aria-valuenow");
+          } else {
+            bar.setAttribute("aria-valuenow", String(pct));
+          }
+        }
       }
       return;
     }
@@ -19521,6 +19587,11 @@
       let lastErr = null;
       for (let attempt = 1; attempt <= maxAttempts; attempt++) {
         if (signal && signal.aborted) throw createUploadCancelledError();
+        // Single-POST cannot observe true server receive progress (OS TCP send buffer illusion):
+        // stay cleanly indeterminate ("上传中…") until HTTP 200 confirms delivery.
+        if (typeof onProgress === "function") {
+          onProgress({ uploaded: 0, total: totalSize, speedBps: 0, stage: "sending" });
+        }
         const fd = new FormData();
         fd.append("file", payloadFile, fileName);
         try {
@@ -19529,16 +19600,6 @@
             body: fd,
             timeoutMs: 120000,
             signal,
-            onProgress: (p) => {
-              if (typeof onProgress === "function") {
-                onProgress({
-                  uploaded: p.uploaded,
-                  total: p.total || totalSize,
-                  speedBps: p.speedBps,
-                  stage: "uploading",
-                });
-              }
-            },
           });
           if (comp.compressed && res && typeof res === "object") res._compressed = true;
           return res;
@@ -19554,18 +19615,27 @@
       throw lastErr || new Error(t("err.unknown"));
     };
 
+    const CHUNK_THRESHOLD = 64 * 1024;
     const chunkedSupported = Boolean(state.serverInfo && state.serverInfo.chunked_upload);
-    if (!chunkedSupported || totalSize <= 512 * 1024) {
+    if (!chunkedSupported || totalSize <= CHUNK_THRESHOLD) {
       return runSinglePost();
     }
 
-    const baseChunkSize = 256 * 1024;
-    const chunkSize = totalSize / baseChunkSize > 512 ? Math.ceil(totalSize / 512) : baseChunkSize;
+    const baseChunkSize = totalSize <= 2 * 1024 * 1024 ? 64 * 1024 : 128 * 1024;
+    const maxServerChunks = 1024;
+    const chunkSize = Math.ceil(totalSize / baseChunkSize) > maxServerChunks
+      ? Math.ceil(totalSize / maxServerChunks)
+      : baseChunkSize;
     const totalChunks = Math.max(1, Math.ceil(totalSize / chunkSize));
     const randHex = Math.random().toString(16).slice(2, 10).padEnd(8, "0");
     const uploadId = `w_${Date.now().toString(36)}_${randHex}`.slice(0, 48);
     let completedBytes = 0;
     let smoothedSpeed = 0;
+    const uploadStartTs = performance.now();
+
+    if (typeof onProgress === "function") {
+      onProgress({ uploaded: 0, total: totalSize, speedBps: 0, stage: "sending" });
+    }
 
     for (let chunkIdx = 0; chunkIdx < totalChunks; chunkIdx++) {
       if (signal && signal.aborted) throw createUploadCancelledError();
@@ -19577,28 +19647,19 @@
 
       let chunkErr = null;
       let chunkOk = false;
+      let chunkStartTs = performance.now();
       for (let attempt = 1; attempt <= 3; attempt++) {
         if (signal && signal.aborted) throw createUploadCancelledError();
+        chunkStartTs = performance.now();
         try {
+          // True end-to-end ACK progress: intentionally omit xhr.upload.onprogress so OS socket buffers
+          // cannot create a fake 99% / 2.0 MB/s burst before packets reach the server.
           await xhrUploadRequest(chunkUrl, {
             method: "POST",
             headers: { "Content-Type": "application/octet-stream" },
             body: chunkBlob,
             timeoutMs: 90000,
             signal,
-            onProgress: (p) => {
-              if (p.speedBps > 0) {
-                smoothedSpeed = smoothedSpeed > 0 ? (smoothedSpeed * 0.65 + p.speedBps * 0.35) : p.speedBps;
-              }
-              if (typeof onProgress === "function") {
-                onProgress({
-                  uploaded: Math.min(totalSize, completedBytes + Math.min(chunkLen, p.uploaded)),
-                  total: totalSize,
-                  speedBps: smoothedSpeed || p.speedBps || 0,
-                  stage: "uploading",
-                });
-              }
-            },
           });
           chunkOk = true;
           break;
@@ -19615,14 +19676,30 @@
         }
       }
       if (!chunkOk) throw chunkErr || new Error(t("err.unknown"));
-      completedBytes += chunkLen;
+      const nowTs = performance.now();
+      completedBytes = Math.min(totalSize, completedBytes + chunkLen);
+      const chunkSec = Math.max(0.05, (nowTs - chunkStartTs) / 1000);
+      const totalSec = Math.max(0.05, (nowTs - uploadStartTs) / 1000);
+      const instSpeed = chunkLen / chunkSec;
+      const avgSpeed = completedBytes / totalSec;
+      smoothedSpeed = smoothedSpeed > 0 ? (smoothedSpeed * 0.6 + instSpeed * 0.4) : avgSpeed;
+
       if (typeof onProgress === "function") {
-        onProgress({
-          uploaded: completedBytes,
-          total: totalSize,
-          speedBps: smoothedSpeed,
-          stage: "uploading",
-        });
+        if (chunkIdx + 1 >= totalChunks) {
+          onProgress({
+            uploaded: totalSize,
+            total: totalSize,
+            speedBps: smoothedSpeed,
+            stage: "finishing",
+          });
+        } else {
+          onProgress({
+            uploaded: completedBytes,
+            total: totalSize,
+            speedBps: smoothedSpeed,
+            stage: "uploading",
+          });
+        }
       }
     }
 
@@ -19668,6 +19745,7 @@
       tray.classList.add("hidden");
       tray.innerHTML = "";
       updateSendButton();
+      syncComposerStackHeight();
       return;
     }
     tray.classList.remove("hidden");
@@ -19698,8 +19776,11 @@
         const chipTitle = isFailed
           ? t("attach.failedAria", { name: dispName })
           : (isImg ? t("chat.tapToPreviewAria", { name: dispName }) : dispName);
-        const upStage = String((a && a._uploadStage) || "uploading").toLowerCase();
-        const upPct = Math.max(0, Math.min(99, Number((a && a._uploadPct) || 0)));
+        const upStage = String((a && a._uploadStage) || "sending").toLowerCase();
+        const upPct = upStage === "finishing"
+          ? 100
+          : Math.max(0, Math.min(98, Number((a && a._uploadPct) || 0)));
+        const upIndet = isIndeterminateUploadStage(upStage, upPct);
         const upLabel = isUploading
           ? formatUploadProgressText({ pct: upPct, speedBps: a._uploadSpeedBps, stage: upStage })
           : "";
@@ -19707,10 +19788,10 @@
           ? `<span class="attach-spinner" aria-hidden="true"></span><span class="attach-status-tag uploading">${escHtml(upLabel)}</span>`
           : (isFailed ? `<span class="attach-status-tag failed">${escHtml(t("attach.failedBadge"))}</span>` : "");
         const progressBarHtml = isUploading
-          ? `<span class="attach-progress-bar" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${upPct}"><span class="attach-progress-fill" style="width:${upStage === "preparing" ? 32 : upPct}%"></span></span>`
+          ? `<span class="attach-progress-bar" role="progressbar" aria-valuemin="0" aria-valuemax="100"${(upIndet && upStage !== "finishing") ? "" : ` aria-valuenow="${upPct}"`}><span class="attach-progress-fill" style="width:${upIndet ? (upStage === "finishing" ? 100 : 38) : upPct}%"></span></span>`
           : "";
         return `
-          <div class="attach-chip${isImg ? " is-image" : ""}${isUploading ? " is-uploading" : ""}${isFailed ? " is-failed" : ""}" data-idx="${idx}"${a && a._tempId ? ` data-temp-id="${escHtml(a._tempId)}"` : ""}${isUploading ? ` data-stage="${escHtml(upStage)}"` : ""} title="${escHtml(chipTitle)}">
+          <div class="attach-chip${isImg ? " is-image" : ""}${isUploading ? " is-uploading" : ""}${isFailed ? " is-failed" : ""}" data-idx="${idx}"${a && a._tempId ? ` data-temp-id="${escHtml(a._tempId)}"` : ""}${isUploading ? ` data-stage="${escHtml(upStage)}" data-indeterminate="${upIndet ? "1" : "0"}"` : ""} title="${escHtml(chipTitle)}">
             ${imgTag}
             <span>${escHtml(dispName.slice(0, 18))}</span>
             ${statusHtml}
@@ -19744,6 +19825,7 @@
       });
     }
     updateSendButton();
+    syncComposerStackHeight();
   }
 
   async function uploadFiles(fileList, opts = {}) {
@@ -20962,11 +21044,13 @@
     if (!banner) return;
     if (!state.qqDropAvailable || !state.qqDropBanner) {
       banner.classList.add("hidden");
+      syncComposerStackHeight();
       return;
     }
     const fresh = filterFreshBannerItems(state.qqDropBannerItems);
     if (!fresh.length) {
       banner.classList.add("hidden");
+      syncComposerStackHeight();
       return;
     }
     const txtEl = $("qq-drop-banner-text");
@@ -20974,6 +21058,7 @@
       txtEl.textContent = t("qqdrop.bannerText", { count: fresh.length });
     }
     banner.classList.remove("hidden");
+    syncComposerStackHeight();
   }
 
   let _lastQqDropLightCheckAt = 0;
@@ -37996,6 +38081,7 @@
     applyDesktopSidebarCollapsed(loadSavedDesktopSidebarCollapsed(), { persist: false, animate: false });
     applyConvListCollapsed(loadSavedConvListCollapsed(), { persist: false });
     bindEvents();
+    initComposerStackObserver();
     initSelectionIsolation();
     updateSidecarHeaderActions();
     hydrateConvLocalCache().catch(() => {});

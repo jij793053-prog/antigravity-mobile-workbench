@@ -55,11 +55,12 @@ from typing import Any
 from aiohttp import WSMsgType, web
 
 APP_NAME = "Antigravity Link Server"
-APP_VERSION = "1.9.24"
-APK_FILENAME = "Antigravity-Mobile-Universal-v2.22.apk"
-_DEFAULT_APK_VERSION_CODE = 53
+APP_VERSION = "1.9.25"
+APK_FILENAME = "Antigravity-Mobile-Universal-v2.23.apk"
+_DEFAULT_APK_VERSION_CODE = 54
 DEFAULT_GITHUB_REPO = "jij793053-prog/antigravity-mobile-workbench"
 _APK_FALLBACK_FILENAMES: tuple[str, ...] = (
+    "Antigravity-Mobile-Universal-v2.22.apk",
     "Antigravity-Mobile-Universal-v2.21.apk",
     "Antigravity-Mobile-Universal-v2.20.apk",
     "Antigravity-Mobile-Universal-v2.19.apk",
@@ -1048,6 +1049,8 @@ _CLAIM_LIMIT_PER_MIN = 10
 _CLAIM_MAX_KEYS = 4096
 
 _TUNNEL_LOCK = threading.Lock()
+_TUNNEL_JOB_LOCK = threading.Lock()
+_TUNNEL_JOB_HANDLE: int = 0
 _TUNNEL_STOP_EVT = threading.Event()
 _TUNNEL_GEN: int = 0
 _TUNNEL_THREAD: threading.Thread | None = None
@@ -5871,6 +5874,225 @@ def _kill_pid(pid: int) -> None:
         pass
 
 
+def _ensure_tunnel_job_object() -> int:
+    """Lazily create a Windows Job Object with JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE so child cloudflared processes cannot outlive this server."""
+    global _TUNNEL_JOB_HANDLE
+    if os.name != "nt":
+        return 0
+    with _TUNNEL_JOB_LOCK:
+        if _TUNNEL_JOB_HANDLE:
+            return _TUNNEL_JOB_HANDLE
+        try:
+            import ctypes.wintypes as wt
+
+            class _IoCounters(ctypes.Structure):
+                _fields_ = [
+                    ("ReadOperationCount", ctypes.c_uint64),
+                    ("WriteOperationCount", ctypes.c_uint64),
+                    ("OtherOperationCount", ctypes.c_uint64),
+                    ("ReadTransferCount", ctypes.c_uint64),
+                    ("WriteTransferCount", ctypes.c_uint64),
+                    ("OtherTransferCount", ctypes.c_uint64),
+                ]
+
+            class _JobBasicLimitInfo(ctypes.Structure):
+                _fields_ = [
+                    ("PerProcessUserTimeLimit", ctypes.c_int64),
+                    ("PerJobUserTimeLimit", ctypes.c_int64),
+                    ("LimitFlags", wt.DWORD),
+                    ("MinimumWorkingSetSize", ctypes.c_size_t),
+                    ("MaximumWorkingSetSize", ctypes.c_size_t),
+                    ("ActiveProcessLimit", wt.DWORD),
+                    ("Affinity", ctypes.c_size_t),
+                    ("PriorityClass", wt.DWORD),
+                    ("SchedulingClass", wt.DWORD),
+                ]
+
+            class _JobExtendedLimitInfo(ctypes.Structure):
+                _fields_ = [
+                    ("BasicLimitInformation", _JobBasicLimitInfo),
+                    ("IoInfo", _IoCounters),
+                    ("ProcessMemoryLimit", ctypes.c_size_t),
+                    ("JobMemoryLimit", ctypes.c_size_t),
+                    ("PeakProcessMemoryUsed", ctypes.c_size_t),
+                    ("PeakJobMemoryUsed", ctypes.c_size_t),
+                ]
+
+            k32 = ctypes.windll.kernel32
+            k32.CreateJobObjectW.restype = wt.HANDLE
+            k32.CreateJobObjectW.argtypes = [ctypes.c_void_p, wt.LPCWSTR]
+            k32.SetInformationJobObject.restype = wt.BOOL
+            k32.SetInformationJobObject.argtypes = [wt.HANDLE, ctypes.c_int, ctypes.c_void_p, wt.DWORD]
+            k32.CloseHandle.restype = wt.BOOL
+            k32.CloseHandle.argtypes = [wt.HANDLE]
+
+            job = k32.CreateJobObjectW(None, None)
+            if not job:
+                return 0
+            info = _JobExtendedLimitInfo()
+            info.BasicLimitInformation.LimitFlags = 0x00002000  # JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+            if not k32.SetInformationJobObject(job, 9, ctypes.byref(info), ctypes.sizeof(info)):
+                k32.CloseHandle(job)
+                return 0
+            _TUNNEL_JOB_HANDLE = int(job)
+            return _TUNNEL_JOB_HANDLE
+        except Exception:
+            return 0
+
+
+def _assign_proc_to_tunnel_job(proc: subprocess.Popen[Any] | None) -> bool:
+    """Attach a spawned cloudflared child process to the Windows kill-on-close Job Object."""
+    if os.name != "nt" or proc is None:
+        return False
+    job = _ensure_tunnel_job_object()
+    if not job:
+        return False
+    try:
+        import ctypes.wintypes as wt
+
+        k32 = ctypes.windll.kernel32
+        k32.AssignProcessToJobObject.restype = wt.BOOL
+        k32.AssignProcessToJobObject.argtypes = [wt.HANDLE, wt.HANDLE]
+        handle = getattr(proc, "_handle", None)
+        if handle:
+            return bool(k32.AssignProcessToJobObject(wt.HANDLE(job), wt.HANDLE(int(handle))))
+    except Exception:
+        pass
+    return False
+
+
+def _reap_orphan_cloudflared_processes(exclude_pids: set[int] | None = None) -> list[int]:
+    """Reap orphaned cloudflared processes targeting 127.0.0.1:{PORT} whose parent process no longer exists."""
+    protected: set[int] = set(exclude_pids or ())
+    with _TUNNEL_LOCK:
+        active_proc = _TUNNEL_STATE.get("proc")
+        if active_proc is not None and active_proc.poll() is None:
+            protected.add(int(active_proc.pid))
+        ext_pid = int(_TUNNEL_STATE.get("external_pid") or 0)
+        if ext_pid > 0:
+            protected.add(ext_pid)
+
+    my_pid = os.getpid()
+    port_tags = (f"127.0.0.1:{PORT}", f"localhost:{PORT}")
+    reaped: list[int] = []
+    try:
+        if os.name == "nt":
+            import ctypes.wintypes as wt
+
+            class _ProcessEntry32W(ctypes.Structure):
+                _fields_ = [
+                    ("dwSize", wt.DWORD),
+                    ("cntUsage", wt.DWORD),
+                    ("th32ProcessID", wt.DWORD),
+                    ("th32DefaultHeapID", ctypes.c_size_t),
+                    ("th32ModuleID", wt.DWORD),
+                    ("cntThreads", wt.DWORD),
+                    ("th32ParentProcessID", wt.DWORD),
+                    ("pcPriClassBase", wt.LONG),
+                    ("dwFlags", wt.DWORD),
+                    ("szExeFile", wt.WCHAR * 260),
+                ]
+
+            k32 = ctypes.windll.kernel32
+            k32.CreateToolhelp32Snapshot.restype = wt.HANDLE
+            k32.CreateToolhelp32Snapshot.argtypes = [wt.DWORD, wt.DWORD]
+            k32.Process32FirstW.restype = wt.BOOL
+            k32.Process32FirstW.argtypes = [wt.HANDLE, ctypes.POINTER(_ProcessEntry32W)]
+            k32.Process32NextW.restype = wt.BOOL
+            k32.Process32NextW.argtypes = [wt.HANDLE, ctypes.POINTER(_ProcessEntry32W)]
+            k32.CloseHandle.restype = wt.BOOL
+            k32.CloseHandle.argtypes = [wt.HANDLE]
+
+            snap = k32.CreateToolhelp32Snapshot(0x00000002, 0)  # TH32CS_SNAPPROCESS
+            invalid_handle = wt.HANDLE(-1).value
+            if not snap or snap == invalid_handle:
+                return []
+            orphan_candidates: list[tuple[int, int]] = []
+            try:
+                pe = _ProcessEntry32W()
+                pe.dwSize = ctypes.sizeof(pe)
+                if k32.Process32FirstW(snap, ctypes.byref(pe)):
+                    while True:
+                        exe_low = pe.szExeFile.lower()
+                        if exe_low.startswith("cloudflared"):
+                            pid = int(pe.th32ProcessID)
+                            ppid = int(pe.th32ParentProcessID)
+                            if (
+                                pid > 0
+                                and pid not in protected
+                                and ppid != my_pid
+                                and not _is_pid_alive(ppid)
+                            ):
+                                orphan_candidates.append((pid, ppid))
+                        if not k32.Process32NextW(snap, ctypes.byref(pe)):
+                            break
+            finally:
+                k32.CloseHandle(snap)
+
+            if not orphan_candidates:
+                return []
+
+            # Only inspect CommandLine for confirmed dead-parent candidates to verify they target our port.
+            pid_filter = " OR ".join(f"ProcessId={pid}" for pid, _ in orphan_candidates)
+            ps = subprocess.run(
+                [
+                    "powershell", "-NoProfile", "-Command",
+                    f"Get-CimInstance Win32_Process -Filter \"{pid_filter}\" | Select-Object ProcessId, ParentProcessId, CommandLine | ConvertTo-Json -Compress",
+                ],
+                capture_output=True, text=True, encoding="utf-8", errors="replace",
+                timeout=5, creationflags=_NO_WINDOW,
+            )
+            raw = (ps.stdout or "").strip()
+            if not raw:
+                return []
+            parsed = json.loads(raw)
+            items = parsed if isinstance(parsed, list) else [parsed]
+            for it in items:
+                if not isinstance(it, dict):
+                    continue
+                pid = _safe_int(it.get("ProcessId"), 0)
+                ppid = _safe_int(it.get("ParentProcessId"), 0)
+                cmdline = str(it.get("CommandLine") or "")
+                if (
+                    pid > 0
+                    and pid not in protected
+                    and ppid != my_pid
+                    and not _is_pid_alive(ppid)
+                    and any(tag in cmdline for tag in port_tags)
+                ):
+                    _kill_pid(pid)
+                    reaped.append(pid)
+        else:
+            res = subprocess.run(
+                ["ps", "-eo", "pid,ppid,args"],
+                capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=3,
+            )
+            for ln in (res.stdout or "").splitlines():
+                m = re.match(r"^\s*(\d+)\s+(\d+)\s+(.*)$", ln)
+                if not m:
+                    continue
+                pid = int(m.group(1))
+                ppid = int(m.group(2))
+                cmdline = m.group(3)
+                if (
+                    "cloudflared" in cmdline
+                    and pid not in protected
+                    and ppid == 1
+                    and any(tag in cmdline for tag in port_tags)
+                ):
+                    _kill_pid(pid)
+                    reaped.append(pid)
+    except Exception:
+        return reaped
+
+    if reaped:
+        print(
+            f"[{APP_NAME}] Reaped {len(reaped)} orphaned cloudflared process(es) targeting :{PORT}: {reaped}",
+            flush=True,
+        )
+    return reaped
+
+
 def _detect_tailscale_funnel_url() -> str:
     """Detect whether Tailscale Funnel is already configured to expose this local port permanently."""
     global _TAILSCALE_FUNNEL_CACHE
@@ -6000,7 +6222,7 @@ def get_tunnel_snapshot() -> dict[str, Any]:
         }
 
 
-def _stop_cloudflared_tunnel() -> None:
+def _stop_cloudflared_tunnel(reap_orphans: bool = False) -> None:
     global _TUNNEL_STOP_EVT
     proc = None
     with _TUNNEL_LOCK:
@@ -6017,8 +6239,16 @@ def _stop_cloudflared_tunnel() -> None:
         except Exception:
             try:
                 proc.kill()
+                proc.wait(timeout=2.0)
             except Exception:
                 pass
+    if proc is not None and proc.stdout is not None:
+        try:
+            proc.stdout.close()
+        except Exception:
+            pass
+    if reap_orphans:
+        _reap_orphan_cloudflared_processes()
 
 
 atexit.register(_stop_cloudflared_tunnel)
@@ -6056,13 +6286,13 @@ def start_cloudflared_tunnel(wait_sec: float = 0.0, allow_reuse: bool = True) ->
     cf_bin = _find_cloudflared_bin()
 
     if not enabled:
-        _stop_cloudflared_tunnel()
+        _stop_cloudflared_tunnel(reap_orphans=True)
         with _TUNNEL_LOCK:
             _TUNNEL_STATE.update({"enabled": False, "mode": "disabled", "status": "disabled", "url": "", "error": "", "bin": cf_bin, "external_pid": 0})
         return get_tunnel_snapshot()
 
     if not cf_bin:
-        _stop_cloudflared_tunnel()
+        _stop_cloudflared_tunnel(reap_orphans=True)
         with _TUNNEL_LOCK:
             _TUNNEL_STATE.update({"enabled": True, "mode": "quick", "status": "missing", "url": "", "error": "未找到 cloudflared 可执行文件（请将其放入 bin/ 目录或系统 PATH）", "bin": "", "external_pid": 0})
         return get_tunnel_snapshot()
@@ -6071,7 +6301,7 @@ def start_cloudflared_tunnel(wait_sec: float = 0.0, allow_reuse: bool = True) ->
     named_url = str(cfg.get("cloudflare_public_url") or os.environ.get("AGY_CLOUDFLARE_PUBLIC_URL") or "").strip().rstrip("/")
     mode = "named" if named_token else "quick"
 
-    _stop_cloudflared_tunnel()
+    _stop_cloudflared_tunnel(reap_orphans=True)
 
     if mode == "named" and not named_url:
         with _TUNNEL_LOCK:
@@ -6133,6 +6363,7 @@ def start_cloudflared_tunnel(wait_sec: float = 0.0, allow_reuse: bool = True) ->
                     bufsize=1,
                     creationflags=_NO_WINDOW,
                 )
+                _assign_proc_to_tunnel_job(proc)
                 with _TUNNEL_LOCK:
                     if my_stop_evt.is_set() or _TUNNEL_GEN != gen_id:
                         try:
@@ -6197,8 +6428,14 @@ def start_cloudflared_tunnel(wait_sec: float = 0.0, allow_reuse: bool = True) ->
                     except Exception:
                         try:
                             proc.kill()
+                            proc.wait(timeout=2.0)
                         except Exception:
                             pass
+                if proc is not None and proc.stdout is not None:
+                    try:
+                        proc.stdout.close()
+                    except Exception:
+                        pass
                 with _TUNNEL_LOCK:
                     if _TUNNEL_STATE.get("proc") is proc:
                         _TUNNEL_STATE["proc"] = None
@@ -19905,7 +20142,7 @@ async def handle_upload(request: web.Request) -> web.Response:
 _UPLOAD_ID_RE = re.compile(r"^[A-Za-z0-9_-]{8,64}$")
 _UPLOAD_CHUNK_MAX_BYTES = 4 * 1024 * 1024
 _UPLOAD_TOTAL_MAX_BYTES = 50 * 1024 * 1024
-_UPLOAD_CHUNKS_MAX_COUNT = 512
+_UPLOAD_CHUNKS_MAX_COUNT = 1024
 _UPLOAD_CHUNKS_STALE_SEC = 2 * 3600.0
 _UPLOAD_CHUNKS_CLEANUP_LOCK = threading.Lock()
 _UPLOAD_CHUNKS_LAST_CLEANUP_MONO = 0.0
@@ -19994,7 +20231,7 @@ async def handle_upload_chunk(request: web.Request) -> web.Response:
     except (TypeError, ValueError):
         return web.json_response({"ok": False, "error": "invalid chunk_index or total_chunks"}, status=400)
     if total_chunks < 1 or total_chunks > _UPLOAD_CHUNKS_MAX_COUNT:
-        return web.json_response({"ok": False, "error": "total_chunks out of range (1..512)"}, status=400)
+        return web.json_response({"ok": False, "error": "total_chunks out of range (1..1024)"}, status=400)
     if chunk_index < 0 or chunk_index >= total_chunks or chunk_index > (_UPLOAD_CHUNKS_MAX_COUNT - 1):
         return web.json_response({"ok": False, "error": "chunk_index out of range"}, status=400)
 
@@ -20067,7 +20304,7 @@ async def handle_upload_finish(request: web.Request) -> web.Response:
     except (TypeError, ValueError):
         return web.json_response({"ok": False, "error": "invalid total_chunks"}, status=400)
     if total_chunks < 1 or total_chunks > _UPLOAD_CHUNKS_MAX_COUNT:
-        return web.json_response({"ok": False, "error": "total_chunks out of range (1..512)"}, status=400)
+        return web.json_response({"ok": False, "error": "total_chunks out of range (1..1024)"}, status=400)
 
     expected_total_size: int | None = None
     raw_ts = body.get("total_size")

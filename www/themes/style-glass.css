@@ -926,8 +926,8 @@ html[data-style="glass"] #app.app-shell:has(.composer-wrap:focus-within)::before
 }
 
 @media (prefers-reduced-motion: no-preference) {
-  html[data-style="glass"]:not([data-ambient-motion="off"]) #app.app-shell::before,
-  html[data-style="glass"]:not([data-ambient-motion="off"]) #welcome-view.welcome-view::before {
+  html[data-style="glass"]:not([data-ambient-motion="off"]) body:not(.agy-sidecar-mode) #app.app-shell::before,
+  html[data-style="glass"]:not([data-ambient-motion="off"]) body:not(.agy-sidecar-mode) #welcome-view.welcome-view::before {
     animation: tr-aurora-flow 11.5s ease-in-out infinite;
     will-change: transform;
   }
@@ -962,9 +962,11 @@ html[data-style="glass"] #app.app-shell:has(.composer-wrap:focus-within)::before
   }
 }
 
-/* Explicit User Pause (Settings Toggle) & Background Tab LTPO Idle Stop */
+/* Explicit User Pause (Settings Toggle), Embedded Sidecar Static Aurora & Background Tab LTPO Idle Stop */
 html[data-style="glass"][data-ambient-motion="off"] #app.app-shell::before,
 html[data-style="glass"][data-ambient-motion="off"] #welcome-view.welcome-view::before,
+html[data-style="glass"] body.agy-sidecar-mode #app.app-shell::before,
+html[data-style="glass"] body.agy-sidecar-mode #welcome-view.welcome-view::before,
 html[data-style="glass"] body.is-page-hidden #app.app-shell::before,
 html[data-style="glass"] body.is-page-hidden #welcome-view.welcome-view::before {
   animation: none !important;
@@ -1805,14 +1807,14 @@ html[data-style="glass"] .deliv-item.has-reveal {
 
 /* Scroll-to-Bottom Floating Tonal Action Button */
 html[data-style="glass"] .scroll-fab {
-  bottom: calc(114px + max(var(--safe-bottom), var(--kb-height)));
+  bottom: calc(var(--composer-stack-h, 104px) + 10px + max(var(--safe-bottom), var(--kb-height)));
   z-index: 23;
   border-radius: 12px;
   background: var(--tr-sheet-bg);
   border: none;
   box-shadow: var(--tr-shadow-float);
   color: var(--md-text);
-  transition: transform 160ms var(--tr-spring), background-color 180ms var(--tr-spring);
+  transition: bottom 160ms var(--tr-spring), transform 160ms var(--tr-spring), background-color 180ms var(--tr-spring);
 }
 html[data-style="glass"] .scroll-fab:active {
   transform: scale(0.93);
@@ -2118,9 +2120,9 @@ html[data-style="glass"] .queue-card {
 }
 html[data-style="glass"] .attach-chip {
   border-radius: 10px;
-  background: var(--tr-composer-chip-bg);
+  background: color-mix(in srgb, var(--tr-sheet-bg) 92%, var(--tr-composer-chip-bg));
   border: 1px solid var(--tr-composer-chip-border);
-  box-shadow: none;
+  box-shadow: var(--tr-shadow-float);
 }
 html[data-style="glass"] .queue-act-btn {
   border-radius: 8px;
@@ -3424,7 +3426,7 @@ html[data-style="glass"] #toast.m3-snackbar {
   }
   html[data-style="glass"] body:not(.agy-sidecar-auxpane) .scroll-fab {
     right: 32px;
-    bottom: calc(136px + max(var(--safe-bottom), var(--kb-height)));
+    bottom: calc(var(--composer-stack-h, 122px) + 12px + max(var(--safe-bottom), var(--kb-height)));
   }
   html[data-style="glass"] body.file-viewer-split-open:not(.agy-sidecar-auxpane) .scroll-fab {
     right: calc(var(--file-viewer-w, 0px) + 24px);

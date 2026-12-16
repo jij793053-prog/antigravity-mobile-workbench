@@ -116,7 +116,7 @@ public class MainActivity extends Activity {
     private static final String MEDIA_THUMB_PATH = "/media-thumb";
     private static final String MEDIA_FULL_PATH = "/media-full";
     private static final String OFFICIAL_WEB_URL = "https://antigravity.google";
-    private static final String APP_VERSION_NAME = "1.9.24";
+    private static final String APP_VERSION_NAME = "1.9.25";
     private static final int FILE_CHOOSER_REQUEST_CODE = 1001;
     private static final int QR_SCAN_REQUEST_CODE = 1002;
     private static final int SAVE_FILE_REQUEST_CODE = 1003;
@@ -129,15 +129,17 @@ public class MainActivity extends Activity {
     private static final String DEFAULT_UPDATE_APK_NAME = "Antigravity-Mobile-Update.apk";
     private static final Pattern SAFE_UPDATE_APK_NAME = Pattern.compile("^[A-Za-z0-9._-]+\\.apk$");
 
-    private static final long NATIVE_UPLOAD_CHUNK_THRESHOLD_BYTES = 512L * 1024L;
-    private static final int NATIVE_UPLOAD_CHUNK_SIZE_BYTES = 256 * 1024;
+    private static final long NATIVE_UPLOAD_CHUNK_THRESHOLD_BYTES = 64L * 1024L;
+    private static final long NATIVE_UPLOAD_SMALL_FILE_CUTOFF_BYTES = 2L * 1024L * 1024L;
+    private static final int NATIVE_UPLOAD_SMALL_CHUNK_SIZE_BYTES = 64 * 1024;
+    private static final int NATIVE_UPLOAD_LARGE_CHUNK_SIZE_BYTES = 128 * 1024;
     private static final int NATIVE_UPLOAD_MAX_CHUNK_SIZE_BYTES = 2 * 1024 * 1024;
-    private static final int NATIVE_UPLOAD_MAX_CHUNKS = 512;
+    private static final int NATIVE_UPLOAD_MAX_CHUNKS = 1024;
     private static final int NATIVE_UPLOAD_STREAM_BUFFER_BYTES = 16 * 1024;
     private static final long NATIVE_UPLOAD_COMPRESS_THRESHOLD_BYTES = 350L * 1024L;
     private static final int NATIVE_UPLOAD_DEFAULT_MAX_EDGE = 2048;
     private static final int NATIVE_UPLOAD_DEFAULT_QUALITY = 85;
-    private static final long NATIVE_UPLOAD_PROGRESS_INTERVAL_MS = 150L;
+    private static final long NATIVE_UPLOAD_PROGRESS_INTERVAL_MS = 120L;
     private static final String NATIVE_UPLOAD_CANCELLED_ERROR = "__CANCELLED__";
 
     private final ConcurrentHashMap<String, MediaUploadWorker> activeMediaUploads = new ConcurrentHashMap<>();
@@ -1949,11 +1951,10 @@ public class MainActivity extends Activity {
 
     private static final class UploadProgressTracker {
         private final MediaUploadWorker worker;
-        private long startElapsedMs = 0L;
+        private long uploadStartElapsedMs = 0L;
+        private long lastAckElapsedMs = 0L;
         private long lastEmitElapsedMs = 0L;
-        private long lastSampleElapsedMs = 0L;
-        private long lastSampleWireBytes = 0L;
-        private long totalWireBytes = 0L;
+        private int ackCount = 0;
         private double ewmaBps = -1.0;
         private String currentStage = "";
 
@@ -1967,10 +1968,14 @@ public class MainActivity extends Activity {
             }
             long now = SystemClock.elapsedRealtime();
             if ("uploading".equals(stage) && !"uploading".equals(currentStage)) {
-                startElapsedMs = now;
-                lastSampleElapsedMs = now;
-                lastSampleWireBytes = 0L;
-                totalWireBytes = 0L;
+                uploadStartElapsedMs = now;
+                lastAckElapsedMs = now;
+                ackCount = 0;
+                ewmaBps = -1.0;
+            } else if ("sending".equals(stage)) {
+                uploadStartElapsedMs = now;
+                lastAckElapsedMs = now;
+                ackCount = 0;
                 ewmaBps = -1.0;
             }
             currentStage = stage;
@@ -1978,49 +1983,39 @@ public class MainActivity extends Activity {
             long speed = ("uploading".equals(stage) || "finishing".equals(stage))
                     ? Math.max(0L, Math.round(ewmaBps > 0.0 ? ewmaBps : 0.0))
                     : 0L;
-            worker.emitProgress(uploadedBytes, totalBytes, speed, stage);
+            worker.emitProgress(uploadedBytes, Math.max(0L, totalBytes), speed, stage);
         }
 
-        void onBytesWritten(long logicalUploaded, long totalBytes, int deltaWireBytes, boolean force) {
+        void onChunkAcked(long ackedBytes, long totalBytes, int chunkBytes) {
             if (worker.isCancelledOrDone()) {
                 return;
             }
             long now = SystemClock.elapsedRealtime();
-            if (startElapsedMs == 0L) {
-                startElapsedMs = now;
-                lastSampleElapsedMs = now;
-                lastEmitElapsedMs = now;
+            if (uploadStartElapsedMs == 0L) {
+                uploadStartElapsedMs = now;
+                lastAckElapsedMs = now;
             }
-            if (deltaWireBytes > 0) {
-                totalWireBytes += deltaWireBytes;
+            ackCount++;
+            long chunkDt = Math.max(1L, now - lastAckElapsedMs);
+            long totalDt = Math.max(1L, now - uploadStartElapsedMs);
+            double instBps = ((double) Math.max(0, chunkBytes) * 1000.0) / (double) chunkDt;
+            if (ewmaBps < 0.0) {
+                ewmaBps = ((double) Math.max(0L, ackedBytes) * 1000.0) / (double) totalDt;
+            } else {
+                ewmaBps = 0.45 * instBps + 0.55 * ewmaBps;
             }
-            long sampleDt = now - lastSampleElapsedMs;
-            if (sampleDt >= NATIVE_UPLOAD_PROGRESS_INTERVAL_MS || (force && sampleDt > 0L)) {
-                long dWire = Math.max(0L, totalWireBytes - lastSampleWireBytes);
-                double instBps = ((double) dWire * 1000.0) / (double) Math.max(1L, sampleDt);
-                if (ewmaBps < 0.0) {
-                    long totalElapsed = Math.max(NATIVE_UPLOAD_PROGRESS_INTERVAL_MS, now - startElapsedMs);
-                    ewmaBps = ((double) totalWireBytes * 1000.0) / (double) totalElapsed;
-                } else {
-                    ewmaBps = 0.35 * instBps + 0.65 * ewmaBps;
-                }
-                lastSampleElapsedMs = now;
-                lastSampleWireBytes = totalWireBytes;
-            } else if (force && ewmaBps < 0.0 && totalWireBytes > 0L) {
-                long totalElapsed = Math.max(1L, now - startElapsedMs);
-                ewmaBps = ((double) totalWireBytes * 1000.0) / (double) totalElapsed;
-            }
+            lastAckElapsedMs = now;
 
-            boolean completed = (totalBytes > 0L && logicalUploaded >= totalBytes);
+            boolean completed = (totalBytes > 0L && ackedBytes >= totalBytes);
             long emitDt = now - lastEmitElapsedMs;
-            if (force || completed || emitDt >= NATIVE_UPLOAD_PROGRESS_INTERVAL_MS) {
+            if (completed || ackCount == 1 || emitDt >= NATIVE_UPLOAD_PROGRESS_INTERVAL_MS) {
                 lastEmitElapsedMs = now;
                 currentStage = "uploading";
-                long clampedUploaded = (totalBytes > 0L)
-                        ? Math.min(logicalUploaded, totalBytes)
-                        : Math.max(0L, logicalUploaded);
+                long clampedAcked = (totalBytes > 0L)
+                        ? Math.min(ackedBytes, totalBytes)
+                        : Math.max(0L, ackedBytes);
                 long speed = Math.max(0L, Math.round(ewmaBps > 0.0 ? ewmaBps : 0.0));
-                worker.emitProgress(clampedUploaded, Math.max(0L, totalBytes), speed, "uploading");
+                worker.emitProgress(clampedAcked, Math.max(0L, totalBytes), speed, "uploading");
             }
         }
     }
@@ -2540,7 +2535,9 @@ public class MainActivity extends Activity {
                 return CHUNKED_FALLBACK_SINGLE;
             }
 
-            int chunkSize = NATIVE_UPLOAD_CHUNK_SIZE_BYTES;
+            int chunkSize = (payload.totalSize <= NATIVE_UPLOAD_SMALL_FILE_CUTOFF_BYTES)
+                    ? NATIVE_UPLOAD_SMALL_CHUNK_SIZE_BYTES
+                    : NATIVE_UPLOAD_LARGE_CHUNK_SIZE_BYTES;
             while (payload.totalSize > (long) NATIVE_UPLOAD_MAX_CHUNKS * (long) chunkSize
                     && chunkSize < NATIVE_UPLOAD_MAX_CHUNK_SIZE_BYTES) {
                 chunkSize *= 2;
@@ -2635,11 +2632,6 @@ public class MainActivity extends Activity {
                                     int slice = Math.min(NATIVE_UPLOAD_STREAM_BUFFER_BYTES, chunkLen - off);
                                     out.write(chunkBuf, off, slice);
                                     off += slice;
-                                    tracker.onBytesWritten(
-                                            uploadedBase + off,
-                                            payload.totalSize,
-                                            slice,
-                                            false);
                                 }
                                 out.flush();
                             }
@@ -2692,9 +2684,7 @@ public class MainActivity extends Activity {
                         return CHUNKED_FAILED;
                     }
                     uploadedBase += chunkLen;
-                    if (chunkIndex == totalChunks - 1) {
-                        tracker.onBytesWritten(uploadedBase, payload.totalSize, 0, true);
-                    }
+                    tracker.onChunkAcked(uploadedBase, payload.totalSize, chunkLen);
                 }
             } catch (Throwable t) {
                 if (isCancelled()) {
@@ -2812,7 +2802,7 @@ public class MainActivity extends Activity {
                     deliverDoneOnce("", NATIVE_UPLOAD_CANCELLED_ERROR);
                     return;
                 }
-                tracker.emitStage("uploading", 0L, Math.max(0L, payload.totalSize));
+                tracker.emitStage("sending", 0L, Math.max(0L, payload.totalSize));
 
                 HttpURLConnection conn = null;
                 boolean keepAliveSafe = false;
@@ -2855,7 +2845,6 @@ public class MainActivity extends Activity {
                         throw new UploadCancelledException();
                     }
 
-                    long sentPayloadBytes = 0L;
                     try (InputStream in = payload.openStream(cr);
                          OutputStream out = conn.getOutputStream()) {
                         out.write(headerBytes);
@@ -2866,12 +2855,6 @@ public class MainActivity extends Activity {
                                 throw new UploadCancelledException();
                             }
                             out.write(buf, 0, n);
-                            sentPayloadBytes += n;
-                            tracker.onBytesWritten(
-                                    sentPayloadBytes,
-                                    Math.max(0L, payload.totalSize),
-                                    n,
-                                    false);
                         }
                         if (isCancelled()) {
                             throw new UploadCancelledException();
@@ -2879,12 +2862,6 @@ public class MainActivity extends Activity {
                         out.write(footerBytes);
                         out.flush();
                     }
-
-                    tracker.onBytesWritten(
-                            sentPayloadBytes,
-                            payload.totalSize > 0L ? payload.totalSize : sentPayloadBytes,
-                            0,
-                            true);
 
                     int code = conn.getResponseCode();
                     String body = readResponseBody(conn, code);

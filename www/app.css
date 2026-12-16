@@ -855,8 +855,11 @@ button {
   border-radius: 50%;
   border: 1.8px solid var(--md-outline-variant);
   border-top-color: var(--md-primary);
-  animation: m3Spin 0.8s linear infinite;
+  animation: none;
   flex-shrink: 0;
+}
+.conv-sync-pill.visible .conv-sync-spinner {
+  animation: m3Spin 0.8s linear infinite;
 }
 .conv-sync-dot {
   display: none;
@@ -864,8 +867,11 @@ button {
   height: 7px;
   border-radius: 50%;
   background: var(--md-warn);
-  animation: m3Pulse 1.4s var(--md-motion) infinite;
+  animation: none;
   flex-shrink: 0;
+}
+.conv-sync-pill.visible .conv-sync-dot {
+  animation: m3Pulse 1.4s var(--md-motion) infinite;
 }
 .conv-sync-pill[data-mode="reconnecting"] .conv-sync-spinner {
   display: none;
@@ -1902,7 +1908,7 @@ button {
 .scroll-fab {
   position: fixed;
   right: 16px;
-  bottom: calc(114px + max(var(--safe-bottom), var(--kb-height)));
+  bottom: calc(var(--composer-stack-h, 104px) + 10px + max(var(--safe-bottom), var(--kb-height)));
   width: 40px;
   height: 40px;
   border-radius: 50%;
@@ -1914,7 +1920,7 @@ button {
   align-items: center;
   justify-content: center;
   z-index: 12;
-  transition: transform 160ms var(--md-motion), background-color 160ms var(--md-motion);
+  transition: bottom 160ms var(--md-motion), transform 160ms var(--md-motion), background-color 160ms var(--md-motion);
 }
 .scroll-fab:active {
   background: var(--md-surface);
@@ -4565,7 +4571,7 @@ button {
 .m3-snackbar {
   position: fixed;
   left: 50%;
-  bottom: calc(96px + max(var(--safe-bottom), var(--kb-height)));
+  bottom: calc(var(--composer-stack-h, 104px) + 12px + max(var(--safe-bottom), var(--kb-height)));
   transform: translateX(-50%);
   max-width: calc(100vw - 32px);
   padding: 11px 18px;
@@ -4986,7 +4992,7 @@ body.desktop-host-mode .phone-only {
 
   .scroll-fab {
     right: 32px;
-    bottom: 132px;
+    bottom: calc(var(--composer-stack-h, 120px) + 12px + max(var(--safe-bottom), var(--kb-height)));
   }
 
   /* Desktop Hover Feedback */
@@ -5350,7 +5356,7 @@ body.agy-sidecar-auxpane .prompt-input {
 }
 body.agy-sidecar-auxpane .scroll-fab {
   right: 12px;
-  bottom: 108px;
+  bottom: calc(var(--composer-stack-h, 96px) + 10px + max(var(--safe-bottom), var(--kb-height)));
   width: 36px;
   height: 36px;
 }
@@ -16146,6 +16152,7 @@ body.agy-sidecar-auxpane .mcp-appr-actions .mcp-appr-btn {
   height: 2.5px;
   background: color-mix(in srgb, var(--md-primary) 16%, transparent);
   pointer-events: none;
+  overflow: hidden;
 }
 .attach-progress-fill {
   display: block;
@@ -16153,11 +16160,25 @@ body.agy-sidecar-auxpane .mcp-appr-actions .mcp-appr-btn {
   width: 0%;
   border-radius: 0 2px 2px 0;
   background: var(--md-primary);
-  transition: width 150ms linear;
+  transition: width 180ms var(--md-motion);
 }
-.attach-chip.is-uploading[data-stage="preparing"] .attach-progress-fill {
-  width: 32%;
-  opacity: 0.7;
+@keyframes attachIndeterminateSlide {
+  0% { transform: translateX(-100%); }
+  100% { transform: translateX(300%); }
+}
+.attach-chip.is-uploading[data-indeterminate="1"] .attach-progress-fill,
+.attach-chip.is-uploading[data-stage="preparing"] .attach-progress-fill,
+.attach-chip.is-uploading[data-stage="compressing"] .attach-progress-fill,
+.attach-chip.is-uploading[data-stage="sending"] .attach-progress-fill {
+  width: 38% !important;
+  border-radius: 2px;
+  opacity: 0.85;
+  transition: none;
+  animation: attachIndeterminateSlide 1.15s ease-in-out infinite;
+}
+.attach-chip.is-uploading[data-stage="finishing"] .attach-progress-fill {
+  width: 100% !important;
+  opacity: 0.88;
 }
 
 /* Attach Sheet Bar: Original Toggle Pill + QQ Drop Tab */
@@ -16584,9 +16605,6 @@ body.agy-sidecar-auxpane .mcp-appr-actions .mcp-appr-btn {
 .qq-drop-banner-close:hover {
   background: var(--md-state-hover);
   color: var(--md-text);
-}
-#app:has(#qq-drop-banner:not(.hidden)) .scroll-fab {
-  bottom: calc(168px + max(var(--safe-bottom), var(--kb-height)));
 }
 
 /* Reverse Push to QQ Buttons (Files Browser, Deliverables, Preview Modal) */
